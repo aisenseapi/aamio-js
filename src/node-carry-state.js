@@ -42,6 +42,10 @@ export const MAX_OPEN_PER_PARTNER = 16;
 export const MESSAGES_PER_MINUTE = 60;
 export const BYTES_PER_MINUTE = 262144;
 export const ASKS_PER_MINUTE = 10;
+// A receipt of kind 4 goes at most once for each partner and session in UNKNOWN_EVERY seconds, and at most
+// UNKNOWN_PER_MINUTE of them in all in 60 seconds: it may answer a frame whose sender could not be verified (A7.1, A10).
+export const UNKNOWN_EVERY = 10;
+export const UNKNOWN_PER_MINUTE = 20;
 export const SPENT_KEPT_PER_PARTNER = 64;
 export const TRIES_DEFAULT = 30;
 export const U32 = 0xffffffff;
@@ -210,6 +214,8 @@ export class CarryState {
     this.askedAt = new Map();        // pair of an outgoing session -> when this party asked
     this.messagesSeen = new Map();   // pk hex -> [mono, bytes] of messages in the last minute
     this.asksSeen = new Map();       // pk hex -> [mono, 0] of asks answered in the last minute
+    this.unknownSaid = new Map();    // pair -> when a receipt of kind 4 last went to that partner for that session
+    this.unknownMinute = [];         // [mono, 0] of the receipts of kind 4 that went in the last minute
   }
 
   /** What a new process on the same home would have: the kept state, and nothing from the monotonic clock. */
@@ -281,9 +287,10 @@ export class CarryState {
     if (!int(most, 1, U32)) throw new RangeError("most is the number of tries, at least 1");
     const pair = pairOf(partnerPk, session);
     const out = this.durable.outgoing[pair];
-    if (!Object.hasOwn(this.durable.outgoing, pair) || out.closed || !(out.answered || out.deadline)) {
+    if (!Object.hasOwn(this.durable.outgoing, pair) || !(out.answered || out.deadline)) {
       throw new CarryRefused("carry_session_unknown", "no open session of this party's with that partner");
     }
+    if (out.closed) throw new CarryRefused("carry_session_closed", "that session is closed, by a close or by a receipt of kind 3 or 4 (A7.1): ask for a new one");
     if (content.length > profileIn.maxContent) throw new CarryRefused("carry_too_large", `${content.length} bytes, and the profile takes ${profileIn.maxContent}`);
     if (out.counter + 1 >= U32) throw new CarryRefused("carry_session_limit", "the counter is spent; ask for a new session");
     this.#room(partnerPk);
@@ -298,6 +305,35 @@ export class CarryState {
 
   counterOf(partnerPk, session) {
     return this.durable.outgoing[pairOf(partnerPk, session)].counter;
+  }
+
+  /**
+   * Whether send takes a message in this party's own session with the partner: answered, or one without a challenge,
+   * and not closed, by a close or by a receipt of kind 3 or 4 (A7.1).
+   */
+  sendable(partnerPk, session) {
+    const pair = pairOf(partnerPk, session);
+    if (!Object.hasOwn(this.durable.outgoing, pair)) return false;
+    const out = this.durable.outgoing[pair];
+    return (out.answered || out.deadline !== null) && !out.closed;
+  }
+
+  /**
+   * How many seconds ago, on this party's monotonic clock, the partner opened its newest session with this party that
+   * is still young, or null. Young is open, with its anchor, and opened less than lifetime - challengeWindow ago, the
+   * time a sender uses a session before it asks for a new one in the ordinary way (A7.2).
+   */
+  young(partnerPk, mono, profileIn) {
+    const prefix = toHex(partnerPk) + ":";
+    const most = profileIn.lifetime - profileIn.challengeWindow;
+    let youngest = null;
+    for (const [pair, t0] of this.anchors) {
+      const record = Object.hasOwn(this.durable.incoming, pair) ? this.durable.incoming[pair] : null;
+      if (pair.startsWith(prefix) && record !== null && record.challenged && !record.closed && mono - t0 < most) {
+        youngest = youngest === null ? mono - t0 : Math.min(youngest, mono - t0);
+      }
+    }
+    return youngest;
   }
 
   /** A session without a challenge, for a one-way medium: one deadline for all of it (A6.4). */
@@ -500,7 +536,26 @@ export class CarryState {
 
   #take(envelope, known, profileIn, mono, now, rnd, sealRnd) {
     const t = this.#tick(now);
-    const got = carry.read(envelope, this.keys, known, (pk, session) => this.#bindingFor(pk, session, mono));
+    let got;
+    try {
+      got = carry.read(envelope, this.keys, known, (pk, session) => this.#bindingFor(pk, session, mono));
+    } catch (error) {
+      const unplaced = error instanceof CarryRefused ? error.unplaced : null;
+      if (error.code === "carry_session_unknown" && unplaced !== null && unplaced.kind === carry.MESSAGE) {
+        // A bound message in a session no candidate for its hint has a challenge for, as after a restart that lost it: its
+        // signature is over N and cannot be checked, so each candidate is answered, in the mode its profile has, where
+        // the message has that mode (A7.1, A9 point 8).
+        const answers = [];
+        for (const pk of unplaced.candidates) {
+          const profilePk = typeof profileIn === "function" ? profileIn(pk) : profileIn;
+          if (unplaced.mode === (profilePk.mode === "sealed" ? carry.SEALED : carry.READABLE)) {
+            answers.push(...this.#unknown(pk, profilePk, unplaced.session, unplaced.counter, envelope, mono, sealRnd));
+          }
+        }
+        error.answers = answers;
+      }
+      throw error;
+    }
     try {
       return this.#taken(envelope, got, profileIn, mono, t, rnd, sealRnd);
     } catch (error) {
@@ -509,6 +564,35 @@ export class CarryState {
       if (error instanceof CarryRefused) error.reading = got;
       throw error;
     }
+  }
+
+  /**
+   * A receipt of the kind for the envelope, in the profile's mode. The same envelope gets the same receipt of a kind, byte
+   * for byte, so on a medium that loses frames the frames of several copies add up; the ephemeral key still comes from
+   * the seed and the receipt's own bytes, the kind among them (A4, A7).
+   */
+  #answer(pk, profileIn, receiptKind, session, counter, envelope, sealRnd) {
+    const rnd = sealRnd ?? sha256(carry.concat(RECEIPT_RND, sha256(envelope)));
+    return this.#write(pk, profileIn, carry.RECEIPT, 0, session, 0, 0, carry.receiptBody(receiptKind, session, counter, envelope), null, rnd);
+  }
+
+  /**
+   * [[pk, a receipt of kind 4]] for a message in a session not known here, or [] past the limits of A10: at most one for
+   * each partner and session in UNKNOWN_EVERY seconds, and at most UNKNOWN_PER_MINUTE in all in 60 seconds.
+   */
+  #unknown(pk, profileIn, session, counter, envelope, mono, sealRnd) {
+    const pair = pairOf(pk, session);
+    const last = this.unknownSaid.get(pair);
+    if (last !== undefined && mono - last < UNKNOWN_EVERY) return [];
+    const said = minute(this.unknownMinute, mono);
+    if (said.length >= UNKNOWN_PER_MINUTE) return [];
+    if (this.unknownSaid.size >= limits.records) {
+      // Kept in memory only, and never more than this: what is older than UNKNOWN_EVERY says nothing any more.
+      for (const [key, at] of this.unknownSaid) if (mono - at >= UNKNOWN_EVERY) this.unknownSaid.delete(key);
+    }
+    this.unknownSaid.set(pair, mono);
+    said.push([mono, 0]);
+    return [[pk, this.#answer(pk, profileIn, carry.SESSION_UNKNOWN, session, counter, envelope, sealRnd)]];
   }
 
   /** What A6 and A7 make of an envelope that was read and its sender verified. */
@@ -584,11 +668,32 @@ export class CarryState {
       const key = mark(pk, body.slice(1, 9), counter);
       const entry = Object.hasOwn(this.durable.outbox, key) ? this.durable.outbox[key] : null;
       if (entry === null || entry.sha256 !== toHex(body.slice(13, 45))) throw new CarryRefused("carry_receipt_unknown");
-      if (!entry.receipt) {
-        entry.receipt = true;
-        entry.envelope = null;
-        this.#save();
+      if (body[0] === carry.STORED || body[0] === carry.PROCESSED) {
+        if (!entry.receipt) {
+          entry.receipt = true;
+          entry.envelope = null;
+          this.#save();
+        }
+        return ["accepted", null, got];
       }
+      // Kind 3, not stored, is about this message: the others that wait each get their own answer. Kind 4, a session the
+      // partner does not know now, is about every message that waits in it: none goes again, and their outcome is
+      // unknown, since one may have been stored before a restart. Either way this party's own session is closed, as a
+      // close would close it, so no new message goes in it (A7.1). The bytes go and the mark and hash stay, as when the
+      // tries run out, so a late receipt of kind 1 still confirms its message; it opens nothing again.
+      let changed = false;
+      for (const [otherKey, other] of Object.entries(this.durable.outbox)) {
+        if ((otherKey === key || (body[0] === carry.SESSION_UNKNOWN && otherKey.startsWith(pair + ":"))) && other.envelope !== null) {
+          other.envelope = null;
+          changed = true;
+        }
+      }
+      if (Object.hasOwn(outgoing, pair) && !outgoing[pair].closed) {
+        outgoing[pair].closed = true;
+        outgoing[pair].closed_at = t;
+        changed = true;
+      }
+      if (changed) this.#save();
       return ["accepted", null, got];
     }
     return this.#message(envelope, got, pair, profileIn, mono, t, sealRnd);
@@ -599,10 +704,7 @@ export class CarryState {
     const { sender: pk, session, counter, deadline } = got;
     const digest = toHex(sha256(envelope));
     const trusted = profileIn.clockTrusted;
-    // The same message gets the same receipt, byte for byte, so on a medium that loses frames the frames of several
-    // copies add up. The ephemeral key still comes from the seed and the receipt's own bytes (A4).
-    const receiptRnd = sealRnd ?? sha256(carry.concat(RECEIPT_RND, fromHex(digest)));
-    const receipt = () => this.#write(pk, profileIn, carry.RECEIPT, 0, session, 0, 0, carry.receiptBody(carry.STORED, session, counter, envelope), null, receiptRnd);
+    const receipt = () => this.#answer(pk, profileIn, carry.STORED, session, counter, envelope, sealRnd);
 
     // Every message from a known partner counts, a copy too: a copy is answered with a receipt, and A10 has no limit apart
     // from this one on what that costs.
@@ -632,7 +734,13 @@ export class CarryState {
     if (!bound) {
       if (record && record.challenged) throw new CarryRefused("carry_binding_mismatch");
       if (!record) {
-        if (!profileIn.acceptUnchallenged) throw new CarryRefused("carry_session_unknown");
+        if (!profileIn.acceptUnchallenged) {
+          // The sender is verified here, since the message is not bound to a challenge: answered with a receipt of kind 4
+          // within the limits (A7.1).
+          const refused = new CarryRefused("carry_session_unknown");
+          refused.answers = this.#unknown(pk, profileIn, session, counter, envelope, mono, sealRnd);
+          throw refused;
+        }
         record = { challenged: false, nonce: null, highest: 0, closed: false, deadline, opened: null, closed_at: null, lifetime: null };
         isNew = true;
       }
@@ -640,7 +748,17 @@ export class CarryState {
     if (record.closed) throw new CarryRefused("carry_session_closed");
     if (record.challenged) {
       const t0 = this.anchors.get(pair);
-      if (t0 === undefined || mono - t0 > Math.min(record.lifetime, profileIn.lifetime)) throw new CarryRefused("carry_session_expired");
+      if (t0 === undefined || mono - t0 > record.lifetime) {
+        // Both reasons are final: an anchor lost at a restart never comes back, and a session past the lifetime it was
+        // opened with is over. The message is not stored and never will be, and a receipt of kind 3 says so, to every
+        // copy (A6.6 point 4, A7.1).
+        const refused = new CarryRefused("carry_session_expired");
+        refused.answers = [[pk, this.#answer(pk, profileIn, carry.NOT_STORED, session, counter, envelope, sealRnd)]];
+        throw refused;
+      }
+      // Only the profile is shorter now: set back, it takes the same bytes, so nothing goes back. A receipt of kind 3 would
+      // have the sender send the content again in a new session while this copy may still be taken, under another mark.
+      if (mono - t0 > profileIn.lifetime) throw new CarryRefused("carry_session_expired");
     }
     if (counter <= record.highest - WINDOW) throw new CarryRefused("carry_counter_too_old");
     if (deadline !== 0 && trusted) {

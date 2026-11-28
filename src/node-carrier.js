@@ -52,8 +52,9 @@ export const JITTER = 0.5;
 // to be read before it is answered.
 export const SLACK = 2;
 // A session a message went this many tries in without a receipt, with no later message in it confirmed, takes no new
-// message: the partner may have started again and taken it as expired (A6.8), and what it refuses is never answered over
-// the medium (A7), so every message after would be lost in it too. The next one asks for a new session.
+// message: the partner may have started again and taken it as expired (A6.8), and a partner from before 28 November 2026
+// answers no refusal over the medium (A7.1), so every message after would be lost in it too. The next one asks for a new
+// session. A partner that sends receipts of kind 3 and 4 closes the session sooner, with the first of them.
 export const UNANSWERED_TRIES = 3;
 // The newest refusal codes kept for a test or a log to read: in a long aamio serve the list grew for as long as it ran.
 export const REFUSALS_KEPT = 1000;
@@ -104,6 +105,10 @@ export class Carrier {
     this.control = new Map();    // id -> challenges and opens sent again through the window
     this.asks = new Map();
     this.answered = new Map();   // pair -> [partner pk, session, when its challenge came], in that order
+    // pairs of this party's own sessions the partner answered before it asked for a new session of its own while the last
+    // it opened was young: taken as a restart there, so no new message goes in them (A7.2).
+    this.stale = new Set();
+    this.endedSaid = new Set();  // partner, session, kind and counter of receipts of kind 3 and 4 said to the user
     // partner pk in hex -> the transport address it was last heard from fresh, or the home kept from before
     this.addresses = new Map(addresses ?? []);
     this.refused = [];               // the newest codes, for a test or a log to read
@@ -218,7 +223,8 @@ export class Carrier {
   }
 
   /**
-   * A refusal, kept here and never answered over the medium (A7), and said where the user sees it, as A7 asks.
+   * A refusal, kept here, and said where the user sees it, as A7 asks. answered says that a receipt of kind 3 or 4 went
+   * back for it (A7.1).
    *
    * Once the sender was verified, it is said once for each partner, session and code: a message in a session that has
    * expired, as each session with a challenge has after aamio starts again (A6.8), goes to attention, since it was not
@@ -226,11 +232,12 @@ export class Carrier {
    * counted and said at most once a minute, since anyone in range can send it. Until 22 November 2026 every refusal went
    * into a list that only tests read. The same as aamio-python's carrier.
    */
-  #refusedHere(code, reading = null) {
+  #refusedHere(code, reading = null, answered = false) {
     this.refused.push(code);
     if (this.refused.length > REFUSALS_KEPT) this.refused.splice(0, this.refused.length - REFUSALS_KEPT);
     if (reading === null) {
-      this.unverified.set(code, (this.unverified.get(code) ?? 0) + 1);
+      const counted = code + (answered ? ", answered with a receipt of kind 4" : "");
+      this.unverified.set(counted, (this.unverified.get(counted) ?? 0) + 1);
       this.#sayUnverified();
       return;
     }
@@ -239,15 +246,65 @@ export class Carrier {
     if (this.refusalsSaid.size >= SAID_KEPT) this.refusalsSaid.clear();
     this.refusalsSaid.add(said);
     const who = this.nameOf(reading.sender);
-    if (code === "carry_session_expired") {
+    if (code === "carry_session_expired" && answered) {
       this.attention("session_expired", `a message from ${who} came in a session this aamio can no longer take messages in, and was refused, so it `
         + "was not stored: the session was opened before this aamio started again, when its age can no longer be measured, or it has outlived "
-        + `its lifetime (contract 3, A6.8). Refusals are not answered over the medium, so ${who}'s aamio takes a new session after three `
-        + "tries without a receipt (A7), and what it sent in the old session has to be sent again from there.");
+        + `its lifetime (contract 3, A6.8). A receipt saying so went back (A7.1): ${who}'s aamio takes a new session when it reads it, or, `
+        + "if it is from before 28 November 2026, after three tries without a receipt, and what it sent in the old session has to be sent again "
+        + "from there.");
+      return;
+    }
+    if (code === "carry_session_expired") {
+      this.attention("session_expired", `a message from ${who} came in a session this aamio takes no messages in now, and was refused, so it was `
+        + `not stored: the profile for ${who} gives a session a shorter lifetime now than this one was opened with (contract 3, A6.6). Nothing `
+        + `went back, since with the profile set back the same bytes are taken; ${who}'s aamio takes a new session after three tries without a `
+        + "receipt (A7).");
       return;
     }
     this.log(`transport ${this.process.name}: ${KIND_NAMES.get(reading.kind) ?? "an envelope"} from ${who} was refused with ${code}, `
-      + "and refusals are not answered over the medium (contract 3, A7)");
+      + `and ${answered ? "a receipt saying so went back" : "nothing went back over the medium"} (contract 3, A7.1)`);
+  }
+
+  /**
+   * A receipt of kind 3 or 4 the state took (A7.1): this party's own session is closed, and what waited in it is over by
+   * the kind, so none of it goes again. The user hears it once, since it is signed and no guess.
+   */
+  #ended(pair, key, kind, pk) {
+    this.answered.delete(pair);
+    const over = [...this.messages].filter(([other, entry]) => pairOf(entry.pk, entry.session) === pair && this.state.outcome(other) !== "waiting")
+      .map(([other]) => other);
+    // A try of one still queued is dropped in #flush, as for a message whose receipt came.
+    for (const other of over) this.messages.delete(other);
+    const said = `${pair}:${kind}:${kind === carry.NOT_STORED ? key : ""}`;
+    if (this.endedSaid.has(said)) return;
+    if (this.endedSaid.size >= SAID_KEPT) this.endedSaid.clear();
+    this.endedSaid.add(said);
+    const who = this.nameOf(pk);
+    if (kind === carry.NOT_STORED) {
+      this.note(`${who} did not store ${key}: the session it went in had expired there, as after ${who}'s aamio started again or past its `
+        + "lifetime, so it never will (contract 3, A7.1). It is not sent again, and its outcome stays unknown in the outbox: send it again as a "
+        + `new message. The next message to ${who} asks for a new session.`);
+      return;
+    }
+    // The receipt's own message left this.messages as the receipt was taken.
+    const more = over.length;
+    this.note(`${who} did not know the session ${key} went in: it may have started again and forgotten it. `
+      + `${more ? `It and ${more} more that waited in the session are` : "It is"} not sent again, and the outcome is unknown, since a message may `
+      + `have arrived before it lost the session (contract 3, A7.1). The next message to ${who} asks for a new session.`);
+  }
+
+  /**
+   * An ask from a partner whose newest session with this party is young: taken as a restart there, so no message of this
+   * party's goes in a session of its own the partner answered before (A7.2). A guess, so it goes to the log.
+   */
+  #youngAsk(pk, now) {
+    const age = this.state.young(pk, now, this.profileOf(pk));
+    if (age === null) return;
+    const before = [...this.answered].filter(([pair, [answeredPk]]) => carry.equal(answeredPk, pk) && !this.stale.has(pair)).map(([pair]) => pair);
+    if (before.length === 0) return;
+    for (const pair of before) this.stale.add(pair);
+    this.log(`transport ${this.process.name}: ${this.nameOf(pk)} asked for a new session ${Math.floor(age)} s after opening one: taken as a restart, `
+      + "the next message to it goes in a new session");
   }
 
   /** What was turned away before a sender was known, counted by code, said at most once a minute (#refusedHere). */
@@ -286,13 +343,16 @@ export class Carrier {
   /**
    * The newest session of this party's with the partner whose challenge came less than seconds ago, or null. Null too when
    * a message in it went UNANSWERED_TRIES tries without a receipt and nothing later in it was confirmed (A7): the next
-   * message asks for a new session.
+   * message asks for a new session. Never one that is closed, by a close or by a receipt of kind 3 or 4 (A7.1), nor one
+   * the partner answered before it asked for a new session while its last was young (A7.2).
    */
   usableSession(partnerPk, seconds) {
     let found = null;
     const now = this.clock();
     for (const [pk, session, at] of this.answered.values()) if (carry.equal(pk, partnerPk) && now - at < seconds) found = session;
-    if (found !== null && this.state.unanswered(partnerPk, found, UNANSWERED_TRIES)) return null;
+    // Only the newest is a candidate: where it is closed or taken as lost at a restart, the older ones are too.
+    if (found === null || this.stale.has(pairOf(partnerPk, found)) || !this.state.sendable(partnerPk, found)) return null;
+    if (this.state.unanswered(partnerPk, found, UNANSWERED_TRIES)) return null;
     return found;
   }
 
@@ -385,8 +445,11 @@ export class Carrier {
       [result, reply, got] = this.state.deliver(envelope, this.known, this.profileOf, now, this.wall());
     } catch (error) {
       if (!(error instanceof CarryRefused)) throw error;
-      // Refusals stay here (A7): said where the user sees it and counted, never answered over the medium.
-      this.#refusedHere(error.code, error.reading);
+      // A refusal stays here (A7): said where the user sees it and counted. Two are answered over the medium, a session
+      // not known with a receipt of kind 4 and one expired for good with a receipt of kind 3 (A7.1): they go back where the
+      // refused frames came from, as every receipt does, each sealed to its own partner.
+      for (const [, answer] of error.answers) this.#queue(answer, source);
+      this.#refusedHere(error.code, error.reading, error.answers.length > 0);
       return;
     }
     if (source !== null && result === "accepted" && [carry.CHALLENGE, carry.OPEN, carry.MESSAGE].includes(got.kind)) {
@@ -421,6 +484,7 @@ export class Carrier {
       return;
     }
     if (got.kind === carry.ASK) {
+      this.#youngAsk(got.sender, now);
       // The challenge too is sent again with the same bytes until its open comes, or the window is gone; a try is left out
       // when the challenge and its open could no longer come through within it.
       const window = this.profileOf(got.sender).challengeWindow;
@@ -429,8 +493,10 @@ export class Carrier {
     }
     if (got.kind === carry.RECEIPT) {
       const counter = ((got.content[9] << 24) >>> 0) + (got.content[10] << 16) + (got.content[11] << 8) + got.content[12];
-      this.messages.delete(mark(got.sender, got.content.slice(1, 9), counter));
+      const key = mark(got.sender, got.content.slice(1, 9), counter);
+      this.messages.delete(key);
       this.#settled(pair, "open");
+      if (got.content[0] === carry.NOT_STORED || got.content[0] === carry.SESSION_UNKNOWN) this.#ended(pair, key, got.content[0], got.sender);
       return;
     }
     // A message: its receipt goes back. A bound one may have opened its session itself, its open lost (A6.2 point 6), and

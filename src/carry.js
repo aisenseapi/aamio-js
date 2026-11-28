@@ -34,8 +34,13 @@ export const OPEN = 5;
 export const CLOSE = 6;
 export const KINDS = [MESSAGE, RECEIPT, ASK, CHALLENGE, OPEN, CLOSE];
 export const BOUND = 0x01;
+// The kinds of receipt (A5). 3 and 4 answer a refusal, decided 28 November 2026 (A7.1): not stored, for good, and a
+// session not known here now. A reader from before knows only 1 and 2 and refuses the others as carry_bad_content.
 export const STORED = 1;
 export const PROCESSED = 2;
+export const NOT_STORED = 3;
+export const SESSION_UNKNOWN = 4;
+export const RECEIPT_KINDS = [STORED, PROCESSED, NOT_STORED, SESSION_UNKNOWN];
 
 export const READABLE_HEAD = 33;
 export const SEALED_OUTER = 43;
@@ -71,6 +76,11 @@ export class CarryRefused extends Error {
     // What was read of the envelope when it was refused after its sender was verified, so the carrier can say who it
     // came from (A7). null for a refusal before that.
     this.reading = null;
+    // A bound message in a session no candidate has a challenge for (A9 point 8): { mode, kind, session, counter,
+    // candidates }, who the hint may be and what the frame said, though its signature could not be checked. null otherwise.
+    this.unplaced = null;
+    // The receipts of kind 3 or 4 that go back for the refusal, [partner pk, envelope], in the order they were made (A7.1).
+    this.answers = [];
   }
 }
 
@@ -249,8 +259,8 @@ function checkContent(kind, counter, deadline, content, session) {
   }
   if (counter !== 0 || deadline !== 0) throw new CarryRefused("carry_bad_content", "only a message has a counter or a deadline");
   if (kind === RECEIPT) {
-    if (content.length !== RECEIPT_BODY || ![STORED, PROCESSED].includes(content[0]) || !equal(content.slice(1, 9), session)) {
-      throw new CarryRefused("carry_bad_content", "a receipt is 45 bytes about a message in its own session");
+    if (content.length !== RECEIPT_BODY || !RECEIPT_KINDS.includes(content[0]) || !equal(content.slice(1, 9), session)) {
+      throw new CarryRefused("carry_bad_content", "a receipt is 45 bytes of kind 1 to 4 about a message in its own session");
     }
   } else if (kind === CHALLENGE || kind === OPEN) {
     if (content.length !== NONCE_BYTES) throw new CarryRefused("carry_bad_content", "a challenge and an open carry the 16-byte nonce");
@@ -315,7 +325,13 @@ export function read(envelope, keys, known, bindingFor = null) {
   let pairs;
   if (flags & BOUND) {
     pairs = candidates.map((pk) => [pk, bindingFor ? bindingFor(pk, session) : null]).filter(([, binding]) => binding != null);
-    if (pairs.length === 0) throw new CarryRefused("carry_session_unknown");
+    if (pairs.length === 0) {
+      // The signature is over N, and there is none here: the sender cannot be verified. Who it may be goes with the
+      // refusal, so the state can answer a message with a receipt of kind 4 (A7.1).
+      const refused = new CarryRefused("carry_session_unknown");
+      refused.unplaced = { mode, kind, session, counter, candidates };
+      throw refused;
+    }
   } else pairs = candidates.map((pk) => [pk, null]);
   const found = pairs.find(([pk, binding]) => strictVerify(pk, concat(DOMAIN, pk, me, bind(binding), signed), signature));
   if (!found) throw new CarryRefused("carry_bad_signature");

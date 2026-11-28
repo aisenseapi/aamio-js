@@ -1,10 +1,11 @@
-// What a carrier refuses is said where the user sees it, and never answered over the medium.
+// What a carrier refuses is said where the user sees it, and answered over the medium only as A7.1 says.
 //
 // Contract 3, A7: refusals stay with the receiver, and are logged and shown there. Until 22 November 2026 every refusal
 // went into a list that only tests read, also a message refused because the session it came in had expired with a
 // restart, so that it was not stored (A6.8). A refusal from a verified sender is said once for each partner, session and
 // code, one in an expired session goes to attention, and what was turned away before a sender was known is counted and
-// said at most once a minute, since anyone in range can send it.
+// said at most once a minute, since anyone in range can send it. From 28 November 2026 a message in a session that
+// expired for good is answered with a receipt of kind 3, and one in a session not known here with one of kind 4 (A7.1).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -70,7 +71,10 @@ function askedAndChallenged() {
   return { atA, atB, session, opening };
 }
 
-test("a message in a session that expired with a restart goes to attention once, and nothing is answered", async () => {
+const queued = (carrier) => carrier.queue.map(([frames]) => carry.reassemble(frames));
+const hexOf = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+
+test("a message in a session that expired with a restart goes to attention once, and is answered not stored", async () => {
   const { atA, atB, session, opening } = askedAndChallenged();
   assert.equal(atB.deliver(opening, [pk("A")], PROFILE, 0, NOW)[0], "accepted");
   atB.restart();
@@ -82,15 +86,40 @@ test("a message in a session that expired with a restart goes to attention once,
   assert.deepEqual(at.carrier.refused, ["carry_session_expired"]);
   assert.deepEqual(at.notes.map(([state]) => state), ["session_expired"]);
   const said = at.notes[0][1];
-  assert.ok(said.includes("alice") && said.includes("not stored") && said.includes("sent again") && said.includes("A6.8"), said);
-  assert.deepEqual(at.carrier.queue, [], "nothing is answered over the medium");
-  assert.deepEqual(at.carrier.inbox, [], "and nothing was taken");
+  assert.ok(said.includes("alice") && said.includes("not stored") && said.includes("sent again") && said.includes("A6.8") && said.includes("went back"), said);
+  assert.deepEqual(at.carrier.inbox, [], "nothing was taken");
+  let answers = queued(at.carrier);
+  assert.equal(answers.length, 1, "a receipt of kind 3 goes back, and nothing else");
+  assert.deepEqual(carry.read(answers[0], keys("A"), [pk("B")]).content, carry.receiptBody(carry.NOT_STORED, session, 1, envelope));
 
   await hear(at, envelope);
-  await hear(at, atA.send(pk("B"), session, new TextEncoder().encode("igjen"), PROFILE));
+  const second = atA.send(pk("B"), session, new TextEncoder().encode("igjen"), PROFILE);
+  await hear(at, second);
 
   assert.deepEqual(at.carrier.refused, ["carry_session_expired", "carry_session_expired", "carry_session_expired"]);
   assert.equal(at.notes.length, 1, "a copy, and another message in the same session, are not said again");
+  answers = queued(at.carrier);
+  assert.equal(hexOf(answers[1]), hexOf(answers[0]), "every copy gets the same receipt of kind 3, byte for byte (A7)");
+  assert.deepEqual(carry.read(answers[2], keys("A"), [pk("B")]).content, carry.receiptBody(carry.NOT_STORED, session, 2, second));
+
+  // At the sender: the message is over, its outcome unknown on disk, and the session takes nothing new.
+  assert.equal(atA.deliver(answers[0], [pk("B")], PROFILE, 1, NOW)[0], "accepted");
+  assert.equal(atA.outcome(`${hexOf(pk("B"))}:${hexOf(session)}:1`), "unknown");
+  assert.equal(atA.outcome(`${hexOf(pk("B"))}:${hexOf(session)}:2`), "waiting");
+  assert.equal(atA.sendable(pk("B"), session), false);
+  assert.equal(atA.deliver(answers[0], [pk("B")], PROFILE, 2, NOW)[0], "accepted", "the same receipt again changes nothing");
+});
+
+test("a profile shorter now refuses and answers nothing, since the same bytes may be taken later", () => {
+  const { atA, atB, session, opening } = askedAndChallenged();
+  assert.equal(atB.deliver(opening, [pk("A")], PROFILE, 0, NOW)[0], "accepted");
+  const shorter = profile({ mode: "sealed", lifetime: 100 });
+  const envelope = atA.send(pk("B"), session, new TextEncoder().encode("hei"), PROFILE);
+  assert.throws(() => atB.deliver(envelope, [pk("A")], shorter, 200, NOW),
+    (error) => error.code === "carry_session_expired" && error.answers.length === 0);
+  assert.equal(atB.deliver(envelope, [pk("A")], PROFILE, 201, NOW)[0], "accepted", "set back, the same bytes are taken");
+  assert.throws(() => atB.deliver(atA.send(pk("B"), session, new TextEncoder().encode("sent"), PROFILE), [pk("A")], PROFILE, 601, NOW),
+    (error) => error.code === "carry_session_expired" && error.answers.length === 1 && same(error.answers[0][0], pk("A")));
 });
 
 test("another refusal from a known partner is logged once, with its kind and code", async () => {
@@ -104,7 +133,7 @@ test("another refusal from a known partner is logged once, with its kind and cod
   assert.deepEqual(at.carrier.refused, ["carry_nonce_unknown", "carry_nonce_unknown"]);
   const said = at.lines.filter((line) => line.includes("carry_nonce_unknown"));
   assert.equal(said.length, 1, at.lines.join("\n"));
-  assert.ok(said[0].includes("an open from alice") && said[0].includes("not answered over the medium") && said[0].includes("transport stub"), said[0]);
+  assert.ok(said[0].includes("an open from alice") && said[0].includes("nothing went back over the medium") && said[0].includes("transport stub"), said[0]);
   assert.deepEqual(at.notes, []);
   assert.deepEqual(at.carrier.queue, []);
 });

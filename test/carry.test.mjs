@@ -130,6 +130,7 @@ test("the largest content, one byte more, what a writer refuses, and the frame r
 test("every scenario, step by step, with the state kept in a real file", () => {
   const root = mkdtempSync(join(tmpdir(), "aamio-carry-"));
   try {
+    const nameOf = new Map(Object.keys(vectors.parties).map((name) => [hex(pk(name)), name]));
     vectors.scenarios.forEach((scenario, number) => {
       const state = {};
       for (const row of scenario.parties) {
@@ -155,19 +156,38 @@ test("every scenario, step by step, with the state kept in a real file", () => {
           const [, envelope] = party.state.ask(pk(step.to), party.profile, step.mono, { session: unhex(step.session), rnd: sealRnd });
           assert.equal(hex(envelope), step.envelope, where);
         } else if (step.op === "send") {
-          const envelope = party.state.send(pk(step.to), unhex(step.session), unhex(step.content), party.profile, { deadline: step.deadline, rnd: sealRnd });
-          assert.equal(hex(envelope), step.envelope, where);
+          let envelope = null, refused = null;
+          try {
+            envelope = party.state.send(pk(step.to), unhex(step.session), unhex(step.content), party.profile, { deadline: step.deadline, rnd: sealRnd });
+          } catch (error) {
+            if (!(error instanceof carry.CarryRefused)) throw error;
+            refused = error.code;
+          }
+          // A session closed, by a close or by a receipt of kind 3 or 4, takes nothing new (A7.1).
+          if (refused !== null) assert.deepEqual(["refused", refused], [step.result, step.code], where);
+          else assert.equal(hex(envelope), step.envelope, where);
         } else if (step.op === "sent") party.state.rememberSent(pk(step.to), unhex(step.session), step.counter, unhex(step.envelope));
+        else if (step.op === "outcome") assert.equal(party.state.outcome(mark(pk(step.to), unhex(step.session), step.counter)), step.outcome, where);
+        else if (step.op === "profile") {
+          // The user changed the profile: what follows is taken under the new one (A6.6 point 4).
+          const p = step.profile;
+          party.profile = profile({ mode: p.mode, challenge: p.challenge, acceptUnchallenged: p.accept_unchallenged, lifetime: p.lifetime,
+            challengeWindow: p.challenge_window, clockTrusted: p.clock_trusted });
+        }
         else {
-          let result, reply, refused = null;
+          let result, reply, refused = null, answers = [];
           try {
             [result, reply] = party.state.deliver(unhex(step.envelope), party.known, party.profile, step.mono, step.now, { rnd: step.rnd ? unhex(step.rnd) : null, sealRnd });
           } catch (error) {
             if (!(error instanceof carry.CarryRefused)) throw error;
             refused = error.code;
+            answers = error.answers.map(([answerPk, answer]) => ({ to: nameOf.get(hex(answerPk)), envelope: hex(answer) }));
           }
-          if (refused !== null) assert.deepEqual(["refused", refused], [step.result, step.code], where);
-          else {
+          if (refused !== null) {
+            assert.deepEqual(["refused", refused], [step.result, step.code], where);
+            // The receipts of kind 3 or 4 that go back for the refusal, each to its own party, byte for byte (A7.1).
+            assert.deepEqual(answers, step.replies ?? [], where);
+          } else {
             assert.equal(result, step.result, where);
             assert.equal(reply ? hex(reply) : undefined, step.reply, where);
           }
