@@ -109,6 +109,7 @@ export class Carrier {
     // it opened was young: taken as a restart there, so no new message goes in them (A7.2).
     this.stale = new Set();
     this.endedSaid = new Set();  // partner, session, kind and counter of receipts of kind 3 and 4 said to the user
+    this.ended = new Map();      // mark -> why a receipt of kind 3 or 4 ended it in this process, for the answer of a send
     // partner pk in hex -> the transport address it was last heard from fresh, or the home kept from before
     this.addresses = new Map(addresses ?? []);
     this.refused = [];               // the newest codes, for a test or a log to read
@@ -249,7 +250,7 @@ export class Carrier {
     if (code === "carry_session_expired" && answered) {
       this.attention("session_expired", `a message from ${who} came in a session this aamio can no longer take messages in, and was refused, so it `
         + "was not stored: the session was opened before this aamio started again, when its age can no longer be measured, or it has outlived "
-        + `its lifetime (contract 3, A6.8). A receipt saying so went back (A7.1): ${who}'s aamio takes a new session when it reads it, or, `
+        + `its lifetime (contract 3, A6.8). A receipt saying so is queued to go back (A7.1): ${who}'s aamio takes a new session when it reads it, or, `
         + "if it is from before 28 November 2026, after three tries without a receipt, and what it sent in the old session has to be sent again "
         + "from there.");
       return;
@@ -262,35 +263,66 @@ export class Carrier {
       return;
     }
     this.log(`transport ${this.process.name}: ${KIND_NAMES.get(reading.kind) ?? "an envelope"} from ${who} was refused with ${code}, `
-      + `and ${answered ? "a receipt saying so went back" : "nothing went back over the medium"} (contract 3, A7.1)`);
+      + `and ${answered ? "a receipt saying so is queued to go back" : "nothing went back over the medium"} (contract 3, A7.1)`);
+  }
+
+  /** Why a message is over before its receipt, for the answer a send gives while this process lives (endedBy). */
+  #end(key, why) {
+    if (this.ended.size >= SAID_KEPT) this.ended.delete(this.ended.keys().next().value);
+    this.ended.set(key, why);
+  }
+
+  /**
+   * not_stored, session_unknown or session_unknown_other when a receipt of kind 3 or 4 ended the message in this process,
+   * else null: kind 3 for it, kind 4 for it, or kind 4 for another message in its session (A7.1).
+   */
+  endedBy(key) {
+    return this.ended.get(key) ?? null;
   }
 
   /**
    * A receipt of kind 3 or 4 the state took (A7.1): this party's own session is closed, and what waited in it is over by
    * the kind, so none of it goes again. The user hears it once, since it is signed and no guess.
+   *
+   * The session stays among those answered, closed: the newest decides what the next message uses, and taken out, a
+   * session answered before it, as young, was chosen instead (the review of 28 November 2026).
    */
   #ended(pair, key, kind, pk) {
-    this.answered.delete(pair);
     const over = [...this.messages].filter(([other, entry]) => pairOf(entry.pk, entry.session) === pair && this.state.outcome(other) !== "waiting")
       .map(([other]) => other);
     // A try of one still queued is dropped in #flush, as for a message whose receipt came.
-    for (const other of over) this.messages.delete(other);
+    for (const other of over) {
+      this.messages.delete(other);
+      this.#end(other, "session_unknown_other");
+    }
+    // A message confirmed before keeps its receipt: a late kind 3 or 4 for it ends the session, not the message.
+    const confirmed = this.state.outcome(key) === "confirmed";
+    if (!confirmed) this.#end(key, kind === carry.NOT_STORED ? "not_stored" : "session_unknown");
     const said = `${pair}:${kind}:${kind === carry.NOT_STORED ? key : ""}`;
     if (this.endedSaid.has(said)) return;
     if (this.endedSaid.size >= SAID_KEPT) this.endedSaid.clear();
     this.endedSaid.add(said);
     const who = this.nameOf(pk);
-    if (kind === carry.NOT_STORED) {
+    if (kind === carry.NOT_STORED && !confirmed) {
       this.note(`${who} did not store ${key}: the session it went in had expired there, as after ${who}'s aamio started again or past its `
         + "lifetime, so it never will (contract 3, A7.1). It is not sent again, and its outcome stays unknown in the outbox: send it again as a "
         + `new message. The next message to ${who} asks for a new session.`);
       return;
     }
     // The receipt's own message left this.messages as the receipt was taken.
-    const more = over.length;
-    this.note(`${who} did not know the session ${key} went in: it may have started again and forgotten it. `
-      + `${more ? `It and ${more} more that waited in the session are` : "It is"} not sent again, and the outcome is unknown, since a message may `
-      + `have arrived before it lost the session (contract 3, A7.1). The next message to ${who} asks for a new session.`);
+    const others = over.length;
+    let ending = confirmed ? `The message ${key} was confirmed before and stays confirmed.`
+      : `The message ${key} is not sent again, and its outcome is unknown, since it may have arrived before ${who} lost the session.`;
+    if (others) {
+      ending += ` ${others} other message${others === 1 ? "" : "s"} that waited in the session ${others === 1 ? "is" : "are"} not sent again either, `
+        + `and ${others === 1 ? "its" : "their"} outcome is unknown.`;
+    }
+    if (kind === carry.NOT_STORED) {
+      this.note(`${who} closed the session ${key} went in: it has expired there (contract 3, A7.1). ${ending} The next message to ${who} asks for a new session.`);
+      return;
+    }
+    this.note(`${who} did not know the session ${key} went in: it may have started again and forgotten it (contract 3, A7.1). ${ending} `
+      + `The next message to ${who} asks for a new session.`);
   }
 
   /**

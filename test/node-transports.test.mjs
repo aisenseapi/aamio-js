@@ -727,3 +727,45 @@ test("a send and a read over a transport go whole when the trace and the archive
   assert.deepEqual(await b.read({ wait: 0 }), [], "handed over once, though nothing was archived or traced");
 });
 
+
+/**
+ * The review of 28 November 2026: a send that a receipt of kind 3 or 4 ended on its first try said that no receipt came
+ * and its tries were used. b starts again with its carrier state kept, or with it gone, and a's next message in the old
+ * session ends as unknown at once; the answer says why, and the message after goes in a new session (contract 3, A7.1).
+ */
+async function oldSessionAfterRestart(t, forget) {
+  const made = await homes(t);
+  await made.b.startTransports();
+  const first = await made.a.send("b", { text: "før omstarten" });
+  assert.equal(first.status, "confirmed", JSON.stringify(first));
+  const kept = made.b.transportService().carry().path;
+  await made.b.close();
+  if (forget) rmSync(kept, { force: true });
+  const b = await made.open("b");
+  await b.startTransports();
+  made.a.workBudget = 5;
+  const lost = await made.a.send("b", { text: "i den gamle økten" });
+  made.a.workBudget = undefined;
+  const after = await made.a.send("b", { text: "etter omstarten" });
+  return { first, lost, after, tries: made.a.transportService().carry().durable.outbox[lost.mark]?.tries };
+}
+
+test("after the partner started again, its receipt of kind 3 ends the message at once, and the answer says it was not stored", async (t) => {
+  const { first, lost, after, tries } = await oldSessionAfterRestart(t, false);
+  assert.equal(lost.status, "unknown", JSON.stringify(lost));
+  assert.equal(lost.mark.split(":")[1], first.mark.split(":")[1]);
+  assert.ok(lost.note.includes("did not store it") && !lost.note.includes("No receipt came"), lost.note);
+  assert.ok(tries <= 2, `tries ${tries}`);
+  assert.equal(after.status, "confirmed");
+  assert.notEqual(after.mark.split(":")[1], first.mark.split(":")[1]);
+});
+
+test("after the partner lost its state, its receipt of kind 4 ends the message at once, and the answer says the session is not known", async (t) => {
+  const { first, lost, after, tries } = await oldSessionAfterRestart(t, true);
+  assert.equal(lost.status, "unknown", JSON.stringify(lost));
+  assert.equal(lost.mark.split(":")[1], first.mark.split(":")[1]);
+  assert.ok(lost.note.includes("no longer knows the session") && !lost.note.includes("No receipt came"), lost.note);
+  assert.ok(tries <= 2, `tries ${tries}`);
+  assert.equal(after.status, "confirmed");
+  assert.notEqual(after.mark.split(":")[1], first.mark.split(":")[1]);
+});

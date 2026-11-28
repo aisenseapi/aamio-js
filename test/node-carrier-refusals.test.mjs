@@ -86,7 +86,7 @@ test("a message in a session that expired with a restart goes to attention once,
   assert.deepEqual(at.carrier.refused, ["carry_session_expired"]);
   assert.deepEqual(at.notes.map(([state]) => state), ["session_expired"]);
   const said = at.notes[0][1];
-  assert.ok(said.includes("alice") && said.includes("not stored") && said.includes("sent again") && said.includes("A6.8") && said.includes("went back"), said);
+  assert.ok(said.includes("alice") && said.includes("not stored") && said.includes("sent again") && said.includes("A6.8") && said.includes("queued to go back"), said);
   assert.deepEqual(at.carrier.inbox, [], "nothing was taken");
   let answers = queued(at.carrier);
   assert.equal(answers.length, 1, "a receipt of kind 3 goes back, and nothing else");

@@ -931,9 +931,12 @@ export class Service {
     const state = this.carry();
     await this.wait(() => state.outcome(key) !== "waiting", until);
     let outcome = state.outcome(key);
+    // Why it is over before its receipt, when a receipt of kind 3 or 4 ended it in this process (A7.1): without it, an
+    // unknown outcome read as tries used without a receipt (the review of 28 November 2026).
+    const ended = outcome === "unknown" ? this.running.get(name)?.carrier?.endedBy(key) ?? null : null;
     if (outcome === "waiting") outcome = this.running.get(name)?.carrier?.handedOver(key) ? "handed_over" : "queued";
     return { via: name, profile: route.profile, mark: key, status: outcome, sha256: written.sha256, bytes: envelope.length, sealed: envelope[MAGIC.length] === SEALED,
-      waited: Math.floor(until - began) };
+      waited: Math.floor(until - began), ended };
   }
 
   /**

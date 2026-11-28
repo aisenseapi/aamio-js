@@ -101,7 +101,7 @@ test("a device that forgot the session answers with kind 4, and the sender stops
   assert.equal(alice.carrier.usableSession(pk("B"), YOUNG), null, "the next message asks for a new session");
   assert.equal(alice.state.sendable(pk("B"), session), false);
   assert.equal(alice.notes.length, 1, alice.notes.join("\n"));
-  assert.ok(alice.notes[0].includes("bob did not know the session") && alice.notes[0].includes("1 more"), alice.notes[0]);
+  assert.ok(alice.notes[0].includes("bob did not know the session") && alice.notes[0].includes("1 other message that waited in the session"), alice.notes[0]);
   await hear(alice, answers[0][0]);
   assert.equal(alice.notes.length, 1, "the same receipt again is not said again");
   // A late receipt of kind 1 for the first still confirms it, and opens nothing.
@@ -220,4 +220,129 @@ test("an ask when the last session is old is the ordinary one", async () => {
   await hear(alice, bob.ask(pk("A"), PROFILE, YOUNG)[1]);
 
   assert.deepEqual(alice.lines.filter((line) => line.includes("taken as a restart")), []);
+});
+
+// Release check of 28 November, point 2: the one new write is the sender's, when kind 3 or 4 closes its session. When it
+// fails, nothing more is answered until a restart reads the file, which still has the session open and both messages
+// waiting; the next receipt of kind 4 for them closes it then. The receiver writes only the time floor it kept before,
+// and when that fails, nothing goes back.
+test("a receipt of kind 4 whose write fails changes nothing that is kept, and a receiver whose floor cannot be kept sends none", async () => {
+  const { mkdtempSync, mkdirSync, rmSync, rmdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "aamio-kind-4-store-"));
+  try {
+    const pathA = join(root, "a", "carry.json");
+    const stateA = new CarryState(keys("A"), pathA);
+    const [session, ask] = stateA.ask(pk("B"), PROFILE, 0);
+    const [, challenge] = new CarryState(keys("B")).deliver(ask, [pk("A")], PROFILE, 0, NOW);
+    stateA.deliver(challenge, [pk("B")], PROFILE, 0, NOW);
+    const sent = [stateA.send(pk("B"), session, text("en"), PROFILE), stateA.send(pk("B"), session, text("to"), PROFILE)];
+    let answer = null;
+    try {
+      new CarryState(keys("B")).deliver(sent[1], [pk("A")], PROFILE, 0, NOW);
+    } catch (error) {
+      answer = error.answers[0][1];
+    }
+    mkdirSync(pathA + ".tmp");
+    assert.throws(() => stateA.deliver(answer, [pk("B")], PROFILE, 1, NOW + 1), (error) => error.code === "carry_storage_failed");
+    rmdirSync(pathA + ".tmp");
+    const again = new CarryState(keys("A"), pathA);
+    const hexOf = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const marks = [1, 2].map((counter) => `${hexOf(pk("B"))}:${hexOf(session)}:${counter}`);
+    assert.deepEqual(marks.map((key) => again.outcome(key)), ["waiting", "waiting"]);
+    assert.equal(again.sendable(pk("B"), session), true);
+    assert.equal(again.deliver(answer, [pk("B")], PROFILE, 0, NOW + 2)[0], "accepted");
+    assert.deepEqual(marks.map((key) => again.outcome(key)), ["unknown", "unknown"]);
+    assert.equal(again.sendable(pk("B"), session), false);
+
+    const pathB = join(root, "b", "carry.json");
+    mkdirSync(pathB + ".tmp", { recursive: true });
+    assert.throws(() => new CarryState(keys("B"), pathB).deliver(sent[1], [pk("A")], PROFILE, 0, NOW),
+      (error) => error.code === "carry_storage_failed" && error.answers.length === 0);
+    rmdirSync(pathB + ".tmp");
+    assert.throws(() => new CarryState(keys("B"), pathB).deliver(sent[1], [pk("A")], PROFILE, 0, NOW),
+      (error) => error.code === "carry_session_unknown" && error.answers.length === 1 && same(error.answers[0][0], pk("A")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// alice asked bob for two sessions, a second apart, and bob took both opens: bob's state, the older and the newer.
+async function twoYoungSessions(alice, clock) {
+  const bob = new CarryState(keys("B"));
+  const openOne = async () => {
+    const session = alice.carrier.open(pk("B"));
+    const [, challenge] = bob.deliver(queued(alice).at(-1)[0], [pk("A")], PROFILE, clock.now, NOW);
+    await hear(alice, challenge);
+    assert.equal(bob.deliver(queued(alice).at(-1)[0], [pk("A")], PROFILE, clock.now, NOW)[0], "accepted");
+    return session;
+  };
+  const older = await openOne();
+  clock.now += 1;
+  return { bob, older, newer: await openOne() };
+}
+
+test("a receipt of kind 3 or 4 for the newest of two young sessions leaves neither for the next message", async () => {
+  // The review of 28 November 2026: the session a receipt of kind 3 or 4 closed was taken out of those answered, and the
+  // next message went in the one answered before it, as young. Now the newest decides; a late negative receipt for the
+  // older one leaves the newer in use.
+  for (const kind of [carry.NOT_STORED, carry.SESSION_UNKNOWN]) {
+    for (const newest of [true, false]) {
+      const clock = { now: 1000 };
+      const alice = side("A", ["B"], clock);
+      let { bob, older, newer } = await twoYoungSessions(alice, clock);
+      const key = alice.carrier.send(pk("B"), newest ? newer : older, text("test"));
+      const wire = queued(alice).at(-1)[0];
+      if (kind === carry.NOT_STORED) bob.restart();
+      else bob = new CarryState(keys("B"));
+      let answer = null;
+      try {
+        bob.deliver(wire, [pk("A")], PROFILE, clock.now, NOW);
+      } catch (error) {
+        answer = error.answers[0][1];
+      }
+      assert.equal(carry.read(answer, keys("A"), [pk("B")]).content[0], kind);
+      await hear(alice, answer);
+      assert.equal(alice.state.outcome(key), "unknown");
+      const usable = alice.carrier.usableSession(pk("B"), YOUNG);
+      if (newest) assert.equal(usable, null, `kind ${kind}, the newest`);
+      else assert.ok(same(usable, newer), `kind ${kind}, the older`);
+      assert.equal(alice.carrier.endedBy(key), kind === carry.NOT_STORED ? "not_stored" : "session_unknown");
+    }
+  }
+});
+
+test("a late receipt of kind 4 for a message confirmed before keeps it confirmed in what the user hears", async () => {
+  const clock = { now: 1000 };
+  const alice = side("A", ["B"], clock);
+  const { bob, session } = await openedAt(alice);
+  const opening = queued(alice).map(([envelope]) => envelope).find((envelope) => kindOf(envelope) === carry.OPEN);
+  assert.equal(bob.deliver(opening, [pk("A")], PROFILE, 0, NOW)[0], "accepted");
+  const first = alice.carrier.send(pk("B"), session, text("en"));
+  const second = alice.carrier.send(pk("B"), session, text("to"));
+  const sent = queued(alice).slice(-2).map(([envelope]) => envelope);
+  await hear(alice, bob.deliver(sent[0], [pk("A")], PROFILE, 1, NOW)[1]);
+  assert.equal(alice.state.outcome(first), "confirmed");
+  try {
+    new CarryState(keys("B")).deliver(sent[0], [pk("A")], PROFILE, 0, NOW);
+  } catch (error) {
+    await hear(alice, error.answers[0][1]);
+  }
+  assert.equal(alice.state.outcome(first), "confirmed");
+  assert.equal(alice.state.outcome(second), "unknown");
+  assert.equal(alice.notes.length, 1, alice.notes.join("\n"));
+  assert.ok(alice.notes[0].includes(`${first} was confirmed before and stays confirmed`) && alice.notes[0].includes("1 other message that waited in the session"), alice.notes[0]);
+  assert.equal(alice.carrier.endedBy(first), null);
+  assert.equal(alice.carrier.endedBy(second), "session_unknown_other");
+});
+
+test("kind 4 goes only to the candidates whose profile has the mode of the message", () => {
+  // Two known keys share a hint and have profiles of different modes, which the vectors cannot hold: a readable bound
+  // message is answered to the one whose profile is readable, and to no other (A7.1).
+  const readable = profile({ mode: "readable" });
+  const profiles = new Map([[Buffer.from(pk("D")).toString("hex"), PROFILE], [Buffer.from(pk("E")).toString("hex"), readable]]);
+  const message = carry.write(keys("E"), pk("B"), carry.READABLE, carry.MESSAGE, carry.BOUND, new Uint8Array(8), 1, 0, text("hei"), { binding: new Uint8Array(16) });
+  assert.throws(() => new CarryState(keys("B")).deliver(message, [pk("D"), pk("E")], (key) => profiles.get(Buffer.from(key).toString("hex")), 0, NOW),
+    (error) => error.code === "carry_session_unknown" && error.answers.length === 1 && same(error.answers[0][0], pk("E")));
 });
