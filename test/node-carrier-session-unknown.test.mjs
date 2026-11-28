@@ -208,6 +208,7 @@ test("an ask from a partner whose last session is young moves the next message t
 });
 
 test("an ask when the last session is old is the ordinary one", async () => {
+  // This guards behaviour that is not to change, so it passes on 0.8.3 too: an ask after L - W is no restart.
   const clock = { now: 1000 };
   const alice = side("A", ["B"], clock);
   const { bob } = await openedAt(alice);
