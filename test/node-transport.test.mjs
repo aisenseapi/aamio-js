@@ -875,9 +875,9 @@ async function askedAndAnswered(clock, medium, atB, chosen) {
 }
 
 test("a session a message went three tries in without a receipt takes no new message", async () => {
-  // B started again takes A's session as expired (A6.8) and refuses what comes in it without a word over the medium
-  // (A7). Once a message in it has gone three tries without a receipt, the next message asks for a new session; a receipt
-  // that comes after all makes the session usable again.
+  // Still the rule for a partner that answers nothing (A7, A7.1): B here never answers, as one from before 28 November that
+  // started again and took A's session as expired (A6.8). Once a message in it has gone three tries without a receipt, the
+  // next message asks for a new session; a receipt that comes after all makes the session usable again.
   const clock = new Clock();
   const atB = new CarryState(B);
   const medium = new Medium(1000, 128);
