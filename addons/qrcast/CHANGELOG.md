@@ -5,6 +5,11 @@ committed; it is tagged on release, and the two are the same day. Every entry
 says what changed for somebody using it. The version is the one the add-on has
 for aamio-python and aamio-php, and a number says the same of all three.
 
+## 0.3.0 - 2026-11-28
+
+- Nothing changed in this runtime. The number is the same in all three: the add-on for aamio-python now needs Python
+  3.11 and Pillow 13, and opens a picture only with the decoder its first bytes name.
+
 ## 0.2.1 - 2026-11-27
 
 - The examples, the help and the manifest name the documentation address `00:00:5E:00:53:01` for Bluetooth

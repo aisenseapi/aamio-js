@@ -4,6 +4,14 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.3 - 2026-11-28
+
+- No request follows a redirect, a fetch handed in included: each is asked for with `redirect: "manual"`. In Node and
+  in Workers a 301, 302, 303, 307 or 308 is said as the status it is; a browser gives back an answer it keeps closed,
+  with status 0, which is said as no answer. Until now the headers went along to where the redirect pointed, `X-Read`,
+  which reads a thread, and `X-Scope`, and a send went again with its body on 307 and 308. aamio.at answers with no
+  redirect, so one comes from something in between (the health and security check of 28 November).
+
 ## 0.8.2 - 2026-11-27
 
 - `aamio board answer` has help of its own and says where the answer goes. Before stopping another aamio that holds

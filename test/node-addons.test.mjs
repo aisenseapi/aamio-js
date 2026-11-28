@@ -360,7 +360,10 @@ test("a manifest says what a command takes, and help comes from it with nothing 
 
 test("a command goes through the process with what the core resolved, and nothing else", async (t) => {
   const { home } = await settled(t);
-  const { ran: marker } = await install(home);
+  // Nothing here is meant to reach the deadline, so it is far from what a busy machine needs to start a process: with
+  // 2 seconds a run stopped one of the calls below and said only that raw was missing (the health and security check
+  // of 28 November 2026).
+  const { ran: marker } = await install(home, { manifest: manifestFor("demo2", { deadline: 30 }) });
   const runtime = await open(t, home);
   const partner = "k".repeat(42) + "A";
   await runtime.partnerAdd("bob", partner);
@@ -377,7 +380,7 @@ test("a command goes through the process with what the core resolved, and nothin
   const pong = await call(["ping", "--word", "hei"]);
   assert.equal(pong.code, 0);
   assert.deepEqual(pong.out, {
-    pong: true, kind: "command", name: "ping", arguments: { word: "hei" }, subject: null, own_key: null, here: null, media: null, state_dir: join(home, "addons", "demo2"), deadline_seconds: 2,
+    pong: true, kind: "command", name: "ping", arguments: { word: "hei" }, subject: null, own_key: null, here: null, media: null, state_dir: join(home, "addons", "demo2"), deadline_seconds: 30,
     aamio: { version: CORE_VERSION, runtime: "node" }, home_env: null, addons_env: null, addon_env: "2", secret: null, passthru: null,
   });
   assert.equal(existsSync(join(home, "addons", "demo2")), true, "the add-on has a directory of its own");
@@ -432,7 +435,9 @@ test("a command goes through the process with what the core resolved, and nothin
 
   // The bytes as they are, a refusal with its own code, and what the add-on wrote for the user.
   const bytes = await call(["bytes"]);
-  assert.deepEqual([bytes.code, bytes.raw.toString("utf8"), bytes.out], [0, "raw\n", undefined]);
+  // What the call said comes first, so a run that went wrong says how.
+  assert.deepEqual([bytes.code, bytes.out, Buffer.isBuffer(bytes.raw)], [0, undefined, true], JSON.stringify({ code: bytes.code, out: bytes.out }));
+  assert.equal(bytes.raw.toString("utf8"), "raw\n");
   const heard = [];
   const failed = await call(["fail"], { stderr: (text) => heard.push(text) });
   assert.deepEqual([failed.code, failed.out], [3, { status: "no", fix: "x" }]);

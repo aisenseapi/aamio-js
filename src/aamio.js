@@ -1197,7 +1197,15 @@ export class Aamio {
     // the global object with "Illegal invocation". Node does not check, which
     // is how every call from a browser failed from 0.1.0 until 0.4.1 while
     // every test here passed. The wrapper calls it with no receiver at all.
-    this.fetch = (input, init) => fetch(input, init);
+    //
+    // And a redirect is an answer, never followed. fetch followed one and sent
+    // the headers along to wherever it pointed, X-Read, the capability to read
+    // a thread, and X-Scope among them, to another port or another host (the
+    // health and security check of 28 November 2026). aamio answers with none,
+    // so a redirect comes from something in between. Node and Workers hand the
+    // 3xx back as it is, and it is said as the status it is; a browser hands
+    // back an answer it keeps closed, with status 0, which is said as no answer.
+    this.fetch = (input, init) => fetch(input, { ...init, redirect: "manual" });
     this.presence = new Presence(this);
     this.board = new Board(this, board);
     this.boardInbox = null;
