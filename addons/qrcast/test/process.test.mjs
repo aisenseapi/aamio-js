@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import * as soundCard from "../../earshot/src/card.js";
 import * as camera from "../src/camera.js";
 import { NothingSeen, Refused, Unreachable, Unreadable } from "../src/errors.js";
@@ -315,7 +316,7 @@ test("read is done here by default and sends nothing, and with aisense the pictu
   assert.deepEqual(said.result.card, { kind: "scope", address: ADDRESS, name: "stue-tv", expires_at: NOW + 3600 });
   assert.equal(said.result.next, `aamio scope add stue-tv --address ${ADDRESS}, then aamio board post offer TITLE TEXT --scope stue-tv (or need). The post opens an inbox of its own, and an answer to it comes there: read it with aamio read.`);
   assert.equal(said.result.note, processOf.SEEN + " It is good until 2026-11-08T16:00:00Z.");
-  assert.deepEqual(Object.keys(said.result), ["status", "card", "note", "next", "engine"]);
+  assert.deepEqual(Object.keys(said.result), ["status", "card", "signature", "note", "next", "engine"]);
 
   w = world({ texts: [CARD] });
   said = await handle(request("tool", "aamio_addon_qrcast_read", { file: picture("two.png"), engine: "aisense" }), w.seams());
@@ -425,7 +426,7 @@ test("scan stops at the first card and lets the camera go, and says what it saw 
   let w = world({ frames: [frame(640, 480, "empty"), frame(640, 480, "ad"), frame(640, 480, "card"), frame(640, 480, "never")], seen: { ad: ["https://example.org"], card: [CARD] } });
   let said = await handle(request("command", "scan", { seconds: "7" }), w.seams());
   assert.deepEqual([said.exit_code, said.result.status, said.result.frames, said.result.frame_size, w.asked, w.given, w.closed], [0, "seen", 3, [640, 480], [[7, null]], 3, true]);
-  assert.deepEqual(Object.keys(said.result), ["status", "card", "note", "next", "engine", "frames", "frame_size"]);
+  assert.deepEqual(Object.keys(said.result), ["status", "card", "signature", "note", "next", "engine", "frames", "frame_size"]);
 
   w = world({ frames: [frame(4, 2, "ad"), frame(4, 2, "ad"), frame(4, 2, "wifi")], seen: { ad: ["https://example.org"], wifi: ["WIFI:S:home;;"] } });
   said = await handle(request("tool", "aamio_addon_qrcast_scan", { seconds: 5, camera: "Logi C270 HD WebCam" }), w.seams());
@@ -1119,4 +1120,124 @@ test("a bad address is said before a bad via, as before 0.2.0", async () => {
     const said = await handle(request(kind, call, { address: "not-an-address", via: "x y", key: KEY }), world().seams());
     assert.deepEqual([said.exit_code, said.result.reason], [2, "not_a_write_address"], kind);
   }
+});
+
+// ----------------------------------------------------------------- signed cards, as in aamio-python's tests/test_qrcast_process.py
+
+const PROOFS = JSON.parse(readFileSync(new URL("../../../test/card_vectors.json", import.meta.url), "utf8")).proof;
+const SIGNED = PROOFS.cases.find((vector) => vector.id === "valid");
+const WRONG = PROOFS.cases.find((vector) => vector.id === "wrong_signer").proof;
+const SIGNER = PROOFS.public_key;
+
+const signedRequest = (kind, args, ownKey = SIGNER) => ({ ...request(kind, kind === "command" ? "show-signed" : "aamio_addon_qrcast_show_signed", args), own_key: kind === "tool" ? ownKey : null });
+
+/** A clock that moves on by step at each look, as a camera's frames come. */
+const ticking = (start, step) => {
+  let now = start;
+  return () => (now += step);
+};
+
+// The rows a PNG holds, from its IDAT.
+const rowsOf = (png) => {
+  for (let at = 8; at < png.length; at += 12 + png.readUInt32BE(at)) {
+    if (png.toString("latin1", at + 4, at + 8) === "IDAT") return inflateSync(png.subarray(at + 8, at + 8 + png.readUInt32BE(at)));
+  }
+  return null;
+};
+
+test("a signed card is drawn here as two codes side by side and read back as signed", async (t) => {
+  const { folder, picture } = place(t);
+  const out = join(folder, "signed.png");
+  const said = await handle(signedRequest("command", { card: SIGNED.card, proof: SIGNED.proof, out }), world().seams());
+  const result = said.result;
+  assert.deepEqual([said.exit_code, result.status, result.engine], [0, "written", "local"]);
+  assert.deepEqual([result.card, result.proof, result.signed_by], [SIGNED.card, SIGNED.proof, SIGNER]);
+  assert.ok(result.code.modules && result.code.proof_modules && result.note.includes("the one on the right its signature"), result.note);
+  assert.deepEqual(Object.keys(result), ["card", "proof", "signed_by", "expires_at", "engine", "code", "status", "file", "format", "bytes", "note"]);
+  // Two codes, each read as it is: the picture is the pair, pixel for pixel, and zbarimg reads both where it is here.
+  const pair = new symbol.Pair(symbol.encode(SIGNED.card), symbol.encode(SIGNED.proof));
+  const png = readFileSync(out);
+  assert.ok(rowsOf(png).equals(symbol.scanlines(pair, 20)));
+  if (programs.which("zbarimg") !== null) assert.deepEqual((await reader.read(png)).sort(), [SIGNED.card, SIGNED.proof].sort());
+  const seen = (await handle(request("command", "read", { file: picture("seen.png", png) }), world({ texts: [SIGNED.card, SIGNED.proof] }).seams())).result;
+  assert.deepEqual([seen.status, seen.signature, seen.signed_by], ["seen", "verified", SIGNER]);
+  assert.ok(seen.bind.includes("signed by the key it carries") && seen.bind.includes("does not say whose key it is"), seen.bind);
+  for (const ending of ["svg", "txt"]) {
+    const written = await handle(signedRequest("command", { card: SIGNED.card, proof: SIGNED.proof, out: join(folder, "signed." + ending) }), world().seams());
+    assert.deepEqual([written.exit_code, written.result.format], [0, ending === "svg" ? "svg" : "text"]);
+  }
+  assert.equal(readFileSync(join(folder, "signed.svg"), "utf8"), symbol.svg(pair));
+});
+
+test("over MCP only this runtime's own signed card is shown", async (t) => {
+  const { also } = place(t);
+  const w = world();
+  let said = await handle(signedRequest("tool", { card: SIGNED.card, proof: SIGNED.proof }), w.seams());
+  also.push(dirname(said.result.file));
+  assert.deepEqual([said.exit_code, said.result.status, w.shown.length], [0, "shown", 1]);
+  assert.ok(said.result.note.endsWith(" " + processOf.SIGNED), said.result.note);
+  said = await handle(signedRequest("tool", { card: SIGNED.card, proof: SIGNED.proof }, KEY), world().seams());
+  assert.deepEqual([said.exit_code, said.result.reason], [2, "not_this_runtimes_card"]);
+});
+
+test("a signed card is shown only whole and fitting", async () => {
+  const cases = [
+    [{ proof: SIGNED.proof }, "no_card"],
+    [{ card: SIGNED.card }, "no_proof"],
+    [{ card: SIGNED.card, proof: WRONG }, "invalid_proof"],
+    [{ card: SIGNED.card, proof: SIGNED.proof + "\n" }, "invalid_proof"],
+    [{ card: SIGNED.card + "\n", proof: SIGNED.proof }, "invalid_card"],
+    [{ card: "aamio:scope/" + ADDRESS, proof: SIGNED.proof }, "invalid_proof"],
+  ];
+  for (const [args, reason] of cases) {
+    const w = world();
+    const said = await handle(signedRequest("command", args), w.seams());
+    assert.deepEqual([said.exit_code, said.result.reason, w.shown], [2, reason, []], JSON.stringify(args));
+  }
+});
+
+test("a signed card past its end is not shown", async () => {
+  const w = world();
+  w.at = 2000000000;
+  const said = await handle(signedRequest("command", { card: SIGNED.card, proof: SIGNED.proof }), w.seams());
+  assert.deepEqual([said.exit_code, said.result.reason], [2, "card_expired"]);
+  assert.equal(said.result.fix, "The signed card ended at 2033-05-18T03:33:20Z. Make a fresh one with aamio scope card.");
+});
+
+test("what a proof seen says of the card", async (t) => {
+  const { picture } = place(t);
+  const file = picture("proofs.png");
+  const read = (texts) => handle(request("command", "read", { file }), world({ texts }).seams());
+  assert.equal((await read([SIGNED.card, SIGNED.proof])).result.signature, "verified");
+  assert.equal((await read([SIGNED.proof, SIGNED.card])).result.signature, "verified", "in either order");
+  const lone = (await read([SIGNED.card])).result;
+  assert.ok(lone.signature === "unverified" && !("signed_by" in lone) && lone.bind.includes("came without a signature"), lone.bind);
+  const bad = (await read([SIGNED.card, WRONG])).result;
+  assert.ok(bad.signature === "invalid_proof" && bad.bind.includes("does not fit it") && bad.note.includes("does not fit it"), bad.note);
+  const plain = (await read([CARD])).result;
+  assert.ok(plain.signature === "unverified" && !("bind" in plain), "a card without a key reads as before");
+  const two = (await read([SIGNED.card, `aamio:scope/${OTHER}?n=kjokken`, WRONG])).result;
+  assert.equal(two.signature, "unverified", "with two cards seen, a proof that fits neither is not pinned on the first");
+  const turned = PROOFS.cases.find((vector) => vector.id === "signed_nonstandard_field_order");
+  const both = (await read([SIGNED.card, turned.card, turned.proof])).result;
+  assert.ok(both.signature === "verified" && !("also_seen" in both), "one card written two ways: the proof fits the bytes it was made for");
+  const alone = await read([SIGNED.proof]);
+  assert.deepEqual([alone.exit_code, alone.result.reason, alone.result.seen], [3, "signature_without_card", [{ text: SIGNED.proof, reason: "signature_without_card" }]]);
+});
+
+test("scan looks a moment longer for the proof of a card with a key", async () => {
+  const scanWith = async (frames, seen) => {
+    const w = world({ frames: frames.map((name) => frame(640, 480, name)), seen });
+    const seams = w.seams();
+    seams.clock = ticking(NOW, 0.25);
+    return [await handle(request("command", "scan", { seconds: "20" }), seams), w];
+  };
+  let [said, w] = await scanWith(["card", "card", "both", "never"], { card: [SIGNED.card], both: [SIGNED.card, SIGNED.proof] });
+  assert.deepEqual([said.result.signature, said.result.frames, w.closed], ["verified", 3, true]);
+  [said] = await scanWith(new Array(40).fill("card"), { card: [SIGNED.card] });
+  assert.ok(said.exit_code === 0 && said.result.signature === "unverified" && said.result.frames < 10, `${said.result.frames} frames`);
+  [said] = await scanWith(["proof", "card"], { proof: [SIGNED.proof], card: [SIGNED.card] });
+  assert.deepEqual([said.result.signature, said.result.frames], ["verified", 2], "a proof seen before its card counts");
+  [said] = await scanWith(["plain", "never"], { plain: [CARD] });
+  assert.equal(said.result.frames, 1, "a card without a key is said at once, as before");
 });

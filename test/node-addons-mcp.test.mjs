@@ -129,7 +129,7 @@ test("the server offers the tools of the add-ons enabled in its home, and calls 
 
   const tools = (await client.ask("tools/list")).result.tools;
   assert.deepEqual(tools.map((tool) => tool.name), [...RUNTIME_TOOL_NAMES, "aamio_addon_demo2_ping", "aamio_addon_demo2_check", "aamio_addon_demo2_sleep", "aamio_addon_demo2_bytes"]);
-  assert.equal(RUNTIME_TOOL_NAMES.length, 24);
+  assert.equal(RUNTIME_TOOL_NAMES.length, 25);
   const ping = tools.find((tool) => tool.name === "aamio_addon_demo2_ping");
   assert.deepEqual(ping, { name: "aamio_addon_demo2_ping", description: "answers pong", inputSchema: { type: "object", properties: { word: { type: "string" } }, additionalProperties: false } }, "the tool as its manifest has it, with nothing added");
   assert.deepEqual(await ran(marker), ["probe probe"], "listing ran nothing");

@@ -69,6 +69,8 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   scope share NAME PARTNER --access read|write
                                Hand a scope to a partner, sealed: read gives the key, write the address
   scope remove NAME            Forget a scope on this machine
+  scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA]
+                               The signed card of a scope made here, and its proof
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -143,6 +145,7 @@ const SPEC = {
   "scope key": { positional: ["name"] },
   "scope share": { positional: ["name", "partner"], options: ["--access"] },
   "scope remove": { positional: ["name"] },
+  "scope card": { positional: ["name"], options: ["--name", "--valid-for", "--via"] },
   "channel open": { positional: ["label"], options: ["--ttl", "--allow", "--gate"] },
   "channel list": { positional: [] },
   "channel close": { positional: ["label"] },
@@ -248,6 +251,17 @@ function whole(value, name, low, high = null) {
     throw Object.assign(new Error(high === null ? `${name} is a whole number, ${low} or more.` : `${name} is a whole number from ${low} to ${high}.`), { code: "usage" });
   }
   return Number(value);
+}
+
+/**
+ * A whole number as aamio-python's command line takes --valid-for, as Python's int reads one: digits, with a sign and
+ * spaces around them if they come so. What is out of bounds is the runtime's to say, invalid_valid_for, as over MCP.
+ */
+function integer(value, name) {
+  if (value === undefined) return undefined;
+  const digits = value.trim();
+  if (!/^[+-]?[0-9]{1,15}$/.test(digits)) throw Object.assign(new Error(`${name} is a whole number.`), { code: "usage" });
+  return Number(digits);
 }
 
 function kind(value) {
@@ -480,6 +494,11 @@ function plan(command, positional, options) {
     case "scope remove":
       usage(() => checkScopeName(first));
       return (runtime) => runtime.scopeRemove(first);
+    case "scope card": {
+      usage(() => checkScopeName(first));
+      const asked = { name: options.name ?? null, validFor: integer(options["valid-for"], "--valid-for") ?? null, via: options.via ?? null };
+      return (runtime) => runtime.scopeCard(first, asked);
+    }
     case "transport list":
       return (runtime) => transportListing(runtime);
     case "transport profile add": {
@@ -606,6 +625,7 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
   "invalid_key", "invalid_re", "unknown_partner", "ambiguous_partner", "unknown_address", "partner_offline", "too_large", "inbox_unavailable", "runtime_closed",
   "board_failed", "board_unreachable", "board_inbox_unavailable", "unknown_post", "not_saved", "unknown_channel", "receipt_failed", "no_trace",
   "invalid_scope", "invalid_access", "scope_exists", "unknown_scope", "scope_write_only", "scope_needs_sealed",
+  "scope_not_made_here", "invalid_valid_for", "invalid_via", "medium_not_here", "card_too_long",
   "invalid_label", "invalid_gate", "invalid_ttl", "invalid_note", "invalid_address", "invalid_archive", "channel_exists", "channel_unavailable", "binding_conflict",
   "transport_config_unreadable", "transport_profile_unknown", "transport_profile_invalid", "transport_profile_incomplete", "transport_profile_in_use", "transport_already_bound",
   "transport_address_invalid", "transport_unbound", "transport_unknown", "transport_down", "carry_not_sent", "carry_too_large", "carry_storage_full", "carry_storage_failed",

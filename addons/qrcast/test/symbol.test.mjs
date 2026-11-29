@@ -81,6 +81,56 @@ test("the drawings are the ones the other runtimes make", () => {
   assert.equal(sha(symbol.text(code)), "eb18d63eff382e15e4aea76c62add5698af8a2cb29c70bd6496ed20fecec88bb");
 });
 
+// A signed card and its proof, the valid case of the proof vectors in card_vectors.json, drawn as the pair aamio-python
+// and aamio-php draw too: both codes, side by side in their quiet zones, and each drawing's sha256. The PNG is pinned by
+// its header and its rows, as the single code's is: the three runtimes compress the same rows to bytes of their own, with
+// zlib-ng in aamio-python's tests, Chromium's zlib in Node and zlib in PHP, so the PNG's own sha256,
+// db1d1d0773b30fd37d81142ceea9ffd5a6297d3ed6db08ce4ee72d46176f7aa2 in aamio-python's tests, is zlib-ng's and not this one's.
+const SIGNED_CARD = "aamio:scope/k7rq2m4xw5tbz3yd6ena?n=field&t=2000000000&v=lan&k=11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+const SIGNED_PROOF = "aamio:card-proof/1/V5TYDJHxCu60vpYzh4lWu0i_SzbBSe3o7pE2CHS5Rfnd7JJhKquFixJy4D9vYhVL2mErcNZiHYS4iuOvfrygBQ";
+const PAIR = {
+  card: [6, 2, "71e0dfc42303f6aefcbf8684ce8016da1612690b93878105bff26d67e6ddc47b"],
+  proof: [6, 6, "931ed3cb37a197ea1b1e9dacea29ca2778c19d9b80516fa01c2e9d14ad9e5f8f"],
+  rows: [49, 98],
+  scale: 20,
+  scanlines: "38c3b5b3309cbad65ef189a742a013905858c8216fded591bca87115ca7a79da",
+  svg: "8ac1c8fed82a97b4e6ee16f428904c9aaf121d14b00c07144f3a6455210b61b4",
+  text: "49fe63f1a4ce5676d939e3ab4116e949140683a25ccc6c6fa82b2ad9a7933cad",
+};
+
+test("a signed card is drawn as the pair every runtime draws", () => {
+  const left = symbol.encode(SIGNED_CARD);
+  const right = symbol.encode(SIGNED_PROOF);
+  assert.deepEqual([left.version, left.mask, sha(symbol.fingerprint(left))], PAIR.card);
+  assert.deepEqual([right.version, right.mask, sha(symbol.fingerprint(right))], PAIR.proof);
+  const pair = new symbol.Pair(left, right);
+  const rows = pair.rows();
+  assert.deepEqual([rows.length, rows[0].length], PAIR.rows);
+  assert.ok(rows.every((row) => row.length === PAIR.rows[1]));
+  const scale = Math.max(4, Math.floor(PICTURE_PIXELS / (pair.size + 2 * symbol.QUIET)));
+  assert.equal(scale, PAIR.scale);
+  assert.equal(sha(symbol.scanlines(pair, scale)), PAIR.scanlines, "the PNG rows, pixel for pixel");
+  assert.equal(sha(symbol.svg(pair)), PAIR.svg);
+  assert.equal(sha(symbol.text(pair)), PAIR.text);
+  const chunks = chunksOf(symbol.png(pair, scale));
+  assert.deepEqual(Object.keys(chunks), ["IHDR", "IDAT", "IEND"]);
+  const header = chunks.IHDR;
+  assert.deepEqual([header.readUInt32BE(0), header.readUInt32BE(4), ...header.subarray(8)], [98 * scale, 49 * scale, 1, 0, 0, 0, 0], "a picture twice as wide as it is high");
+  assert.equal(sha(inflateSync(chunks.IDAT)), PAIR.scanlines, "and what the PNG holds is those rows");
+});
+
+test("of two codes of different size the smaller is centred on the larger", () => {
+  const small = symbol.encode("aamio:scope/k7rq2m4xw5tbz3yd6ena");
+  const large = symbol.encode(SIGNED_PROOF);
+  const rows = new symbol.Pair(small, large).rows();
+  const width = small.size + 2 * symbol.QUIET;
+  const above = Math.floor((large.size - small.size) / 2);
+  assert.ok(rows.length === large.size + 2 * symbol.QUIET && rows[0].length === width + large.size + 2 * symbol.QUIET);
+  assert.deepEqual(rows.slice(above, above + width).map((row) => row.slice(0, width)), small.rows());
+  assert.ok(![...rows.slice(0, above), ...rows.slice(above + width)].some((row) => row.slice(0, width).some(Boolean)), "light above and below the smaller one");
+  assert.deepEqual(rows.map((row) => row.slice(width)), large.rows());
+});
+
 test("one byte is the codewords of the standard, with its Reed-Solomon", () => {
   // Mode 0100, count 00000001, "a", the terminator, then 0xEC and 0x11 by turns.
   const words = [64, 22, 16, ...Array.from({ length: 6 }, () => [236, 17]).flat(), 236];

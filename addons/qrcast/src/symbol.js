@@ -20,7 +20,8 @@ import { TooLong } from "./errors.js";
  *
  * A code is drawn three ways: PNG, one bit a pixel; SVG, the dark modules as
  * one path; and text, two rows of modules to a line of block characters, with
- * the light modules drawn so it reads on a terminal with a dark background.
+ * the light modules drawn so it reads on a terminal with a dark background. A
+ * signed card is drawn as a pair: its code and its proof's, side by side.
  * The same as aamio-python's aamio_qrcast.symbol and aamio-php's Symbol,
  * module for module: the fingerprints in the tests of all three are the same.
  */
@@ -442,11 +443,34 @@ export function scanlines(symbol, scale, border = QUIET) {
   return Buffer.concat(lines);
 }
 
+/**
+ * Two codes side by side, each in its own quiet zone, so a reader reads them as two: a signed card on the left and its
+ * proof on the right. The smaller one is centred on the height of the larger. It draws as a code does.
+ */
+export class Pair {
+  constructor(left, right) {
+    this.codes = [left, right];
+    this.size = Math.max(left.size, right.size);
+  }
+
+  rows(border = QUIET) {
+    const parts = this.codes.map((code) => code.rows(border));
+    const height = Math.max(...parts.map((part) => part.length));
+    const out = Array.from({ length: height }, () => []);
+    for (const part of parts) {
+      const above = Math.floor((height - part.length) / 2);
+      const light = new Array(part[0].length).fill(false);
+      for (let y = 0; y < height; y++) out[y].push(...(y - above >= 0 && y - above < part.length ? part[y - above] : light));
+    }
+    return out;
+  }
+}
+
 export function png(symbol, scale = 10, border = QUIET) {
-  const side = (symbol.size + 2 * border) * scale;
+  const rows = symbol.rows(border);
   const header = Buffer.alloc(13);
-  header.writeUInt32BE(side, 0);
-  header.writeUInt32BE(side, 4);
+  header.writeUInt32BE(rows[0].length * scale, 0);
+  header.writeUInt32BE(rows.length * scale, 4);
   // One bit a pixel, greyscale, and the three methods the format has one of each of.
   header.writeUInt8(1, 8);
   return Buffer.concat([
@@ -459,33 +483,33 @@ export function png(symbol, scale = 10, border = QUIET) {
 
 export function svg(symbol, border = QUIET) {
   const rows = symbol.rows(border);
-  const side = rows.length;
+  const [width, height] = [rows[0].length, rows.length];
   let path = "";
   rows.forEach((row, y) => {
     let x = 0;
-    while (x < side) {
+    while (x < width) {
       if (row[x]) {
         const start = x;
-        while (x < side && row[x]) x++;
+        while (x < width && row[x]) x++;
         path += `M${start} ${y}h${x - start}v1h-${x - start}z`;
       } else {
         x++;
       }
     }
   });
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${side} ${side}" width="100%" height="100%" shape-rendering="crispEdges">` +
-    `<rect width="${side}" height="${side}" fill="#fff"/><path fill="#000" d="${path}"/></svg>\n`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" height="100%" shape-rendering="crispEdges">` +
+    `<rect width="${width}" height="${height}" fill="#fff"/><path fill="#000" d="${path}"/></svg>\n`;
 }
 
 export function text(symbol, border = QUIET) {
   const rows = symbol.rows(border);
-  const side = rows.length;
+  const [width, height] = [rows[0].length, rows.length];
   const lines = [];
-  for (let y = 0; y < side; y += 2) {
+  for (let y = 0; y < height; y += 2) {
     const top = rows[y];
-    const bottom = y + 1 < side ? rows[y + 1] : null;
+    const bottom = y + 1 < height ? rows[y + 1] : null;
     let line = "";
-    for (let x = 0; x < side; x++) {
+    for (let x = 0; x < width; x++) {
       const upper = !top[x];
       const lower = bottom !== null && !bottom[x];
       line += upper && lower ? TEXT_FULL : upper ? TEXT_UPPER : lower ? TEXT_LOWER : TEXT_EMPTY;

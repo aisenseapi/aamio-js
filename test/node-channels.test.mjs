@@ -497,7 +497,7 @@ test("over MCP: a channel is opened, handed over, listed and closed, and what go
   const fake = new FakeAamio();
   const { owner, guest } = await pair(t, fake);
   const tools = (await call(owner, "tools/list")).tools;
-  assert.equal(tools.length, 24);
+  assert.equal(tools.length, 25);
   for (const name of ["aamio_open_channel", "aamio_channels", "aamio_close_channel"]) assert.ok(tools.some((tool) => tool.name === name), name);
   const schema = tools.find((tool) => tool.name === "aamio_open_channel").inputSchema;
   assert.deepEqual([schema.required, Object.keys(schema.properties)], [["label", "ttl"], ["label", "ttl", "allow", "to", "note", "gate"]]);

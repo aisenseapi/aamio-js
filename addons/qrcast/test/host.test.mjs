@@ -95,7 +95,7 @@ test("the core lists qrcast from its manifest, enables it with the probe, and ru
   assert.ok(enabled.said.note.includes("and DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS, XAUTHORITY, which its manifest asks for"));
   listed = await cli(home, "addon", "list");
   const row = listed.said.addons[0];
-  assert.deepEqual([row.enabled, row.version, row.commands, row.mcp_tools], [true, pack.version, ["card", "read", "scan", "show"], ["aamio_addon_qrcast_show", "aamio_addon_qrcast_read", "aamio_addon_qrcast_scan"]]);
+  assert.deepEqual([row.enabled, row.version, row.commands, row.mcp_tools], [true, pack.version, ["card", "read", "scan", "show", "show-signed"], ["aamio_addon_qrcast_show", "aamio_addon_qrcast_show_signed", "aamio_addon_qrcast_read", "aamio_addon_qrcast_scan"]]);
 
   const help = await cli(home, "addon", "qrcast", "--help");
   assert.equal(help.status, 0);
@@ -185,4 +185,59 @@ test("the core lists qrcast from its manifest, enables it with the probe, and ru
   const disabled = await cli(home, "addon", "disable", "qrcast");
   assert.equal(disabled.status, 0);
   assert.equal((await cli(home, "addon", "qrcast", "card", ADDRESS)).status, 2);
+});
+
+// A home with its identity, and this package in its folder for add-ons as npm install leaves one, enabled.
+async function installed(t) {
+  const root = mkdtempSync(join(tmpdir(), "aamio-qrcast-host-"));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const home = join(root, "home");
+  const made = await cli(home, "init");
+  assert.equal(made.status, 0, made.stderr);
+  const folder = join(home, "addon-packages", "npm");
+  const target = join(folder, "node_modules", pack.name);
+  for (const name of ["package.json", ...pack.files]) {
+    mkdirSync(dirname(join(target, name)), { recursive: true });
+    copyFileSync(join(here, name), join(target, name));
+  }
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ private: true, dependencies: { [pack.name]: pack.version } }));
+  const enabled = await cli(home, "addon", "enable", "qrcast");
+  assert.equal(enabled.status, 0, enabled.stderr);
+  return { root, home };
+}
+
+test("a card signed by the core shows and reads back through the core", { skip }, async (t) => {
+  const { root, home } = await installed(t);
+  assert.equal((await cli(home, "scope", "new", "stue")).status, 0);
+  const signed = (await cli(home, "scope", "card", "stue", "--name", "stue-tv")).said;
+  assert.equal(signed.scope, "stue");
+  const out = join(root, "signed.png");
+  const shown = await cli(home, "addon", "qrcast", "show-signed", signed.card, signed.proof, "--out", out);
+  assert.deepEqual([shown.status, shown.said.status, shown.said.signed_by], [0, "written", signed.key], shown.stderr + shown.stdout);
+  const pair = new symbol.Pair(symbol.encode(signed.card), symbol.encode(signed.proof));
+  assert.equal(sha(rowsOf(readFileSync(out))), sha(symbol.scanlines(pair, Math.max(4, Math.floor(1000 / (pair.size + 2 * symbol.QUIET))))), "the two codes side by side, pixel for pixel");
+  // read reads both back where zbarimg is on this machine, and says what to do where it is not.
+  const read = await cli(home, "addon", "qrcast", "read", out);
+  if (programs.which("zbarimg") !== null) {
+    assert.deepEqual([read.status, read.said.signature, read.said.signed_by, read.said.card.name], [0, "verified", signed.key, "stue-tv"], read.stdout);
+  } else {
+    assert.deepEqual([read.status, read.said.reason], [5, "no_reader"], read.stdout);
+  }
+  // Over MCP the core gives the process this home's key, so this home's card is shown and one signed by another is not.
+  const { loaded } = await import("../../../src/node-addons.js");
+  const { callTool } = await import("../../../src/node-addon-process.js");
+  const { RUNTIME_TOOL_NAMES } = await import("../../../src/node-mcp.js");
+  const { NodeRuntime } = await import("../../../src/node-runtime.js");
+  const [manifest] = await loaded(home, { coreTools: RUNTIME_TOOL_NAMES });
+  assert.deepEqual(manifest.toolsSpec.find((tool) => tool.name === "aamio_addon_qrcast_show_signed").needs, ["own_key"]);
+  const runtime = await NodeRuntime.open({ home, host: "http://127.0.0.1:9" });
+  try {
+    const [wrote, failed] = await callTool(manifest, runtime, "aamio_addon_qrcast_show_signed", { card: signed.card, proof: signed.proof, out: join(root, "tool-signed.svg") });
+    assert.deepEqual([failed, wrote.status, wrote.format, wrote.signed_by], [false, "written", "svg", runtime.keys.public]);
+    const other = JSON.parse(readFileSync(new URL("../../../test/card_vectors.json", import.meta.url), "utf8")).proof.cases.find((vector) => vector.id === "valid");
+    const [refused, isError] = await callTool(manifest, runtime, "aamio_addon_qrcast_show_signed", { card: other.card, proof: other.proof, out: join(root, "theirs.svg") });
+    assert.deepEqual([isError, refused.reason], [true, "not_this_runtimes_card"]);
+  } finally {
+    await runtime.close();
+  }
 });

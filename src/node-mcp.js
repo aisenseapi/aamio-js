@@ -193,6 +193,20 @@ const RUNTIME_TOOLS = [
     inputSchema: schema({ name: { type: "string" } }, ["name"]),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: "aamio_scope_card",
+    description: "The signed card of a scope made in this runtime's home, and its proof. Give both, as card and proof, to aamio_addon_qrcast_show_signed to show them or to aamio_addon_earshot_broadcast_signed to play them. Everything on the card is this runtime's own: the scope's write address, its public key, an end, and for each medium you name, where this machine's transport for it is reached. You give the media alone. Only a scope made here with aamio_scope_new is signed. One added from elsewhere is refused. A reader that checks sees that whoever holds this key made the card, but not whose key it is. Anyone can show a copy until the card ends.",
+    inputSchema: schema({
+      scope: { type: "string", description: "the name of a scope made here, as aamio_scopes shows it" },
+      name: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$", description: "a name the readers may keep the scope under" },
+      valid_for: { type: "integer", minimum: 60, maximum: 86400, description: "how many seconds the card is good: 60 to 86400, 3600 if left out" },
+      via: {
+        type: "array", items: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" }, minItems: 1, maxItems: 3, uniqueItems: true,
+        description: "the media you prefer answers over, in order: internet, or a transport's medium, as lan or bt, alone",
+      },
+    }, ["scope"]),
+    annotations: { ...READ_ONLY, idempotentHint: false },
+  },
 ];
 
 /** An answer that is an error and is still an answer: what was asked for was not done, and this says why. */
@@ -776,6 +790,7 @@ async function callRuntimeTool(id, params, session, version, reply, complete) {
         case "aamio_scope_add": return runtime.scopeAdd(args.name, { key: args.key ?? null, address: args.address ?? null });
         case "aamio_scope_share": return runtime.scopeShare(args.name, args.to, args.access);
         case "aamio_scope_remove": return runtime.scopeRemove(args.name);
+        case "aamio_scope_card": return runtime.scopeCard(args.scope, { name: args.name ?? null, validFor: args.valid_for ?? null, via: args.via ?? null });
         case "aamio_board_withdraw": return runtime.boardWithdraw(args.post);
         case "aamio_board_tags": return runtime.boardTags();
         default: throw new Error("not reached");

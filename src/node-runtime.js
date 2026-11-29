@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Aamio, AamioError, BOARD_POST_MARGIN, BOARD_TTL, DEFAULT_BASE, DEFAULT_BOARD, GateStop, refusedOnce, withinBudget, VERIFYUM_MCP, checkMessage, gatePlan, isEnvelope, isKey, keyHash, newScopeKey, scopeAddress, sha256hex, threadSigningInput } from "./aamio.js";
 import { CarryRefused } from "./carry.js";
 import { DEFAULT_POLICY, appendRecord, archiveName, archiveNames, archiveStatus, archivedRecords, isSafeLabel, pruneArchive, readPolicy } from "./node-archive.js";
+import * as cards from "./node-cards.js";
 import { readKeys } from "./node-identity.js";
 import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
@@ -1183,14 +1184,78 @@ export class NodeRuntime {
     return this.scopes.map(scopeView);
   }
 
-  /** A new scope, its key from the system's secure generator. The key stays here. */
+  /**
+   * A new scope, its key from the system's secure generator. The key stays here.
+   *
+   * made_here says the scope was made in this home, as only such a scope has its card signed (scopeCard). Earlier
+   * versions keep the field as it is, and a scope added from elsewhere never has it.
+   */
   async scopeNew(name) {
     checkScopeName(name);
     if (scopeCalled(this.scopes, name) !== null) throw runtimeError("scope_exists", `there is a scope called ${name} already`);
     const key = newScopeKey();
-    const entry = { name, key, address: scopeAddress(key) };
+    const entry = { name, key, address: scopeAddress(key), made_here: true };
     await this.keepScopes([...this.scopes, entry], undefined, `scope ${name} was not made`);
     return scopeView(entry);
+  }
+
+  /**
+   * The signed card of a scope made in this home, and its proof, for aamio-qrcast to show and aamio-earshot to play.
+   *
+   * Everything on the card is this home's own: the scope's write address, this home's public key, an end, and for each
+   * medium asked for where this machine's transport for it says it is reached (node-cards.js). Nothing else is ever
+   * signed, so a caller over MCP cannot have the key vouch for an address or a route of somebody else's.
+   */
+  async scopeCard(scope, { name = null, validFor = null, via = null } = {}) {
+    const entry = this.scopeNamed(scope);
+    if (!entry.key || entry.made_here !== true) {
+      throw runtimeError("scope_not_made_here", `only a scope made in this home has its card signed, and ${entry.name} was added here, or made before scope new kept `
+        + "that it was. Make one with aamio scope new NAME (aamio_scope_new) and sign that one's card");
+    }
+    if (name !== null && name !== undefined && name !== "" && (typeof name !== "string" || !cards.NAME.test(name))) {
+      throw runtimeError("invalid_name", "the card's name is a hint the readers may keep the scope under: 1 to 32 letters, digits, dots, underscores and "
+        + "dashes, starting with a letter or a digit. It can be left out");
+    }
+    const seconds = validFor ?? cards.VALID_FOR_DEFAULT;
+    if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < cards.VALID_FOR_MIN || seconds > cards.VALID_FOR_MAX) {
+      throw runtimeError("invalid_valid_for", `valid_for is how many seconds the signed card is good: ${cards.VALID_FOR_MIN} to ${cards.VALID_FOR_MAX}, ${cards.VALID_FOR_DEFAULT} if left out. A signed card always has an `
+        + "end, as anyone can show a copy of it until then");
+    }
+    let asked;
+    try {
+      asked = cards.media(via);
+    } catch (error) {
+      if (!(error instanceof cards.CardRefused)) throw error;
+      throw runtimeError("invalid_via", error.message);
+    }
+    let entries = null;
+    if (asked !== null) {
+      // What the transports say, as an add-on that needs media and here is given it: which media this machine has, and
+      // where each is reached.
+      const service = this.transportService();
+      const mediaHere = await service.mediaForAddons();
+      const here = await service.hereForAddons();
+      try {
+        entries = cards.routes(asked, mediaHere, here);
+      } catch (error) {
+        if (!(error instanceof cards.NotHere)) throw error;
+        throw runtimeError("medium_not_here", `no transport enabled here carries ${error.medium}, so the card cannot say where you are reached on it. aamio transport `
+          + "list shows the transports this machine has");
+      }
+    }
+    const expires = Math.floor(this.now()) + seconds;
+    const text = cards.text(entry.address, this.keys.public, expires, name || null, entries);
+    if (text.length > cards.MAX_BYTES) {
+      throw runtimeError("card_too_long", `the card would be ${text.length} bytes, and a card is at most ${cards.MAX_BYTES}, as one sound carries: shorten the name or leave it out, `
+        + "or name fewer media");
+    }
+    return {
+      scope: entry.name, card: text, proof: cards.proof(this.keys, text), key: this.keys.public, bytes: text.length, expires_at: expires,
+      note: "Signed with this home's key. Show both with aamio addon qrcast show-signed CARD PROOF, or play them with aamio addon earshot "
+        + "broadcast-signed CARD PROOF (aamio_addon_qrcast_show_signed and aamio_addon_earshot_broadcast_signed over MCP). "
+        + "A reader that checks sees that whoever holds this key made this card, and not whose key it is: the partner list or Domain Keys says that. Anyone can show a copy until it ends, and the scope's address does "
+        + "not end, so use a new scope for the next room or occasion.",
+    };
   }
 
   /** A scope made elsewhere: the key, to read and post, or the address, to post only. */

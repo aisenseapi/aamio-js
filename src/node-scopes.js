@@ -9,8 +9,9 @@ import { isScopeKey, keyHash, scopeAddress } from "./aamio.js";
  *
  * scopes.json is the file aamio-python and aamio-php keep, in the same shape:
  * a list of {name, key, address}, with taken_from on a scope that came by
- * invitation, and {removed_share} for an invitation whose scope was removed.
- * A home reads the same in all three.
+ * invitation, made_here true on a scope made in this home, whose card alone is
+ * signed, and {removed_share} for an invitation whose scope was removed. A
+ * home reads the same in all three.
  *
  * Everything here is a function of what it is given. The runtime holds the
  * list and writes the file.

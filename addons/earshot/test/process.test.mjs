@@ -3,6 +3,7 @@
 // tests/test_earshot_process.py and aamio-php's addons/earshot/tests/process.inc.php.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -198,7 +199,7 @@ test("listen records, reads, and deletes the recording before it is sent", async
   assert.deepEqual(w.recorded.map(([seconds]) => seconds), [30]);
   assert.equal(result.next, `aamio_scope_add with name rom-42 and address ${ADDRESS}, then aamio_board_post with scope rom-42. The post opens an inbox of its own, and an answer to it comes there: read it with aamio_read.`);
   assert.equal(result.note, process_.HEARD + " It says no time it stops being good, so it may be a recording of any age.");
-  assert.deepEqual(Object.keys(result), ["status", "card", "protocol", "corrected_bits", "mode", "note", "next", "engine", "recorded_seconds", "recorder"]);
+  assert.deepEqual(Object.keys(result), ["status", "card", "signature", "protocol", "corrected_bits", "mode", "note", "next", "engine", "recorded_seconds", "recorder"]);
 
   const timed = `aamio:scope/${ADDRESS}?n=rom-42&t=${NOW}`;
   said = await run(request("tool", "aamio_addon_earshot_listen"), world({ text: timed, at: NOW + process_.SKEW + 1 }));
@@ -480,7 +481,8 @@ test("a card heard with media and a key says how to bind, and binds nothing", as
   let said = await run(request("command", "listen"), world({ text: heardCard }));
   assert.equal(said.exit_code, 0);
   assert.deepEqual([said.result.card.via, said.result.card.key], [["lan", "internet"], KEY]);
-  for (const words of [`aamio partner add rom-42 ${KEY}`, "aamio transport bind rom-42 TRANSPORT", "the medium lan", "not signed"]) assert.ok(said.result.bind.includes(words), words);
+  for (const words of [`aamio partner add rom-42 ${KEY}`, "aamio transport bind rom-42 TRANSPORT", "the medium lan", "came without a signature"]) assert.ok(said.result.bind.includes(words), words);
+  assert.equal(said.result.signature, "unverified");
   assert.ok(said.result.next.includes("aamio scope add rom-42"), "the scope is still the way to answer");
   said = await run(request("tool", "aamio_addon_earshot_listen"), world({ text: `aamio:scope/${ADDRESS}?n=rom-42&v=lan` }));
   assert.ok(said.result.bind.includes("carries no key"));
@@ -591,4 +593,109 @@ test("a bad address is said before a bad via, as before 0.5.0", async () => {
     const said = await run(request(kind, call, { address: "not-an-address", via: "x y", key: KEY }));
     assert.deepEqual([said.exit_code, said.result.reason], [2, "not_a_write_address"], kind);
   }
+});
+
+// ----------------------------------------------------------------- signed cards, as in aamio-python's tests/test_earshot_process.py
+
+const PROOFS = JSON.parse(await readFile(new URL("../../../test/card_vectors.json", import.meta.url), "utf8")).proof;
+const SIGNED = PROOFS.cases.find((vector) => vector.id === "valid");
+const WRONG = PROOFS.cases.find((vector) => vector.id === "wrong_signer").proof;
+const SIGNER = PROOFS.public_key;
+// The sound of the valid signed card, the card in its band and the proof after it in the band above, as aamio-python and
+// aamio-php make it too: sha256 of the WAV for a card played in audible, and in high.
+const SIGNED_SOUND = {
+  audible: "cc3a2155f2deddb64b3801330b98b8ad5a16a412aa8861d321feb2d45697a27f",
+  high: "5688ef732b71e4921b7d210da87a0ccaf7e8c17b987d96946c151c86ae4ded23",
+};
+
+const signedRequest = (kind, args, ownKey = SIGNER) => ({ ...request(kind, kind === "command" ? "broadcast-signed" : "aamio_addon_earshot_broadcast_signed", args), own_key: kind === "tool" ? ownKey : null });
+const signedSound = (mode = "audible") => codec.encodeAfter(Buffer.from(SIGNED.card), Buffer.from(SIGNED.proof), mode, process_.PAUSE);
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+test("a signed card plays the card and then its proof in the band above", () => {
+  for (const [mode, above] of [["audible", "high"], ["high", "ultrasound"]]) {
+    const sound = signedSound(mode);
+    assert.equal(sha256(sound), SIGNED_SOUND[mode], mode);
+    assert.equal(codec.decode(sound).data.toString(), SIGNED.card, "a listener that knows no proof hears the card, as before");
+    assert.deepEqual([codec.decode(sound, mode).data.toString(), codec.decode(sound, above).data.toString()], [SIGNED.card, SIGNED.proof]);
+    assert.equal(codec.bandAfter(mode), above);
+  }
+  assert.equal(codec.bandAfter("ultrasound"), null);
+  assert.throws(() => codec.encodeAfter(Buffer.from("a"), Buffer.from("b"), "ultrasound"), RangeError);
+});
+
+test("broadcast-signed plays both, made here, and nothing goes to aisense", async () => {
+  const w = world();
+  const said = await run(signedRequest("tool", { card: SIGNED.card, proof: SIGNED.proof, repeat: 2 }), w);
+  const result = said.result;
+  assert.deepEqual([said.exit_code, result.status, result.engine, w.encoded], [0, "played", "local", []]);
+  assert.deepEqual([result.mode, result.proof_mode, result.signed_by, result.proof], ["audible", "high", SIGNER, SIGNED.proof]);
+  assert.ok(w.sounds.length === 2 && w.sounds.every((sound) => sound.equals(signedSound())));
+  assert.deepEqual([w.pauses, result.duration_seconds], [[process_.PAUSE], 30.3]);
+  assert.ok(result.note.includes("its signature after it in high, which many speakers and microphones lose"), result.note);
+  assert.ok(result.note.endsWith("Both together take 30.3 seconds: listen for 40 from before it starts."), result.note);
+  assert.deepEqual(Object.keys(result), ["card", "proof", "signed_by", "mode", "proof_mode", "duration_seconds", "expires_at", "engine", "status", "repeat", "player", "note"]);
+});
+
+test("broadcast-signed to a file is heard back as signed", async (t) => {
+  const place = await folder(t);
+  const out = join(place, "signed.wav");
+  const said = await run(signedRequest("command", { card: SIGNED.card, proof: SIGNED.proof, mode: "high", out }));
+  assert.deepEqual([said.exit_code, said.result.status], [0, "written"]);
+  assert.ok((await readFile(out)).equals(signedSound("high")));
+  let heard = (await run(request("command", "decode", { file: out, engine: "local" }))).result;
+  assert.deepEqual([heard.status, heard.mode, heard.signature, heard.signed_by], ["heard", "high", "verified", SIGNER]);
+  assert.ok(heard.bind.includes("signed by the key it carries"), heard.bind);
+  // The fake aisense hears the card in audible, as it says of every sound.
+  const audible = join(place, "signed-audible.wav");
+  await writeFile(audible, signedSound("audible"));
+  const w = world({ text: SIGNED.card });
+  heard = (await run(request("command", "decode", { file: audible }), w)).result;
+  assert.deepEqual([heard.engine, heard.signature], ["aisense", "verified"], "the proof is read here from the same recording whichever engine heard the card");
+  assert.equal(w.decoded.length, 1, "and nothing more went to aisense");
+});
+
+test("a signed card is played only whole and fitting", async () => {
+  const cases = [
+    [{ proof: SIGNED.proof }, "no_card"],
+    [{ card: SIGNED.card }, "no_proof"],
+    [{ card: SIGNED.card, proof: WRONG }, "invalid_proof"],
+    [{ card: SIGNED.card + "\n", proof: SIGNED.proof }, "invalid_card"],
+    [{ card: SIGNED.card, proof: SIGNED.proof, mode: "ultrasound" }, "no_band_above_ultrasound"],
+    [{ card: SIGNED.card, proof: SIGNED.proof, mode: "loud" }, "invalid_mode"],
+    [{ card: SIGNED.card, proof: SIGNED.proof, repeat: "4" }, "invalid_repeat"],
+  ];
+  for (const [args, reason] of cases) {
+    const w = world();
+    const said = await run(signedRequest("command", args), w);
+    assert.deepEqual([said.exit_code, said.result.reason, w.played], [2, reason, []], JSON.stringify(args));
+  }
+});
+
+test("over MCP only this runtime's own signed card is played, and none past its end", async () => {
+  let said = await run(signedRequest("tool", { card: SIGNED.card, proof: SIGNED.proof }, KEY));
+  assert.deepEqual([said.exit_code, said.result.reason], [2, "not_this_runtimes_card"]);
+  said = await run(signedRequest("command", { card: SIGNED.card, proof: SIGNED.proof }), world({ at: 2000000000 }));
+  assert.equal(said.result.reason, "card_expired");
+});
+
+test("what a listener hears of a signed card, and of one without its proof", async (t) => {
+  const place = await folder(t);
+  let made = 0;
+  const heard = async (sound) => {
+    const path = join(place, `heard-${made++}.wav`);
+    await writeFile(path, sound);
+    return run(request("command", "decode", { file: path, engine: "local" }));
+  };
+  const alone = (await heard(codec.encode(Buffer.from(SIGNED.card), "audible"))).result;
+  assert.ok(alone.signature === "unverified" && !("signed_by" in alone) && alone.bind.includes("came without a signature"), alone.bind);
+  const bad = (await heard(codec.encodeAfter(Buffer.from(SIGNED.card), Buffer.from(WRONG), "audible", process_.PAUSE))).result;
+  assert.ok(bad.signature === "invalid_proof" && bad.note.includes("does not fit it") && bad.bind.includes("does not fit it"), bad.note);
+  const proofOnly = await heard(codec.encode(Buffer.from(SIGNED.proof), "audible"));
+  assert.deepEqual([proofOnly.exit_code, proofOnly.result.reason], [3, "signature_without_card"]);
+  // The card in high and its proof in audible, as no earshot plays it: the bands above the proof's are looked through for the card.
+  const turned = (await heard(codec.encodeAfter(Buffer.from(SIGNED.proof), Buffer.from(SIGNED.card), "audible", process_.PAUSE))).result;
+  assert.deepEqual([turned.status, turned.mode, turned.signature], ["heard", "high", "verified"]);
+  const plain = (await heard(codec.encode(Buffer.from(TIMED), "audible"))).result;
+  assert.ok(plain.signature === "unverified" && !("bind" in plain), "a card without a key is heard as before");
 });

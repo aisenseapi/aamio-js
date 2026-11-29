@@ -23,6 +23,7 @@
     "src/node-addon-process.js",
     "src/node-addons.js",
     "src/node-archive.js",
+    "src/node-cards.js",
     "src/node-carrier.js",
     "src/node-carry-state.js",
     "src/node-doctor.js",

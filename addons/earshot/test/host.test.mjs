@@ -112,8 +112,8 @@ test("the core lists earshot from its manifest without running it, and enables i
   assert.equal(enabled.status, 0, enabled.stderr);
   const row = enabled.said.addons[0];
   assert.deepEqual([row.name, row.enabled, row.contract, row.version], ["earshot", true, 2, pkg.version]);
-  assert.deepEqual(row.commands, ["broadcast", "card", "decode", "listen"]);
-  assert.deepEqual(row.mcp_tools, ["aamio_addon_earshot_broadcast", "aamio_addon_earshot_listen", "aamio_addon_earshot_decode"]);
+  assert.deepEqual(row.commands, ["broadcast", "broadcast-signed", "card", "decode", "listen"]);
+  assert.deepEqual(row.mcp_tools, ["aamio_addon_earshot_broadcast", "aamio_addon_earshot_broadcast_signed", "aamio_addon_earshot_listen", "aamio_addon_earshot_decode"]);
   assert.ok(enabled.said.note.includes("XDG_RUNTIME_DIR, PULSE_SERVER, which its manifest asks for"), "enable says which variables it asks for");
   const help = await cli(home, ["addon", "earshot", "--help"]);
   assert.equal(help.status, 0);
@@ -213,7 +213,7 @@ test("over MCP the tools come from the manifest, a key is refused by the process
   assert.ok(broadcast.description.includes("never a key"));
   assert.equal(tools.get("aamio_addon_earshot_listen").annotations.readOnlyHint, true);
   // What a tool asks the core for (needs) is the core's to read, and is not listed.
-  const { needs, ...decode } = manifest.tools[2];
+  const { needs, ...decode } = manifest.tools.find((tool) => tool.name === "aamio_addon_earshot_decode");
   assert.deepEqual([tools.get("aamio_addon_earshot_decode"), needs], [decode, ["media"]], "the tool as its manifest has it");
   assert.equal(tools.has("aamio_addon_earshot_card"), false, "card is a command and not a tool");
 
@@ -229,4 +229,18 @@ test("over MCP the tools come from the manifest, a key is refused by the process
   // The core's own tools answer beside them.
   reply = (await server.ask("tools/call", { name: "aamio_whoami", arguments: {} })).result;
   assert.equal(reply.isError, false);
+});
+
+test("a card signed by the core plays and is heard back through the core", { skip: core }, async (t) => {
+  const { root, home } = await installed(t);
+  assert.equal((await cli(home, ["addon", "enable", "earshot"])).status, 0);
+  assert.equal((await cli(home, ["scope", "new", "rom"])).status, 0);
+  const signed = (await cli(home, ["scope", "card", "rom", "--name", "rom-42"])).said;
+  assert.equal(signed.scope, "rom");
+  const out = join(root, "signed.wav");
+  const written = await cli(home, ["addon", "earshot", "broadcast-signed", signed.card, signed.proof, "--out", out]);
+  assert.deepEqual([written.status, written.said.status, written.said.proof_mode], [0, "written", "high"], written.stderr + written.stdout);
+  const heard = await cli(home, ["addon", "earshot", "decode", out, "--engine", "local"]);
+  assert.equal(heard.status, 0, heard.stderr + heard.stdout);
+  assert.deepEqual([heard.said.signature, heard.said.signed_by, heard.said.card.name], ["verified", signed.key, "rom-42"]);
 });

@@ -11,9 +11,10 @@
  * and a card is made from exactly 20 characters of a-z and 2-7 and nothing
  * else. n is a name to keep the scope under, a hint the listener may take or
  * leave, and t the Unix time the card stops being good, so a recording played
- * again later is turned down. t is not signed: whoever recorded the sound can
- * read it, change t and make a new sound, so it stops a recording played as it
- * is, and a new scope for each occasion is still what stops the rest.
+ * again later is turned down. On a card alone t is not signed: whoever recorded
+ * the sound can read it, change t and make a new sound, so it stops a recording
+ * played as it is, and a new scope for each occasion is still what stops the
+ * rest. A signed card, at the end, signs it.
  *
  * A card this version does not read, with a parameter it does not know, is not
  * understood rather than read in part: a later card may name another service,
@@ -44,7 +45,24 @@
  * a thread's read key never takes its place: k refuses their shape as the
  * address does. The same card goes in a QR code, and aamio-qrcast reads it: the
  * shared vectors in the tests of aamio-js hold both to it.
+ *
+ * A signed card, format 1, is such a card unchanged, with a proof beside it in
+ * a sound of its own: aamio:card-proof/1/ and 86 characters of base64url, 105
+ * bytes. The proof is an Ed25519 signature by the key in the card's k over
+ * aamio:card-proof/1, a zero byte and the card's bytes, so the address, n, t
+ * and v are all signed, and a card changed in any byte no longer fits it.
+ * aamio scope card makes one, for a scope made in that home, with its own key
+ * and routes. check says what a card and a proof are: invalid_card, unverified
+ * when no proof came with it, invalid_proof, expired, or verified. Verified
+ * says that whoever holds the key on the card made this card. It does not say
+ * whose key that is: the partner list or Domain Keys says that. Anyone can play
+ * a copy until t, and a card played without its proof reads as unverified, as
+ * every card did before. The proof plays after the card in the band above the
+ * card's, so a listener that knows no proof hears the card in the card's band
+ * as before.
  */
+
+import { createPublicKey, verify } from "node:crypto";
 
 export const PREFIX = "aamio:scope/";
 export const ADDRESS = /^[a-z2-7]{20}$/;
@@ -62,6 +80,26 @@ export const INTERNET = "internet";
 export const VIA_MOST = 3;
 // A public key as aamio prints it: 32 bytes of Ed25519 in base64url without padding.
 export const PUBLIC_KEY = /^[A-Za-z0-9_-]{43}$/;
+// A signed card, format 1: the start every proof has, the one of format 1, its length, and what the key signs.
+export const PROOF_KIND = "aamio:card-proof/";
+export const PROOF_PREFIX = PROOF_KIND + "1/";
+export const PROOF_BYTES = 105;
+export const SIGNING_INPUT = Buffer.from("aamio:card-proof/1\x00", "latin1");
+export const SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
+export const PRINTABLE = /^[ -~]+$/;
+// The order of the group, L, and the prime of the field, p, little endian, and the Ed25519 encodings of points of small
+// order, compared with bit 255 cleared: the checks libsodium makes before it verifies, as the core's carry.js makes them.
+const L_LE = Buffer.from("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010", "hex");
+const P_LE = Buffer.from("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "hex");
+const SMALL_ORDER = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
 const VIA_FIX = "via is the media you prefer answers over, in order, at most three and each once: internet, the scope over aamio.at, "
   + "or the medium of a transport, as lan or bt, alone or with where you are reached on it as aamio transport here shows it, "
   + "as bt:00:00:5E:00:53:01. As text they are separated by commas, as bt:00:00:5E:00:53:01,internet.";
@@ -203,4 +241,75 @@ export function read(text) {
   if (found.v !== null) heard.via = found.v.split(",");
   if (found.k !== null) heard.key = found.k;
   return heard;
+}
+
+/** Whether what was heard is the proof of a card, as its start says, rather than a card or anything else. */
+export function isProof(text) {
+  return typeof text === "string" && text.startsWith(PROOF_KIND);
+}
+
+/** Whether a, 32 bytes little endian, is below b. */
+function below(a, b) {
+  for (let i = 31; i >= 0; i--) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
+}
+
+function smallOrder(encoded) {
+  const masked = Buffer.from(encoded);
+  masked[31] &= 0x7f;
+  return SMALL_ORDER.includes(masked.toString("hex"));
+}
+
+/**
+ * Whether signature is the Ed25519 signature over data by the key, by libsodium's rules: the key canonical and not of
+ * small order, S below L, and R not of small order, and only then the verification itself, by node:crypto. Anything that
+ * goes wrong in it is a signature that does not fit.
+ */
+function strictVerify(key, data, signature) {
+  const raw = Buffer.from(key, "base64url");
+  if (raw.length !== 32 || signature.length !== 64) return false;
+  const masked = Buffer.from(raw);
+  masked[31] &= 0x7f;
+  if (!below(masked, P_LE) || smallOrder(raw)) return false;
+  if (!below(signature.subarray(32), L_LE) || smallOrder(signature.subarray(0, 32))) return false;
+  try {
+    return verify(null, data, createPublicKey({ format: "jwk", key: { kty: "OKP", crv: "Ed25519", x: key } }), signature) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * verified when proof is the signature over the card text by the key it carries, and invalid_proof otherwise.
+ *
+ * text is a card read takes. The rules are libsodium's, as aamio-python and aamio-php verify: the key canonical and not
+ * of small order, S below L, and R not of small order. Encodings that other libraries let through are in the vectors.
+ */
+export function signature(text, proof) {
+  const key = read(text).key;
+  if (key === undefined || typeof proof !== "string" || proof.length !== PROOF_BYTES || !proof.startsWith(PROOF_PREFIX)) return "invalid_proof";
+  const encoded = proof.slice(PROOF_PREFIX.length);
+  if (!SIGNATURE.test(encoded)) return "invalid_proof";
+  const raw = Buffer.from(encoded, "base64url");
+  if (raw.toString("base64url") !== encoded) return "invalid_proof";
+  return strictVerify(key, Buffer.concat([SIGNING_INPUT, Buffer.from(text, "latin1")]), raw) ? "verified" : "invalid_proof";
+}
+
+/**
+ * What a card and the proof beside it are in format 1, the first that applies: invalid_card, unverified when proof is
+ * null, invalid_proof, expired when now is at or past t, or verified. The shared vectors hold every edition to it.
+ */
+export function check(text, proof, now) {
+  if (typeof text !== "string" || text.length > MAX_BYTES || !PRINTABLE.test(text)) return "invalid_card";
+  let found;
+  try {
+    found = read(text);
+  } catch (error) {
+    if (!(error instanceof NotUnderstood)) throw error;
+    return "invalid_card";
+  }
+  if (proof === null || proof === undefined) return "unverified";
+  if (signature(text, proof) !== "verified") return "invalid_proof";
+  if (found.expires_at !== null && now >= found.expires_at) return "expired";
+  return "verified";
 }

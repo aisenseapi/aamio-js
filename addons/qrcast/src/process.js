@@ -27,8 +27,8 @@ import * as symbol from "./symbol.js";
  * another machine's address on a card.
  *
  *     kind    command | tool | probe
- *     name    card | show | read | scan
- *             aamio_addon_qrcast_show | aamio_addon_qrcast_read | aamio_addon_qrcast_scan
+ *     name    card | show | show-signed | read | scan
+ *             aamio_addon_qrcast_show | aamio_addon_qrcast_show_signed | aamio_addon_qrcast_read | aamio_addon_qrcast_scan
  *
  * An answer is {"result": ..., "exit_code": n, "is_error": bool}. A picture
  * never goes into an answer, and a frame from the camera is on the disk only
@@ -74,6 +74,11 @@ export const NOT_UNDERSTOOD = "A code was seen that is not a card this version r
 export const NOTHING_HERE = "No QR code was found in the picture. Send a sharper, larger or straighter picture with the whole code and its white margin in it, " +
   "or read it with engine aisense, which uses another decoder and sends the picture to aisenseapi.com.";
 export const SAYS_MORE = "Only qrcast 0.2.0 and earshot 0.5.0 and newer read a card with via or a key: a reader with an older one sees nothing it can use.";
+export const SIGNED = "The code on the left is the card and the one on the right its signature: show them together. A reader that checks sees that " +
+  "whoever holds the key on the card made it, not whose key that is. A reader that knows no signature reads the card and passes " +
+  "the signature by.";
+// After a card with a key is seen without a proof that fits it, how many more seconds the camera looks for the proof.
+export const PROOF_GRACE = 3;
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const absent = (value) => value === null || value === undefined || value === "";
@@ -235,6 +240,46 @@ function draw(text, format) {
   return [data, { version: code.version, modules: code.size, error_correction: symbol.LEVEL, quiet_zone: symbol.QUIET }];
 }
 
+/** A signed card as one picture: its code on the left and its proof's on the right, made here. */
+function drawSigned(text, proof, format) {
+  const left = symbol.encode(text);
+  const right = symbol.encode(proof);
+  const pair = new symbol.Pair(left, right);
+  let data;
+  if (format === "svg") data = Buffer.from(symbol.svg(pair), "utf8");
+  else if (format === "text") data = Buffer.from(symbol.text(pair), "utf8");
+  else data = symbol.png(pair, Math.max(4, Math.floor(PICTURE_PIXELS / (pair.size + 2 * symbol.QUIET))));
+  return [data, { version: left.version, modules: left.size, proof_version: right.version, proof_modules: right.size, error_correction: symbol.LEVEL, quiet_zone: symbol.QUIET }];
+}
+
+/**
+ * The signed card and proof given to show, checked, as [text, proof, expires], or Refused.
+ *
+ * Over MCP only this runtime's own card is shown: the one aamio_scope_card made with its key, so a model never shows a
+ * card signed by somebody else as this machine's. On the command line the two must fit each other and be good, whoever's
+ * key it is: a person there can show any card.
+ */
+function signedOf(args, kind, ownKey, now) {
+  const signed = args.card;
+  const proof = args.proof;
+  const made = by(kind, "aamio scope card", "aamio_scope_card");
+  if (typeof signed !== "string" || signed === "") throw new Refused("no_card", `Give the signed card as ${made} made it.`);
+  if (typeof proof !== "string" || proof === "") {
+    throw new Refused("no_proof", `Give the proof ${made} made with the card: a card without its proof is shown with ${by(kind, "aamio addon qrcast show", "aamio_addon_qrcast_show")}.`);
+  }
+  const status = card.check(signed, proof, Math.floor(now));
+  if (status === "invalid_card") throw new Refused("invalid_card", `That is not a card this version reads: give the card ${made} made, as it is.`);
+  if (status === "invalid_proof") {
+    throw new Refused("invalid_proof", `The proof does not fit the card: it was made for another card, or one of the two was changed. Give the two that ${made} made together.`);
+  }
+  const found = card.read(signed);
+  if (status === "expired") throw new Refused("card_expired", `The signed card ended at ${when(found.expires_at)}. Make a fresh one with ${made}.`);
+  if (kind === "tool" && found.key !== ownKey) {
+    throw new Refused("not_this_runtimes_card", "Over MCP only this runtime's own signed card is shown: make it with aamio_scope_card, which signs it with this runtime's key.");
+  }
+  return [signed, proof, found.expires_at];
+}
+
 /**
  * Each bare medium of a transport given where this machine is reached on it, as the core said it (here): the first
  * address of a transport with that medium that a card can carry. The entries; the media no transport of this machine
@@ -341,6 +386,11 @@ export function cardText(args, now) {
   };
 }
 
+/** What a reader of a signed card's codes sees, or an empty string for a card shown alone. */
+function signedNote(proof) {
+  return proof !== null ? " " + SIGNED : "";
+}
+
 function good(expires) {
   return expires !== null
     ? `A reader turns the card down after ${when(expires)}, so a photo of it is not taken for a fresh card later; the address itself does not expire, so use a new scope for the next room or occasion.`
@@ -390,6 +440,30 @@ export async function show(args, kind, encode, display, now, write = null, ownKe
   let said = { card: text, expires_at: expires, engine: used };
   if (code !== null) said.code = code;
   said = fallback(said, reserve, "made");
+  return present(said, picture, text, null, expires, unknown, silent, out, format, kind, display, write);
+}
+
+/** A signed card and its proof, as aamio scope card made them, drawn here side by side and shown or written. */
+export async function showSigned(args, kind, display, now, write = null, ownKey = null) {
+  let text;
+  let proof;
+  let expires;
+  let out;
+  let format;
+  try {
+    [text, proof, expires] = signedOf(args, kind, ownKey, now);
+    [out, format] = outOf(args.out);
+  } catch (error) {
+    if (!(error instanceof Refused)) throw error;
+    return refused(error.reason, error.fix);
+  }
+  const [picture, code] = drawSigned(text, proof, format ?? "png");
+  const said = { card: text, proof, signed_by: card.read(text).key, expires_at: expires, engine: "local", code };
+  return present(said, picture, text, proof, expires, [], [], out, format, kind, display, write);
+}
+
+/** The picture written to the new file asked for, or shown on this machine's screen, and what was done, said. */
+async function present(said, picture, text, proof, expires, unknown, silent, out, format, kind, display, write) {
   if (out !== null) {
     const failed = await writeNew(out, picture, write);
     if (failed !== null && failed[0] === "out_exists") return refused("out_exists", `${out} is there already and was left as it is. Give the name of a new file.`);
@@ -397,7 +471,7 @@ export async function show(args, kind, encode, display, now, write = null, ownKe
     const how = format === "text" ? "Drawn as text, it reads on a terminal with a dark background; on a light one, use .png or .svg. " : "";
     return {
       ...said, status: "written", file: out, format, bytes: picture.length,
-      note: `Nothing was shown. ${how}Show the whole code with its white margin where the agents with a camera can see it: a cropped or squeezed code may not be read.${saysMore(text)}${unreached(unknown, kind, silent)}`,
+      note: `Nothing was shown. ${how}Show the whole code with its white margin where the agents with a camera can see it: a cropped or squeezed code may not be read.${saysMore(text)}${unreached(unknown, kind, silent)}${signedNote(proof)}`,
     };
   }
   let folder;
@@ -423,7 +497,7 @@ export async function show(args, kind, encode, display, now, write = null, ownKe
   const read = by(kind, "aamio board find --scope NAME --wait 25", "aamio_board_find with scope and wait");
   return {
     ...said, status: "shown", file: path, viewer,
-    note: `Shown on this machine's screen, from ${path}, which stays there for the viewer. Agents whose camera sees it can now post into the scope: read their posts with ${read}, and answer one with ${by(kind, "aamio board answer POST TEXT --scope NAME", "aamio_board_answer")}. ${good(expires)}${saysMore(text)}${unreached(unknown, kind, silent)}`,
+    note: `Shown on this machine's screen, from ${path}, which stays there for the viewer. Agents whose camera sees it can now post into the scope: read their posts with ${read}, and answer one with ${by(kind, "aamio board answer POST TEXT --scope NAME", "aamio_board_answer")}. ${good(expires)}${saysMore(text)}${unreached(unknown, kind, silent)}${signedNote(proof)}`,
   };
 }
 
@@ -437,6 +511,25 @@ function ours(media) {
     .map((item) => [item.transport, item.medium]);
 }
 
+export const TRUST = {
+  verified: "The card is signed by the key it carries, so its address, its time and its routes are that key's. The signature does not say " +
+    "whose key it is, and anyone can show a copy until the card ends. If you trust that key, ",
+  invalid_proof: "A signature was seen with the card, and it does not fit it: the card may have been changed after it was signed. Take it as " +
+    "unsigned: anyone who can put a code in front of the camera could have shown it. If you trust whoever showed it all the same, ",
+  unverified: "The card carries a public key and came without a signature: anyone who can put a code in front of the camera could have shown it. " +
+    "If you trust whoever showed it, ",
+};
+
+/**
+ * What the proofs seen say of one card, seen as any of texts: verified when one fits it, invalid_proof when it is the only
+ * card seen and none of them fits, and unverified otherwise. Which card a proof that fits none was made for cannot be
+ * told.
+ */
+function signatureOf(texts, proofs, alone) {
+  if (texts.some((text) => proofs.some((proof) => card.signature(text, proof) === "verified"))) return "verified";
+  return proofs.length && alone ? "invalid_proof" : "unverified";
+}
+
 /**
  * What a card that names media or carries a key lets a reader do, said and never done: binding is the user's choice.
  *
@@ -444,13 +537,13 @@ function ours(media) {
  * carries is the one to bind, under that transport's name, so nobody has to know which transport carries which medium.
  * Without it, on the command line, TRANSPORT stands for the transport (the review of 19 November 2026).
  */
-function bindOf(found, name, media = null) {
+function bindOf(found, name, media = null, signature = "unverified") {
   const entries = (found.via ?? []).filter((entry) => entry !== card.INTERNET);
   if (!entries.length && found.key === undefined) return null;
   if (entries.length && found.key === undefined) {
     return `The card asks for answers over ${entries.join(", ")}, and carries no key to bind one to: answer in the scope, over aamio.at.`;
   }
-  const trust = "The card carries a public key, and a card is not signed: anyone who can put a code in front of the camera could have shown it. If you trust whoever showed it, ";
+  const trust = TRUST[signature];
   if (!entries.length) {
     return `${trust}aamio partner add ${name} ${found.key} keeps the key in your address book. The card names no medium beside internet: answer in the scope.`;
   }
@@ -496,11 +589,23 @@ export function seenText(text) {
   return Array.from(String(text)).slice(0, SEEN_CHARS).join("");
 }
 
+/**
+ * What the codes seen in one picture or frame are. A card's proof, a code of its own, is told apart from the cards and
+ * from what is not understood, and says whether the card was signed: the card's own time still decides whether it is
+ * good, with the same leeway for a clock as before.
+ */
 function cardsSeen(texts, kind, now, media = null) {
   const fresh = [];
   const old = [];
   const other = [];
+  const proofs = [];
+  // The texts each fresh card was read from, in the same order: the bytes a proof is checked against.
+  const seenAs = [];
   for (const text of texts) {
+    if (card.isProof(text)) {
+      if (!proofs.includes(text)) proofs.push(text);
+      continue;
+    }
     let found;
     try {
       found = card.read(text);
@@ -514,17 +619,25 @@ function cardsSeen(texts, kind, now, media = null) {
       if (!old.some((held) => same(held, found))) old.push(found);
     } else if (!fresh.some((held) => same(held, found))) {
       fresh.push(found);
+      seenAs.push([text]);
+    } else {
+      // The same card written another way, its parameters in another order: a proof fits the bytes it was made for.
+      const written = seenAs[fresh.findIndex((held) => same(held, found))];
+      if (!written.includes(text)) written.push(text);
     }
   }
   if (fresh.length) {
     const found = fresh[0];
+    const signature = signatureOf(seenAs[0], proofs, fresh.length + old.length === 1);
     const name = found.name || "seen-" + found.address.slice(0, 6);
     const steps = by(kind,
       `aamio scope add ${name} --address ${found.address}, then aamio board post offer TITLE TEXT --scope ${name} (or need). The post opens an inbox of its own, and an answer to it comes there: read it with aamio read.`,
       `aamio_scope_add with name ${name} and address ${found.address}, then aamio_board_post with scope ${name}. The post opens an inbox of its own, and an answer to it comes there: read it with aamio_read.`);
     const age = found.expires_at !== null ? ` It is good until ${when(found.expires_at)}.` : " It says no time it stops being good, so it may be a photo of any age.";
-    const said = { status: "seen", card: found, note: SEEN + age, next: steps };
-    const bound = bindOf(found, name, media);
+    const said = { status: "seen", card: found, signature, note: SEEN + age, next: steps };
+    if (signature === "verified") said.signed_by = found.key;
+    else if (signature === "invalid_proof") said.note += " A signature came with it that does not fit it.";
+    const bound = bindOf(found, name, media, signature);
     if (bound !== null) said.bind = bound;
     if (fresh.length > 1) said.also_seen = fresh.slice(1, SEEN_KEPT);
     return said;
@@ -533,6 +646,12 @@ function cardsSeen(texts, kind, now, media = null) {
     return {
       status: "expired", reason: "card_expired", card: old[0],
       fix: `This card stopped being good at ${when(old[0].expires_at)}, so it may be a photo of an old code. Ask whoever holds the scope to show a fresh one.`,
+    };
+  }
+  if (proofs.length && !other.length) {
+    return {
+      status: "not_understood", reason: "signature_without_card", seen: proofs.slice(0, SEEN_KEPT).map((proof) => ({ text: seenText(proof), reason: "signature_without_card" })),
+      note: "The signature of a card was seen, and not the card it signs: the whole picture, with the card's code beside it, is needed to read it.",
     };
   }
   return { status: "not_understood", reason: other[0].reason, seen: other.slice(0, SEEN_KEPT), note: NOT_UNDERSTOOD };
@@ -624,6 +743,12 @@ export async function readFile(args, kind, decode, readLocal, clock, media = nul
  * Frames from the camera until a card is read in one. A scan lasts up to a
  * minute, so each frame's codes are judged by the clock when that frame was
  * read: a card that runs out halfway through is turned down.
+ *
+ * A card's proof seen in any frame counts for a card seen in another. A card
+ * with a key seen without a proof that fits it is held for PROOF_GRACE seconds
+ * more while the camera looks for one, so a signed card held up a little
+ * crooked is still read as signed, and a card without a key is said at once,
+ * as before.
  */
 export async function scan(args, kind, frames, readFrame, clock, media = null) {
   let seconds;
@@ -636,6 +761,8 @@ export async function scan(args, kind, frames, readFrame, clock, media = null) {
     return refused(error.reason, error.fix);
   }
   const other = [];
+  const proofs = [];
+  let held = null;
   let count = 0;
   try {
     // Leaving the loop, by an answer or by an error, lets the camera go.
@@ -648,15 +775,25 @@ export async function scan(args, kind, frames, readFrame, clock, media = null) {
         if (!(error instanceof Unreadable)) throw error;
         return unreachable(error.reason, error.fix, null, { engine: "local" });
       }
-      if (!texts.length) continue;
-      const said = cardsSeen(texts, kind, Math.floor(clock()), media);
-      if (said.status === "seen" || said.status === "expired") return { ...said, engine: "local", frames: count, frame_size: [width, height] };
-      for (const item of said.seen) if (!other.some((held) => same(held, item))) other.push(item);
+      for (const text of texts) if (card.isProof(text) && !proofs.includes(text)) proofs.push(text);
+      if (texts.length) {
+        const said = cardsSeen([...texts.filter((text) => !card.isProof(text)), ...proofs], kind, Math.floor(clock()), media);
+        if (said.status === "expired" || (said.status === "seen" && (said.signature === "verified" || said.card.key === undefined))) {
+          return { ...said, engine: "local", frames: count, frame_size: [width, height] };
+        }
+        if (said.status === "seen") {
+          held = { said, until: held !== null ? held.until : clock() + PROOF_GRACE, size: [width, height] };
+        } else {
+          for (const item of said.seen) if (!other.some((kept) => same(kept, item))) other.push(item);
+        }
+      }
+      if (held !== null && clock() >= held.until) return { ...held.said, engine: "local", frames: count, frame_size: held.size };
     }
   } catch (error) {
     if (!(error instanceof Unreachable)) throw error;
     return unreachable(error.reason, error.fix, error.retryAfter, { engine: "local" });
   }
+  if (held !== null) return { ...held.said, engine: "local", frames: count, frame_size: held.size };
   if (other.length) {
     return { status: "not_understood", reason: other[0].reason, seen: other.slice(0, SEEN_KEPT), engine: "local", frames: count, note: NOT_UNDERSTOOD };
   }
@@ -690,6 +827,9 @@ export async function handle(request, seams = {}) {
   const short = kind === "command" ? name : (kind === "tool" && typeof name === "string" && name.startsWith(TOOL) ? name.slice(TOOL.length) : null);
   if (kind === "command" && short === "card") return answer(cardText(args, now));
   if (short === "show") return answer(await show(args, kind, encode, display, now, write, request.own_key ?? null, request.here ?? null));
+  if ((kind === "command" && short === "show-signed") || (kind === "tool" && short === "show_signed")) {
+    return answer(await showSigned(args, kind, display, now, write, request.own_key ?? null));
+  }
   if (short === "read") return answer(await readFile(args, kind, decode, readLocal, clock, request.media ?? null));
   if (short === "scan") return answer(await scan(args, kind, frames, readFrame, clock, request.media ?? null));
   // A name is said as it is, and anything else as JSON, as Earshot says it: an object came out as [object Object].

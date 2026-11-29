@@ -27,8 +27,8 @@ import * as service from "./service.js";
  * medium: any transport that says where it is reached is carried the same way.
  *
  *     kind    command | tool | probe
- *     name    card | broadcast | listen | decode
- *             aamio_addon_earshot_broadcast | aamio_addon_earshot_listen | aamio_addon_earshot_decode
+ *     name    card | broadcast | broadcast-signed | listen | decode
+ *             aamio_addon_earshot_broadcast | aamio_addon_earshot_broadcast_signed | aamio_addon_earshot_listen | aamio_addon_earshot_decode
  *
  * An answer is {"result": …, "exit_code": n, "is_error": bool}. The sound
  * itself never goes into an answer: the longest card is a WAV of a megabyte,
@@ -352,6 +352,22 @@ async function privateFolder() {
 
 const clean = (folder) => rm(folder, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {});
 
+/** The new file to write the sound to, as an absolute path, or null to play it. Refused for one already there. */
+function outFile(value) {
+  if (!given(value)) return null;
+  if (typeof value !== "string") throw new card.Refused("invalid_out", "out is the name of a new file to write the sound to.");
+  const out = resolve(value);
+  if (existsSync(out)) throw new card.Refused("out_exists", `${out} is there already and was left as it is. Give the name of a new file.`);
+  let folder = false;
+  try {
+    folder = statSync(dirname(out)).isDirectory();
+  } catch {
+    folder = false;
+  }
+  if (!folder) throw new card.Refused("out_folder_missing", `The folder for ${out} does not exist. Give a file in a folder that does.`);
+  return out;
+}
+
 export async function broadcast(args, kind, encode, play, pause, now, write = null, ownKey = null, here = null) {
   let expires;
   let text;
@@ -360,24 +376,13 @@ export async function broadcast(args, kind, encode, play, pause, now, write = nu
   let mode;
   let repeat;
   let engine;
-  let out = null;
+  let out;
   try {
     [text, expires, unknown, silent] = cardOf(args, kind, ownKey, here, now);
     mode = modeOf(args.mode, service.MODES, "audible");
     repeat = whole(args.repeat, 1, REPEAT_MAX, 1, "repeat");
     engine = engineOf(args.engine);
-    if (given(args.out)) {
-      if (typeof args.out !== "string") throw new card.Refused("invalid_out", "out is the name of a new file to write the sound to.");
-      out = resolve(args.out);
-      if (existsSync(out)) throw new card.Refused("out_exists", `${out} is there already and was left as it is. Give the name of a new file.`);
-      let folder = false;
-      try {
-        folder = statSync(dirname(out)).isDirectory();
-      } catch {
-        folder = false;
-      }
-      if (!folder) throw new card.Refused("out_folder_missing", `The folder for ${out} does not exist. Give a file in a folder that does.`);
-    }
+    out = outFile(args.out);
   } catch (error) {
     if (!(error instanceof card.Refused)) throw error;
     return refused(error.reason, error.fix);
@@ -404,13 +409,88 @@ export async function broadcast(args, kind, encode, play, pause, now, write = nu
     return refused(error.reason, error.fix);
   }
   const said = fallback({ card: text, mode, duration_seconds: secondsOf(sound), expires_at: expires, engine: used }, reserve, "made");
+  return soundOut(said, sound, out, repeat, play, pause, kind, text, expires, unknown, silent, write);
+}
+
+/**
+ * The signed card and proof given to play, checked, as [text, proof, expires], or Refused.
+ *
+ * Over MCP only this runtime's own card is played: the one aamio_scope_card made with its key, so a model never plays a
+ * card signed by somebody else as this machine's. On the command line the two must fit each other and be good, whoever's
+ * key it is: a person there can play any card.
+ */
+function signedOf(args, kind, ownKey, now) {
+  const signed = args.card;
+  const proof = args.proof;
+  const made = by(kind, "aamio scope card", "aamio_scope_card");
+  if (typeof signed !== "string" || signed === "") throw new card.Refused("no_card", `Give the signed card as ${made} made it.`);
+  if (typeof proof !== "string" || proof === "") {
+    throw new card.Refused("no_proof", `Give the proof ${made} made with the card: a card without its proof is played with ${by(kind, "aamio addon earshot broadcast", "aamio_addon_earshot_broadcast")}.`);
+  }
+  const status = card.check(signed, proof, Math.trunc(now));
+  if (status === "invalid_card") throw new card.Refused("invalid_card", `That is not a card this version reads: give the card ${made} made, as it is.`);
+  if (status === "invalid_proof") {
+    throw new card.Refused("invalid_proof", `The proof does not fit the card: it was made for another card, or one of the two was changed. Give the two that ${made} made together.`);
+  }
+  const found = card.read(signed);
+  if (status === "expired") throw new card.Refused("card_expired", `The signed card ended at ${when(found.expires_at)}. Make a fresh one with ${made}.`);
+  if (kind === "tool" && found.key !== ownKey) {
+    throw new card.Refused("not_this_runtimes_card", "Over MCP only this runtime's own signed card is played: make it with aamio_scope_card, which signs it with this runtime's key.");
+  }
+  return [signed, proof, found.expires_at];
+}
+
+/**
+ * A signed card and its proof, as aamio scope card made them: the card in its mode, then its proof in the band above it,
+ * made here as one sound, and played or written.
+ */
+export async function broadcastSigned(args, kind, play, pause, now, write = null, ownKey = null) {
+  let text;
+  let proof;
+  let expires;
+  let mode;
+  let repeat;
+  let out;
+  try {
+    [text, proof, expires] = signedOf(args, kind, ownKey, now);
+    if (args.mode === "ultrasound") {
+      throw new card.Refused("no_band_above_ultrasound", "The proof plays in the band above the card's, so that a listener that knows no proof hears the card as before, "
+        + "and ultrasound has none above it. Play a signed card in audible, or in high.");
+    }
+    mode = modeOf(args.mode, ["audible", "high"], "audible");
+    repeat = whole(args.repeat, 1, REPEAT_MAX, 1, "repeat");
+    out = outFile(args.out);
+  } catch (error) {
+    if (!(error instanceof card.Refused)) throw error;
+    return refused(error.reason, error.fix);
+  }
+  const sound = codec.encodeAfter(Buffer.from(text, "latin1"), Buffer.from(proof, "latin1"), mode, PAUSE);
+  const said = {
+    card: text, proof, signed_by: card.read(text).key, mode, proof_mode: codec.bandAfter(mode),
+    duration_seconds: secondsOf(sound), expires_at: expires, engine: "local",
+  };
+  return soundOut(said, sound, out, repeat, play, pause, kind, text, expires, [], [], write);
+}
+
+/** What a listener hears of a signed card's sound, or an empty string for a card played alone. */
+function signedNote(said) {
+  if (!("proof" in said)) return "";
+  // A number of seconds as the other editions write it: 30.0 for a whole one, and not 30.
+  const seconds = Number.isInteger(said.duration_seconds) ? said.duration_seconds.toFixed(1) : String(said.duration_seconds);
+  return ` The card plays in ${said.mode}, and its signature after it in ${said.proof_mode}, which many speakers and microphones lose: a listener then hears the card `
+    + "as unverified. A listener that checks hears that whoever holds the key on the card made it, not whose key it is, and one that knows "
+    + `no signature hears the card as before. Both together take ${seconds} seconds: listen for 40 from before it starts.`;
+}
+
+/** The sound written to the new file asked for, or played repeat times on this machine's speaker, and what was done, said. */
+async function soundOut(said, sound, out, repeat, play, pause, kind, text, expires, unknown, silent, write) {
   if (out !== null) {
     const [reason, failure] = await writeNew(out, sound, write);
     if (reason === "out_exists") return refused("out_exists", `${out} is there already and was left as it is. Give the name of a new file.`);
     if (reason !== null) return refused("out_not_written", `${out} could not be written whole: ${why(failure)}. Nothing was left there, so the same name can be given again.`);
     return {
       ...said, status: "written", file: out, bytes: sound.length,
-      note: "Nothing was played. Play the whole file, at its own speed, near the agents that listen: a speed change or a lossy conversion damages it." + unreached(unknown, kind, silent),
+      note: "Nothing was played. Play the whole file, at its own speed, near the agents that listen: a speed change or a lossy conversion damages it." + unreached(unknown, kind, silent) + signedNote(said),
     };
   }
   const folder = await privateFolder();
@@ -440,12 +520,70 @@ export async function broadcast(args, kind, encode, play, pause, now, write = nu
     : "The card has no end, and neither does the address: use a new scope for the next room or occasion.";
   return {
     ...said, status: "played", repeat, player,
-    note: `Played on this machine's speaker. Agents within earshot that were listening can now post into the scope: read their posts with ${readPosts}, and answer one with ${by(kind, "aamio board answer POST TEXT --scope NAME", "aamio_board_answer")}. ${good}${saysMore(text)}${unreached(unknown, kind, silent)}`,
+    note: `Played on this machine's speaker. Agents within earshot that were listening can now post into the scope: read their posts with ${readPosts}, and answer one with ${by(kind, "aamio board answer POST TEXT --scope NAME", "aamio_board_answer")}. ${good}${saysMore(text)}${unreached(unknown, kind, silent)}${signedNote(said)}`,
   };
 }
 
-function cardHeard(said, kind, now, media = null) {
+/** The packet this machine's decoder hears in one band of a recording, in the shape aisense answers in, or null. */
+function bandHeard(sound, mode) {
+  try {
+    return localDecode(sound, mode);
+  } catch (error) {
+    if (error instanceof service.NothingHeard || error instanceof card.Refused) return null;
+    throw error;
+  }
+}
+
+/**
+ * The packet heard that is a card, if one is, and the proofs heard with it.
+ *
+ * A signed card plays its proof after it in the band above its own, where a listener that takes the first band with a
+ * packet in it never comes while the card's band has one. So for a card with a key the band above is read here, from the
+ * same recording, whichever engine heard the card: nothing more is sent. A proof heard first, as when a card plays in a
+ * band above it, has the bands above looked through for the card.
+ */
+function withProofs(sound, said) {
   const text = typeof said.text === "string" ? said.text : null;
+  let band = codec.MODES.includes(said.mode) ? said.mode : null;
+  if (card.isProof(text)) {
+    const proofs = [text];
+    while (band !== null && codec.bandAfter(band) !== null) {
+      band = codec.bandAfter(band);
+      const other = bandHeard(sound, band);
+      const otherText = other !== null ? other.text : null;
+      if (card.isProof(otherText)) proofs.push(otherText);
+      else if (other !== null) return [other, proofs];
+    }
+    return [said, proofs];
+  }
+  let found;
+  try {
+    found = card.read(text);
+  } catch (error) {
+    if (!(error instanceof card.NotUnderstood)) throw error;
+    return [said, []];
+  }
+  const above = band !== null && found.key !== undefined ? codec.bandAfter(band) : null;
+  const other = above !== null ? bandHeard(sound, above) : null;
+  if (other !== null && card.isProof(other.text)) return [said, [other.text]];
+  return [said, []];
+}
+
+/** What the proofs heard say of the card: verified when one fits it, invalid_proof when none does, and unverified without one. */
+function signatureOf(text, proofs) {
+  if (proofs.some((proof) => card.signature(text, proof) === "verified")) return "verified";
+  return proofs.length ? "invalid_proof" : "unverified";
+}
+
+function cardHeard(said, kind, now, media = null, proofs = []) {
+  const text = typeof said.text === "string" ? said.text : null;
+  if (card.isProof(text)) {
+    return {
+      status: "not_understood", reason: "signature_without_card", heard: { text, data_base64: said.data_base64 ?? null, byte_length: said.byte_length ?? null },
+      protocol: said.protocol ?? null,
+      note: "The signature of a card was heard, and not the card it signs. Listen from before the card starts, for 40 seconds, to hear both.",
+    };
+  }
   let found;
   try {
     found = card.read(text);
@@ -467,11 +605,14 @@ function cardHeard(said, kind, now, media = null) {
     `aamio scope add ${name} --address ${found.address}, then aamio board post offer TITLE TEXT --scope ${name} (or need). The post opens an inbox of its own, and an answer to it comes there: read it with aamio read.`,
     `aamio_scope_add with name ${name} and address ${found.address}, then aamio_board_post with scope ${name}. The post opens an inbox of its own, and an answer to it comes there: read it with aamio_read.`);
   const age = found.expires_at !== null ? ` It is good until ${when(found.expires_at)}.` : " It says no time it stops being good, so it may be a recording of any age.";
+  const signature = signatureOf(text, proofs);
   const heardCard = {
-    status: "heard", card: found, protocol: said.protocol ?? null, corrected_bits: said.corrected_bits ?? null, mode: said.mode ?? null,
+    status: "heard", card: found, signature, protocol: said.protocol ?? null, corrected_bits: said.corrected_bits ?? null, mode: said.mode ?? null,
     note: HEARD + age, next: steps,
   };
-  const bound = bindOf(found, name, media);
+  if (signature === "verified") heardCard.signed_by = found.key;
+  else if (signature === "invalid_proof") heardCard.note += " A signature came with it that does not fit it.";
+  const bound = bindOf(found, name, media, signature);
   if (bound !== null) heardCard.bind = bound;
   return heardCard;
 }
@@ -486,6 +627,15 @@ function ours(media) {
     .map((item) => [item.transport, item.medium]);
 }
 
+export const TRUST = {
+  verified: "The card is signed by the key it carries, so its address, its time and its routes are that key's. The signature does not say " +
+    "whose key it is, and anyone can play a copy until the card ends. If you trust that key, ",
+  invalid_proof: "A signature was heard with the card, and it does not fit it: the card may have been changed after it was signed. Take it as " +
+    "unsigned: anyone within earshot could have played it. If you trust whoever played it all the same, ",
+  unverified: "The card carries a public key and came without a signature, which a signed card plays after it in the band above its own: " +
+    "anyone within earshot could have played it. If you trust whoever played it, ",
+};
+
 /**
  * What a card that names media or carries a key lets a listener do, said and never done: binding is the user's choice.
  *
@@ -493,13 +643,13 @@ function ours(media) {
  * carries is the one to bind, under that transport's name, so nobody has to know which transport carries which medium.
  * Without it, on the command line, TRANSPORT stands for the transport (the review of 19 November 2026).
  */
-function bindOf(found, name, media = null) {
+function bindOf(found, name, media = null, signature = "unverified") {
   const entries = (found.via ?? []).filter((entry) => entry !== card.INTERNET);
   if (!entries.length && found.key === undefined) return null;
   if (entries.length && found.key === undefined) {
     return `The card asks for answers over ${entries.join(", ")}, and carries no key to bind one to: answer in the scope, over aamio.at.`;
   }
-  const trust = "The card carries a public key, and a card is not signed: anyone within earshot could have played it. If you trust whoever played it, ";
+  const trust = TRUST[signature];
   if (!entries.length) {
     return `${trust}aamio partner add ${name} ${found.key} keeps the key in your address book. The card names no medium beside internet: answer in the scope.`;
   }
@@ -561,7 +711,8 @@ async function heard(sound, mode, kind, decode, now, engine, media = null) {
     if (error instanceof card.Refused) return fallback(refused(error.reason, error.fix, { engine: used }), reserve, "read");
     throw error;
   }
-  return fallback({ ...cardHeard(said, kind, now, media), engine: used }, reserve, "read");
+  const [packet, proofs] = withProofs(sound, said);
+  return fallback({ ...cardHeard(packet, kind, now, media, proofs), engine: used }, reserve, "read");
 }
 
 /** At most so many bytes of a file, or null when it cannot be read. */
@@ -690,6 +841,9 @@ export async function handle(request, seams = {}) {
   const short = kind === "command" ? name : (kind === "tool" && typeof name === "string" && name.startsWith(TOOL) ? name.slice(TOOL.length) : null);
   if (kind === "command" && short === "card") return answer(cardText(args, now));
   if (short === "broadcast") return answer(await broadcast(args, kind, encode, play, pause, now, write, request.own_key ?? null, request.here ?? null));
+  if ((kind === "command" && short === "broadcast-signed") || (kind === "tool" && short === "broadcast_signed")) {
+    return answer(await broadcastSigned(args, kind, play, pause, now, write, request.own_key ?? null));
+  }
   if (short === "listen") return answer(await listen(args, kind, decode, record, clock, request.media ?? null));
   if (short === "decode") return answer(await decodeFile(args, kind, decode, clock, request.media ?? null));
   return answer(refused("unknown_call", `The add-on ${NAME} has no ${said(kind)} called ${said(name)}. aamio addon ${NAME} --help lists its commands, and aamio addon list its tools.`));

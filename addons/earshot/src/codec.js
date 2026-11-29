@@ -285,6 +285,30 @@ export function wav(pcm, rate = SAMPLE_RATE, channels = 1) {
  * same way.
  */
 export function encode(payload, mode = "audible") {
+  return wav(pcm(payload, mode));
+}
+
+/** The band above mode, which a listener that takes the first band with a packet in it reaches after mode's own, or null. */
+export function bandAfter(mode) {
+  const at = MODES.indexOf(mode);
+  return at >= 0 && at < MODES.length - 1 ? MODES[at + 1] : null;
+}
+
+/**
+ * One WAV with two packets, first in mode and then, after gapSeconds of silence, second in the band above it.
+ *
+ * A signed card plays so: the card, and its proof in the band above. A listener that takes the first band with a packet
+ * in it, as aisense does and as this decoder does in auto mode, hears the card in its own band as it did before any card
+ * was signed, and the proof is in a band it comes to only when the card's band has nothing.
+ */
+export function encodeAfter(first, second, mode = "audible", gapSeconds = 1.0) {
+  const after = bandAfter(mode);
+  if (after === null) throw new RangeError("A second packet goes in the band above the first, and ultrasound has none above it.");
+  return wav(Buffer.concat([pcm(first, mode), Buffer.alloc(2 * Math.trunc(gapSeconds * SAMPLE_RATE)), pcm(second, after)]));
+}
+
+/** The samples of one packet, with the lead of silence before and after it. */
+function pcm(payload, mode) {
   if (!Object.hasOwn(SETS, mode)) throw new RangeError("Mode must be audible, high or ultrasound.");
   const sets = SETS[mode];
   const wire = symbols(payload);
@@ -307,7 +331,7 @@ export function encode(payload, mode = "audible") {
   const parts = [quiet];
   for (let position = 0; position < wire.length; position++) parts.push(tones.get(sets[position % 3][wire[position]]));
   parts.push(quiet);
-  return wav(Buffer.concat(parts));
+  return Buffer.concat(parts);
 }
 
 // ------------------------------------------------------------------ reading a recording

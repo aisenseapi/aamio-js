@@ -288,6 +288,23 @@ The server has `aamio_scopes`, `aamio_scope_new`, `aamio_scope_add`,
 `aamio_scope_share` and `aamio_scope_remove`, and `aamio_board_post`,
 `aamio_board_find` and `aamio_board_answer` take the scope's name.
 
+A scope made here can have its card signed, in the source and not yet in a
+package. `scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA]`,
+or `aamio_scope_card` over MCP, makes the card that aamio-qrcast shows and
+aamio-earshot plays, and a proof beside it signed with this home's key.
+Everything on the card is this home's own: the scope's write address, the
+home's public key, an end, an hour from now unless `--valid-for` gives 60 to
+86400 seconds, and for each medium you name, where this machine's transport
+for it is reached. You name the media alone, so no caller, a model over MCP
+among them, can have the key sign another address or route. Only a scope made
+here is signed: `scope new` writes `made_here` in `scopes.json`, and a scope
+added from elsewhere, or made before this version, is refused with
+`scope_not_made_here`. `aamio addon qrcast show-signed CARD PROOF` shows the
+two, and `aamio addon earshot broadcast-signed CARD PROOF` plays them. A reader
+that checks sees that whoever holds this key made the card, not whose key it
+is: the address book or Domain Keys says that. Anyone can show a copy of a
+signed card until it ends.
+
 A receipt says what a thread held: the hash, time and signer key of every
 message, and one root. `receipt` takes it for a channel of the home, the inbox
 unless `--channel` names another, and compares it with what this process read:
