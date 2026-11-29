@@ -3566,8 +3566,13 @@ export class NodeRuntime {
     const result = await this.transportService().send(new Uint8Array(Buffer.from(partner.key, "base64url")), content, wait, budget === undefined || budget === null);
     // The sha256 is of the envelope the transport carries: what their runtime reads it under and names as seen, as the
     // sha256 of a send over HTTPS is what the service stored.
-    const sent = { to: partner.name, via: result.via, profile: result.profile, mark: result.mark, sha256: result.sha256, status: result.status,
-      note: CARRIED_NOTES[(result.status === "unknown" && result.ended) || result.status].replace("%via", result.via).replace("%wait", String(result.waited ?? wait)) };
+    const sent = { to: partner.name, via: result.via, profile: result.profile, mark: result.mark, sha256: result.sha256, status: result.status };
+    // Why it ended, in a field a program reads beside the note a person reads, when a receipt of kind 3 or 4 ended it
+    // (A7.1). Only the note said it until the request of 29 November 2026, so a program that would send again after kind
+    // 3 and hold after kind 4 had to compare texts.
+    const why = (result.status === "unknown" && result.ended) || null;
+    if (why) sent.ended = why;
+    sent.note = CARRIED_NOTES[why || result.status].replace("%via", result.via).replace("%wait", String(result.waited ?? wait));
     const archiveError = await this.archiveSafely("sent", { kind: "sent", at: this.now(), to: partner.name, via: result.via, profile: result.profile, mark: result.mark, status: result.status,
       body: archivedData === null || archivedData === undefined ? body : { ...body, data: archivedData } }, `the send ${result.mark}`);
     if (archiveError) sent.archive_error = archiveError;

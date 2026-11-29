@@ -755,6 +755,9 @@ test("after the partner started again, its receipt of kind 3 ends the message at
   assert.equal(lost.status, "unknown", JSON.stringify(lost));
   assert.equal(lost.mark.split(":")[1], first.mark.split(":")[1]);
   assert.ok(lost.note.includes("did not store it") && !lost.note.includes("No receipt came"), lost.note);
+  // The reason in a field a program reads as well, from the request of 29 November 2026; a confirmed send has none.
+  assert.equal(lost.ended, "not_stored");
+  assert.ok(!("ended" in first), JSON.stringify(first));
   assert.ok(tries <= 2, `tries ${tries}`);
   assert.equal(after.status, "confirmed");
   assert.notEqual(after.mark.split(":")[1], first.mark.split(":")[1]);
@@ -765,6 +768,7 @@ test("after the partner lost its state, its receipt of kind 4 ends the message a
   assert.equal(lost.status, "unknown", JSON.stringify(lost));
   assert.equal(lost.mark.split(":")[1], first.mark.split(":")[1]);
   assert.ok(lost.note.includes("no longer knows the session") && !lost.note.includes("No receipt came"), lost.note);
+  assert.equal(lost.ended, "session_unknown");
   assert.ok(tries <= 2, `tries ${tries}`);
   assert.equal(after.status, "confirmed");
   assert.notEqual(after.mark.split(":")[1], first.mark.split(":")[1]);
