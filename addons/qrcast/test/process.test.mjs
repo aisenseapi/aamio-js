@@ -1211,7 +1211,7 @@ test("what a proof seen says of the card", async (t) => {
   assert.equal((await read([SIGNED.card, SIGNED.proof])).result.signature, "verified");
   assert.equal((await read([SIGNED.proof, SIGNED.card])).result.signature, "verified", "in either order");
   const lone = (await read([SIGNED.card])).result;
-  assert.ok(lone.signature === "unverified" && !("signed_by" in lone) && lone.bind.includes("came without a signature"), lone.bind);
+  assert.ok(lone.signature === "unverified" && !("signed_by" in lone) && lone.bind.includes("no signature was seen with it"), lone.bind);
   const bad = (await read([SIGNED.card, WRONG])).result;
   assert.ok(bad.signature === "invalid_proof" && bad.bind.includes("does not fit it") && bad.note.includes("does not fit it"), bad.note);
   const plain = (await read([CARD])).result;

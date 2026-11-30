@@ -193,10 +193,10 @@ test("listen records, reads, and deletes the recording before it is sent", async
   let w = world({ text: `aamio:scope/${ADDRESS}?n=rom-42` });
   let said = await run(request("tool", "aamio_addon_earshot_listen"), w);
   let result = said.result;
-  assert.deepEqual([said.exit_code, said.is_error, result.status, result.recorded_seconds, result.recorder, result.engine], [0, false, "heard", 30, "fake-recorder", "aisense"]);
+  assert.deepEqual([said.exit_code, said.is_error, result.status, result.recorded_seconds, result.recorder, result.engine], [0, false, "heard", 40, "fake-recorder", "aisense"]);
   assert.deepEqual(result.card, { kind: "scope", address: ADDRESS, name: "rom-42", expires_at: null });
   assert.deepEqual(w.decoded, [[w.recording.length, "auto", false]], "in auto mode, and the recording was gone from the disk before it was sent");
-  assert.deepEqual(w.recorded.map(([seconds]) => seconds), [30]);
+  assert.deepEqual(w.recorded.map(([seconds]) => seconds), [40]);
   assert.equal(result.next, `aamio_scope_add with name rom-42 and address ${ADDRESS}, then aamio_board_post with scope rom-42. The post opens an inbox of its own, and an answer to it comes there: read it with aamio_read.`);
   assert.equal(result.note, process_.HEARD + " It says no time it stops being good, so it may be a recording of any age.");
   assert.deepEqual(Object.keys(result), ["status", "card", "signature", "protocol", "corrected_bits", "mode", "note", "next", "engine", "recorded_seconds", "recorder"]);
@@ -220,7 +220,7 @@ test("listen refuses a length before anything is recorded", async () => {
     const said = await run(request("tool", "aamio_addon_earshot_listen", { seconds }), w);
     assert.deepEqual([said.exit_code, said.result.reason, w.recorded], [2, "invalid_seconds", []], JSON.stringify(seconds));
   }
-  assert.equal((await run(request("tool", "aamio_addon_earshot_listen", { seconds: 41 }))).result.fix, "seconds is a whole number from 5 to 40, 30 if left out.");
+  assert.equal((await run(request("tool", "aamio_addon_earshot_listen", { seconds: 41 }))).result.fix, "seconds is a whole number from 5 to 40, 40 if left out.");
   const w = world();
   assert.equal((await run(request("tool", "aamio_addon_earshot_listen", { mode: "loud" }), w)).result.reason, "invalid_mode");
   assert.deepEqual(w.recorded, []);
@@ -481,7 +481,7 @@ test("a card heard with media and a key says how to bind, and binds nothing", as
   let said = await run(request("command", "listen"), world({ text: heardCard }));
   assert.equal(said.exit_code, 0);
   assert.deepEqual([said.result.card.via, said.result.card.key], [["lan", "internet"], KEY]);
-  for (const words of [`aamio partner add rom-42 ${KEY}`, "aamio transport bind rom-42 TRANSPORT", "the medium lan", "came without a signature"]) assert.ok(said.result.bind.includes(words), words);
+  for (const words of [`aamio partner add rom-42 ${KEY}`, "aamio transport bind rom-42 TRANSPORT", "the medium lan", "no signature was heard after it"]) assert.ok(said.result.bind.includes(words), words);
   assert.equal(said.result.signature, "unverified");
   assert.ok(said.result.next.includes("aamio scope add rom-42"), "the scope is still the way to answer");
   said = await run(request("tool", "aamio_addon_earshot_listen"), world({ text: `aamio:scope/${ADDRESS}?n=rom-42&v=lan` }));
@@ -688,7 +688,7 @@ test("what a listener hears of a signed card, and of one without its proof", asy
     return run(request("command", "decode", { file: path, engine: "local" }));
   };
   const alone = (await heard(codec.encode(Buffer.from(SIGNED.card), "audible"))).result;
-  assert.ok(alone.signature === "unverified" && !("signed_by" in alone) && alone.bind.includes("came without a signature"), alone.bind);
+  assert.ok(alone.signature === "unverified" && !("signed_by" in alone) && alone.bind.includes("no signature was heard after it"), alone.bind);
   const bad = (await heard(codec.encodeAfter(Buffer.from(SIGNED.card), Buffer.from(WRONG), "audible", process_.PAUSE))).result;
   assert.ok(bad.signature === "invalid_proof" && bad.note.includes("does not fit it") && bad.bind.includes("does not fit it"), bad.note);
   const proofOnly = await heard(codec.encode(Buffer.from(SIGNED.proof), "audible"));
