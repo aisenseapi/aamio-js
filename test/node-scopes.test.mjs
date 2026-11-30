@@ -223,6 +223,31 @@ test("a new scope keeps its key on this machine only, and survives a restart", a
   assert.equal((await failed(() => runtime.scopeRemove("team"))).code, "unknown_scope");
 });
 
+test("what to do after a scope that cannot be written down follows what failed", async (t) => {
+  // A review of 30 November 2026: the answer said to free the disk also when the home could not be written for want of
+  // access. The words follow the error's code, as in aamio-python and aamio-php, and the file stays as it was.
+  const fake = new FakeAamio();
+  const { a: home, open } = await fixture(t, fake, "a");
+  const runtime = await open(home);
+  await runtime.scopeNew("team");
+  const before = await onDisk(home, "scopes.json");
+  const real = runtime.saveJson.bind(runtime);
+  for (const [code, advice] of [["ENOSPC", "Free the disk, then do it again."],
+                                ["EACCES", `Give this user write access to ${home}, then do it again.`],
+                                ["EROFS", `Give this user write access to ${home}, then do it again.`],
+                                ["EIO", `Check that ${home} can be written, then do it again.`]]) {
+    runtime.saveJson = async (name, value) => {
+      if (name === "scopes.json") throw Object.assign(new Error(code), { code });
+      return real(name, value);
+    };
+    const unsaved = await failed(() => runtime.scopeNew("second"));
+    assert.equal(unsaved.code, "not_saved");
+    assert.equal(unsaved.message, `scopes.json could not be written (${code}), so scope second was not made. ${advice}`);
+  }
+  runtime.saveJson = real;
+  assert.deepEqual(await onDisk(home, "scopes.json"), before);
+});
+
 test("a scopes file that cannot be read stops the runtime and is left as it was", async (t) => {
   const fake = new FakeAamio();
   const { a: home, open } = await fixture(t, fake, "a");

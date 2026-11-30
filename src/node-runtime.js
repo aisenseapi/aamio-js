@@ -1163,14 +1163,22 @@ export class NodeRuntime {
     this.scopesAside = aside;
   }
 
-  /** The same for a caller that asked for the change: what went wrong, and that nothing changed. */
+  /** The same for a caller that asked for the change: what went wrong, that nothing changed, and what to do. */
   async keepScopes(scopes, aside, unchanged) {
     try {
       await this.saveScopes(scopes, aside);
     } catch (error) {
       if (error?.code === "runtime_closed") throw error;
-      throw runtimeError("not_saved", `scopes.json could not be written (${error.code || error.message}), so ${unchanged}. Free the disk, then do it again.`);
+      throw runtimeError("not_saved", `scopes.json could not be written (${error.code || error.message}), so ${unchanged}. ${this.writeAdvice(error)}`);
     }
+  }
+
+  /** What to do after a write that failed, by what failed. It said to free the disk also when the home could not be
+   * written for want of access (a review of 30 November 2026), as aamio-python and aamio-php now say too. */
+  writeAdvice(error) {
+    if (error?.code === "ENOSPC" || error?.code === "EDQUOT") return "Free the disk, then do it again.";
+    if (["EACCES", "EPERM", "EROFS"].includes(error?.code)) return `Give this user write access to ${this.home}, then do it again.`;
+    return `Check that ${this.home} can be written, then do it again.`;
   }
 
   /** The scope with this name, apart from upper and lower case. Throws unknown_scope. */
