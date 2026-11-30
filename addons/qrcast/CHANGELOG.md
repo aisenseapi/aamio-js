@@ -5,7 +5,7 @@ committed; it is tagged on release, and the two are the same day. Every entry
 says what changed for somebody using it. The version is the one the add-on has
 for aamio-python and aamio-php, and a number says the same of all three.
 
-## Unreleased
+## 0.4.0 - 2026-11-30
 
 - **Signed cards:** `show-signed CARD PROOF` (`aamio_addon_qrcast_show_signed` over MCP) shows a card from
   `aamio scope card` and its proof as two codes side by side, drawn on this machine. Over MCP only the runtime's own
