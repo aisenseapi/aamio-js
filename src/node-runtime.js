@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { open, readFile, rename, stat as fsStat, unlink } from "node:fs/promises";
+import { open, readFile, stat as fsStat, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import * as cards from "./node-cards.js";
 import { readKeys } from "./node-identity.js";
 import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
+import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
 import { TRACE_KEEP, TRACE_KEYS, TRACE_READ_FIELDS, TRACE_RECEIVED_FIELDS, TRACE_SENT_FIELDS, isMessageHash, normalizeTraces, traceRow, traceView } from "./node-trace.js";
 
@@ -952,7 +953,10 @@ export class NodeRuntime {
     }
   }
 
-  /** A file of this home, private from its first byte, replaced in one step and only over bytes that reached the disk. */
+  /**
+   * A file of this home, private from its first byte, replaced in one step and only over bytes that reached the disk.
+   * On Windows the replace is tried again for up to two seconds while another program holds the file for a moment.
+   */
   async saveJson(name, value) {
     if (this.closed) throw runtimeError("runtime_closed", `${name} not written: this runtime has let go of ${this.home}`);
     const path = join(this.home, name);
@@ -965,7 +969,7 @@ export class NodeRuntime {
       } finally {
         await handle.close();
       }
-      await rename(temporary, path);
+      await replaceFile(temporary, path);
     } catch (error) {
       await unlink(temporary).catch(() => {});
       throw error;

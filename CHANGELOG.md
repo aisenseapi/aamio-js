@@ -4,6 +4,14 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.7 - 2026-12-08
+
+- Writing the home down holds when another program holds one of its files for a moment. On Windows a sync client such
+  as Dropbox opens a file the moment it changes, and a rename over it is refused while it does: aamio-python measured
+  it inside a Dropbox folder, where between a fifth and a half of the writes of `state.json` were refused. The files of
+  the home are now tried again for up to two seconds, as aamio-python 0.7.9 and aamio-php 0.4.7 do. A refusal that
+  lasts longer, a refusal on another system and any other error are said at once, as before.
+
 ## 0.8.6 - 2026-12-01
 
 - A `scope new`, `scope add` or `scope remove` that cannot write `scopes.json` says what to do by what failed: free

@@ -75,9 +75,13 @@ async function lan(port, peers, folder) {
   return transport;
 }
 
-/** The events until a ready gave room. */
+/**
+ * The events until a ready gave room, with what the transport said while it started first. A ready that came in the
+ * same breath as describe gave room before the first poll, and the here it carried was left for a poll that never came
+ * (the release checks of 8 December 2026, in WSL with every check running at once).
+ */
 async function untilRoom(transport, seconds = 15) {
-  const events = [];
+  const events = [...(await transport.poll(0))];
   const until = Date.now() + seconds * 1000;
   while (transport.room() <= 0) {
     assert.ok(Date.now() < until, JSON.stringify(events));
