@@ -952,3 +952,74 @@ for (const opening of ["open", "bound message"]) {
   });
 }
 
+// ------------------------------------------------------------------ the field test of 2026-12-09, finding 2
+
+// Over LoRa at SF9 in the field test a full frame of 255 bytes took 4.25 seconds: 60 bytes a second.
+const LORA = 255 / 60;
+const loraMedium = () => {
+  const medium = new Medium(1000, 255);
+  Object.assign(medium.properties, { max_frame_down: 255, rate_up: 60, rate_down: 60 });
+  return medium;
+};
+
+test("finding 2 of the field test: over LoRa three tries that each lose frames fill each other in", async () => {
+  // A file of 1 KiB over LoRa never came, though the receiver heard the same frames again and again. A message goes
+  // again whole until its receipt comes, and the receiver fills in what one try lacks from the next, but it let a group
+  // go 120 seconds after its first frame, and over LoRa the next try at eight frames begins 76 to 115 seconds after one
+  // began and takes 34 seconds on the air. A group is held now while the sender has three of its longest turns to send
+  // it again and the last try its time on the air: here each try lacks two of the eight frames, and only the three
+  // together make the message.
+  const clock = new Clock();
+  const atA = new CarryState(A);
+  const atB = new CarryState(B);
+  const [session, ask] = atA.ask(B.publicRaw, sealed, clock.now);
+  const [, challenge] = atB.deliver(ask, [A.publicRaw], sealed, clock.now, NOW);
+  const [, opening] = atA.deliver(challenge, [B.publicRaw], sealed, clock.now, NOW);
+  assert.equal(atB.deliver(opening, [A.publicRaw], sealed, clock.now, NOW)[0], "accepted");
+  const out = loraMedium();
+  const into = loraMedium();
+  const sender = new Carrier(atA, out, sealed, [B.publicRaw], { clock: clock.read, wall: () => NOW });
+  sender.random = () => 0.999;
+  const receiver = new Carrier(atB, into, sealed, [A.publicRaw], { clock: clock.read, wall: () => NOW });
+  // Three turns of 2 x 4.25 x (8 + 1) seconds with the whole random part, and one try on the air: 378.25 seconds.
+  assert.ok(Math.abs(receiver.reassembly.lifetime(8) - (3 * 2 * LORA * 9 * 1.5 + 8 * LORA)) < 1e-9, `held ${receiver.reassembly.lifetime(8)}`);
+  const fast = new Carrier(new CarryState(B), new Medium(1000, 255), sealed, [A.publicRaw], { clock: clock.read, wall: () => NOW });
+  assert.equal(fast.reassembly.lifetime(8), 120, "a medium that gives no rate holds a group 120 seconds, as before");
+  // An answer of 200 bytes is counted in frames after their headers, as the sender's turn counts it: three of 100 bytes.
+  const narrow = new Medium(1000, 100);
+  Object.assign(narrow.properties, { max_frame_down: 100, rate_up: 50, rate_down: 50 });
+  const narrowReceiver = new Carrier(new CarryState(B), narrow, sealed, [A.publicRaw], { clock: clock.read, wall: () => NOW });
+  assert.ok(Math.abs(narrowReceiver.reassembly.lifetime(8) - (3 * 2 * 2 * (8 + 3) * 1.5 + 8 * 2)) < 1e-9, `held ${narrowReceiver.reassembly.lifetime(8)}`);
+  const content = bytes("aamio-files ".repeat(140));
+  const key = sender.send(B.publicRaw, session, content);
+  for (const lost of [[1, 5], [1, 6], [5, 6]]) {
+    assert.equal(receiver.inbox.length, 0, "no try alone, and no two, make the message");
+    const given = out.given.length;
+    const until = clock.now + 200;
+    while (out.given.length === given) {
+      assert.ok(clock.now < until, "the sender never tried again");
+      clock.now += 1;
+      await sender.pump(0);
+    }
+    const frames = out.given.slice(given);
+    assert.equal(frames.length, 8);
+    for (const [index, frame] of frames.entries()) {
+      clock.now += LORA;
+      if (!lost.includes(index)) {
+        into.events = [["received", null, frame]];
+        await receiver.pump(0);
+      }
+    }
+  }
+  assert.deepEqual(receiver.inbox.map((entry) => entry[3]), [content], "frames from three tries, put together once");
+  out.events = into.given.map((frame) => ["received", null, frame]);
+  await sender.pump(0);
+  assert.ok(sender.confirmed(key), "and its receipt came back");
+  const given = out.given.length;
+  for (let round = 0; round < 400; round++) {
+    clock.now += 1;
+    await sender.pump(0);
+  }
+  assert.equal(out.given.length, given, "and the message goes no more");
+});
+

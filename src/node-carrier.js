@@ -91,7 +91,12 @@ export class Carrier {
     const rateDown = process.properties.rate_down;
     const frameDown = process.properties.max_frame_down;
     const slow = typeof rateDown === "number" && rateDown > 0 && Number.isInteger(frameDown);
-    this.reassembly = new Reassembly(clock, slow ? frameDown / rateDown : 0);
+    // A partner sends a message again whole one turn after a try began, and what one try lacks is filled in from the
+    // next: frames are held while it has three of its longest turns, its turn as #turn works it out, the random part at
+    // the top, from the frames and the rate of what comes in here (the field test of 9 December 2026, finding 2).
+    const secondsDown = slow ? frameDown / rateDown : 0;
+    const answerDown = slow ? Math.ceil(ANSWER_BYTES / Math.max(1, frameDown - carry.FRAME_HEADER)) : 0;
+    this.reassembly = new Reassembly(clock, secondsDown, (count) => SLACK * secondsDown * (count + answerDown) * (1 + JITTER));
     this.frameLimit = process.properties.max_frame_up;
     // A full frame's time on the medium, as the transport's rate says, and what the waits are measured in where the
     // medium is slow. Over sound a frame is 16 seconds: a try every 2 seconds filled the air with copies of a message
