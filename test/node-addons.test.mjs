@@ -453,21 +453,25 @@ test("a process that sleeps, dies or talks nonsense is an answer, and the next c
   assert.ok(Date.now() - started < 5000, "the deadline stopped it");
   assert.deepEqual([slept.exit_code, slept.is_error, slept.result.status, slept.result.reason, slept.result.addon], [5, true, "unreachable", "addon_timeout", "demo2"]);
   assert.match(slept.result.fix, /the add-on demo2 did not answer within 1 seconds and was stopped\. Nothing else here was affected\./);
-  const crashed = await run(manifest, "command", "crash", {});
+  // Only the sleep is meant to reach the deadline. The calls below answer or fail at once, and under the load of the
+  // other suites a process took longer than 1 second to start, so the byte order mark came back as addon_timeout, not
+  // addon_failed (10 December 2026): they get the 30 seconds the command test above has for the same reason.
+  const roomy = { deadline: 30 };
+  const crashed = await run(manifest, "command", "crash", {}, roomy);
   assert.deepEqual([crashed.exit_code, crashed.result.reason], [5, "addon_failed"]);
   assert.match(crashed.result.fix, /the add-on demo2 exited with code 3 and gave no answer this aamio can read\. Reinstall it, or aamio addon disable demo2 to go on without it\./);
-  const garbage = await run(manifest, "command", "garbage", {});
+  const garbage = await run(manifest, "command", "garbage", {}, roomy);
   assert.match(garbage.result.fix, /exited with code 0 and gave no answer this aamio can read/);
   // A byte order mark in front of an answer that is whole otherwise: not JSON, here as in aamio-python and aamio-php.
-  const marked = await run(manifest, "command", "marked", {});
+  const marked = await run(manifest, "command", "marked", {}, roomy);
   assert.deepEqual([marked.exit_code, marked.is_error, marked.result.reason], [5, true, "addon_failed"]);
   assert.match(marked.result.fix, /exited with code 0 and gave no answer this aamio can read/);
-  const bad = await run(manifest, "command", "badbytes", {});
+  const bad = await run(manifest, "command", "badbytes", {}, roomy);
   assert.match(bad.result.fix, /answered with raw bytes that are not base64/);
   // A script that is not there any more, between the list and the call.
-  const missing = await run(Object.assign(Object.create(Object.getPrototypeOf(manifest)), manifest, { entry: join(home, "no-such-script.js") }), "command", "ping", {});
+  const missing = await run(Object.assign(Object.create(Object.getPrototypeOf(manifest)), manifest, { entry: join(home, "no-such-script.js") }), "command", "ping", {}, roomy);
   assert.deepEqual([missing.exit_code, missing.result.reason], [5, "addon_failed"]);
-  assert.equal((await run(manifest, "command", "ping", { word: "after" })).result.arguments.word, "after");
+  assert.equal((await run(manifest, "command", "ping", { word: "after" }, roomy)).result.arguments.word, "after");
 });
 
 test("a process that floods is stopped while it runs, and the same limits hold when it exits at once", async (t) => {
