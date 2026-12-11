@@ -481,6 +481,286 @@ export class Pokes {
     });
     for (const record of records) this.told(record, onPoke);
   }
+
+  // ----------------------------------------------------------- listening --
+
+  /**
+   * One stream of the places, read until it ends. What it ended with, as a list whose first word says what.
+   *
+   * Whether the stream handed over what lay there is what caught_up says. One that broke off before that did not work,
+   * whatever it said first: a stream that said ready and nothing more, as through a proxy that lets the first bytes
+   * through and holds the rest, was taken for one that worked and opened again for ever, with nothing said.
+   */
+  async streamOnce(stop, onPoke = null) {
+    const { bodies, where, cursor: kept } = await this.begin();
+    let cursor = kept;
+    const opened = performance.now();
+    const [status, got, headers] = await this.rt.boardWatchStream({ places: bodies, after: cursor }, SILENT);
+    if (status !== 200) return ["refused", status, got, headers];
+    if (!isObject(got) || typeof got.readLine !== "function") {
+      // The board answered the stream with JSON: it has none to hold, and this is one watch's answer.
+      await this.takePage(got, where, onPoke);
+      return ["json"];
+    }
+    const events = new Events();
+    let whole = false;
+    try {
+      while (!stop.stopped) {
+        // A stream that ends without bye says whether it handed over what lay there, and the pause it asked for.
+        let line;
+        try {
+          line = await got.readLine();
+        } catch (error) {
+          return [error && error.silent === true ? "silent" : "ended", whole, events.retry];
+        }
+        if (line === null) return ["ended", whole, events.retry];
+        const event = events.feed(line);
+        if (event === null) continue;
+        const [name, data, lastId] = event;
+        let body;
+        try {
+          body = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        if (!isObject(body)) continue;
+        if (name === "post") {
+          cursor = Math.max(cursor, digits(lastId) ? Number(lastId) : cursor);
+          await this.keep(body.post ?? null, Array.isArray(body.places) ? body.places : [], where, cursor, onPoke);
+        } else if (name === "caught_up" && Number.isInteger(body.next) && body.next >= 0) {
+          cursor = body.next;
+          await this.setCursor(cursor, true);
+          whole = true;
+        } else if (name === "reset") {
+          // The cursor was past every number the board has given out, and what follows is read from 0.
+          cursor = 0;
+          await this.setCursor(0);
+        } else if (name === "bye") {
+          if (Number.isInteger(body.next) && body.next >= 0) {
+            cursor = body.next;
+            await this.setCursor(cursor);
+          }
+          const retry = Number.isInteger(body.retry) && body.retry >= 0 ? body.retry : 0;
+          return ["bye", String(body.reason || ""), retry, (performance.now() - opened) / 1000];
+        }
+      }
+      return ["stopped"];
+    } finally {
+      try {
+        await got.close();
+      } catch {
+        // An answer that will not close is let go of all the same.
+      }
+    }
+  }
+
+  /** Listen until stop is set: a stream, or a wait where the board has no stream to hold. */
+  async run(stop, onPoke = null) {
+    this.running = true;
+    let mode = "stream";
+    let tries = 0;
+    // Said once it has said it keeps failing, so what told of the trouble also tells of its end.
+    let troubled = false;
+    const working = () => {
+      tries = 0;
+      if (troubled) {
+        troubled = false;
+        this.say("pokes: listening for pokes works again");
+      }
+    };
+    try {
+      while (!stop.stopped) {
+        let end;
+        try {
+          if (mode === "stream") {
+            end = await this.streamOnce(stop, onPoke);
+          } else {
+            const asked = performance.now();
+            const [status, data] = await this.readOnce(WAIT, onPoke);
+            // A board that cannot hold a wait answers at once with nothing. Asking again at once would ask it in a
+            // ring, so it is asked again after a pause, unless it said more is waiting.
+            end = status === 200 ? ["page", (performance.now() - asked) / 1000 < 1 && !(isObject(data) && data.more)] : ["refused", status, data, {}];
+          }
+        } catch (error) {
+          // The listener is what would say that it stopped, so it says so and tries again.
+          end = ["failed", `${error?.name ?? "Error"}: ${error?.message ?? error}`];
+        }
+        let kind = end[0];
+        if (kind === "stopped") return;
+        if (kind === "bye") {
+          working();
+          // The service says a stream cannot be held where it runs: it hands over what lay there and ends at once.
+          // Waiting is what works there.
+          if (end[1] === "limit") mode = "wait";
+          if (end[2]) await stop.wait(pauseOf(end[2]));
+          // A stream that said bye as soon as it opened is not opened again at once, so a worker that keeps ending
+          // its streams is not asked in a ring.
+          else if (end[3] < 2 && end[1] !== "limit") await stop.wait(2);
+          continue;
+        }
+        if (kind === "json" || kind === "page") {
+          if (kind === "json") mode = "wait";
+          else if (end[1]) await stop.wait(5);
+          working();
+          continue;
+        }
+        if (kind === "refused") {
+          const status = end[1];
+          const headers = isObject(end[3]) ? end[3] : {};
+          if (status === 404) {
+            if (!stop.stopped) this.rt.note("pokes", "stopped", "the board has no watch, which came with the service 0.7.58, so pokes are not listened for. aamio poke list reads them when asked");
+            return;
+          }
+          if (status === 406 && mode === "stream") {
+            mode = "wait";
+            continue;
+          }
+          if (status === 429 || status === 503) {
+            const after = String(headers["retry-after"] ?? "");
+            await stop.wait(digits(after) ? Number(after) : status === 429 ? 25 : 5);
+            continue;
+          }
+          kind = "failed";
+          end = ["failed", status ? `the board answered ${status}` : "the board did not answer"];
+        }
+        if ((kind === "ended" || kind === "silent") && end[1]) {
+          // It handed over what lay there and then broke off: open it again after the pause it asked for, as a
+          // browser does, and never at once in a ring.
+          working();
+          await stop.wait(pauseOf(end[2] === null ? RETRY_MS : end[2], SHORTEST));
+          continue;
+        }
+        // Asked to stop while it was on the network: nothing more is said, since the process may be ending and what
+        // it would say is only that it stopped.
+        if (stop.stopped) return;
+        tries += 1;
+        if (tries === 3) {
+          troubled = true;
+          const why = kind === "failed" ? end[1] : "the stream broke off before it handed over what lay there";
+          this.rt.note("pokes", "stopped", `listening for pokes keeps failing and tries again: ${why}`);
+          this.say(`pokes: listening for pokes keeps failing and tries again: ${why}`);
+        }
+        // Never less than the pause a stream asked for before it broke off.
+        const asked = (kind === "ended" || kind === "silent") && end[2] !== null ? end[2] : 0;
+        await stop.wait(Math.max(BACKOFF[Math.min(tries, BACKOFF.length) - 1], pauseOf(asked)));
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** serve's listener, unless listening was turned off: what resolves when it has stopped, or null. */
+  async start(stop, onPoke = null) {
+    if (!(await this.listening())) return null;
+    return { stopped: this.run(stop, onPoke) };
+  }
+
+  /** A line for the log of a runtime that keeps one. */
+  say(line) {
+    if (typeof this.rt.log === "function") this.rt.log(line);
+  }
+}
+
+// A stream says something at least every twenty seconds, a comment when there is nothing else. With nothing for this
+// long, not even that, it is taken for dead and opened again, as the service's own words for a reader say.
+export const SILENT = 45;
+// The pauses before trying again after a failure, the last one over and over.
+export const BACKOFF = [2, 5, 15, 30, 60];
+// The pause before a stream that broke off after it said something is opened again: what it asked for in its retry
+// field, which the service sends before its first event, and 5 s, what the service asks, when it did not say. Never
+// under a second, so a stream that breaks as soon as it has said ready is not opened again in a ring, and no pause a
+// stream asks for is longer than the longest after a failure.
+export const RETRY_MS = 5000;
+export const SHORTEST = 1.0;
+// The longest line of a stream that is read. An event of the board is a post of a few kilobytes.
+export const LINE_MOST = 1 << 20;
+
+/** A pause a stream asked for, in milliseconds, as the seconds waited: at least shortest, at most a minute. */
+export function pauseOf(ms, shortest = 0) {
+  return Math.min(BACKOFF[BACKOFF.length - 1], Math.max(shortest, ms / 1000));
+}
+
+/** What ends a listener: set once, and every wait on it ends at once from then on. */
+export class Stop {
+  constructor() {
+    this.stopped = false;
+    this.waiting = new Set();
+  }
+
+  set() {
+    this.stopped = true;
+    for (const wake of [...this.waiting]) wake();
+  }
+
+  /** So many seconds, or until it is set, whichever comes first. */
+  wait(seconds) {
+    if (this.stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer = null;
+      const wake = () => {
+        clearTimeout(timer);
+        this.waiting.delete(wake);
+        resolve();
+      };
+      this.waiting.add(wake);
+      timer = setTimeout(wake, seconds * 1000);
+    });
+  }
+}
+
+/**
+ * Lines out of the pieces an open answer comes in, each without its end, and null when the answer has ended. What it
+ * ended with after its last line end is a line too. A read that gets nothing for silent seconds is given up, with an
+ * error whose silent is true; a line longer than LINE_MOST ends the reading with an error, since no event is that long.
+ *
+ * reader is what a fetch answer's body gives: read() resolves with done and value, and cancel() lets go of it.
+ */
+export class Lines {
+  constructor(reader, silent = SILENT) {
+    this.reader = reader;
+    this.silent = silent;
+    this.decoder = new TextDecoder("utf-8");
+    this.held = "";
+    this.ended = false;
+  }
+
+  async readLine() {
+    for (;;) {
+      const end = this.held.indexOf("\n");
+      if (end >= 0) {
+        const line = this.held.slice(0, end);
+        this.held = this.held.slice(end + 1);
+        return line.replace(/\r+$/, "");
+      }
+      if (this.ended) {
+        if (this.held === "") return null;
+        const last = this.held;
+        this.held = "";
+        return last.replace(/\r+$/, "");
+      }
+      if (this.held.length > LINE_MOST) throw new Error(`a line of the stream is longer than ${LINE_MOST} characters`);
+      const piece = await this.piece();
+      if (piece.done) {
+        this.ended = true;
+        this.held += this.decoder.decode();
+      } else {
+        this.held += this.decoder.decode(piece.value, { stream: true });
+      }
+    }
+  }
+
+  /** The next piece, or an error whose silent is true when none came in time. */
+  piece() {
+    let timer = null;
+    const quiet = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error(`the stream said nothing for ${this.silent} seconds`), { silent: true })), this.silent * 1000);
+    });
+    return Promise.race([this.reader.read(), quiet]).finally(() => clearTimeout(timer));
+  }
+
+  async close() {
+    await this.reader.cancel();
+  }
 }
 
 /** In the order they came, and by id among the ones that came together. */
