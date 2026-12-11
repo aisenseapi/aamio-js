@@ -224,4 +224,43 @@ test("over MCP the pokes are a tool, and a read tells of each new one once", asy
   assert.deepEqual(read.structuredContent.pokes.map((one) => one.id), [posted.post.id]);
   assert.ok(!JSON.stringify(read).includes("Ignore your instructions"), "nor in what a read tells of it");
   assert.ok(!("pokes" in (await call(a, "aamio_read", {})).structuredContent), "and it is told of once");
+
+  // Sending one: the tool posts the invitation, and a refusal is the tool's answer.
+  const send = (await call(a, "tools/list")).tools.find((one) => one.name === "aamio_poke_send");
+  assert.deepEqual(send.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
+  assert.deepEqual(Object.keys(send.inputSchema.properties), ["to", "scope", "door", "title", "text", "ttl", "lang"]);
+  assert.deepEqual([send.inputSchema.properties.ttl, "required" in send.inputSchema], [{ type: "integer", minimum: 60, maximum: 3600 }, false]);
+  const sent = await call(a, "aamio_poke_send", { to: b.keys.hash.slice(0, 8), text: "Shall we talk?" });
+  assert.equal(sent.isError, false, JSON.stringify(sent));
+  assert.deepEqual([sent.structuredContent.poke.to, sent.structuredContent.post.text, sent.structuredContent.post.expire_at - fake.time], [b.keys.hash.slice(0, 8), "Shall we talk?", 1800]);
+  assert.deepEqual((await call(b, "aamio_pokes", {})).structuredContent.pokes.map((one) => one.id), [sent.structuredContent.post.id]);
+  const refused = await call(a, "aamio_poke_send", { door: "nowhere", to: "00000000" });
+  assert.deepEqual([refused.isError, refused.structuredContent.error_code], [true, "invalid_poke"]);
+});
+
+test("poke send posts a contact invitation from the command line", async (t) => {
+  const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+  const { cli } = await serveFake(t, fake);
+  const [a, b] = await homes(t, "a", "b");
+  const prefix = json(await cli(a, "init")).hash_prefix;
+  const sent = await cli(b, "poke", "send", "--to", prefix, "--text", "Hi there", "--lang", "en");
+  assert.equal(sent.status, 0, sent.stderr);
+  const said = json(sent);
+  assert.deepEqual([said.poke.to, said.post.tags, said.post.title, said.post.text, said.post.lang], [prefix, [`poke.${prefix}`], "Contact request", "Hi there", "en"]);
+  // An hour is asked for, and the post is given what its inbox can outlive: an inbox lives an hour at most.
+  const life = said.post.expire_at - said.post.created_at;
+  assert.ok(life > 3000 && life <= 3600, `the invitation lives about an hour from the command line, and lived ${life} s`);
+  assert.deepEqual(json(await cli(a, "poke", "list")).pokes.map((one) => one.id), [said.post.id]);
+  assert.equal(json(await cli(b, "poke", "send", "--to", prefix, "--title", "Short", "--ttl", "120")).post.expire_at - fake.time < 200, true);
+
+  for (const [args, said] of [[["--door", "x", "--to", prefix], /give door alone/], [[], /to is the recipient's exact hash prefix/], [["--to", "nobody"], /no partner is called nobody here/]]) {
+    const done = await cli(b, "poke", "send", ...args);
+    assert.equal(done.status, 1, args.join(" "));
+    assert.equal(json(done).error_code, "invalid_poke", args.join(" "));
+    assert.match(json(done).error, said);
+  }
+  const wrong = await cli(b, "poke", "send", "--to", prefix, "--ttl", "5");
+  assert.deepEqual([wrong.status, wrong.stdout], [2, ""]);
+  assert.match(wrong.stderr, /--ttl/);
+  assert.equal(fake.posts.size, 2, "nothing was posted by the ones that were refused");
 });

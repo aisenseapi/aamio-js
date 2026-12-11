@@ -220,3 +220,85 @@ test("a stream is an open answer to read lines from, and any other answer is wha
   });
   assert.deepEqual(await a.boardWatch({ places: [], after: 0, wait: 5 }, 5), [503, { error: "busy" }]);
 });
+
+const NOTE = "A contact invitation. An answer comes to your board inbox, which read shows, and the conversation goes on from the reply address it gives.";
+
+test("a poke is sent to a prefix or a partner's name, on the open board or in a scope, with a short default for its words", async (t) => {
+  const fake = new FakeAamio();
+  const { a: homeA, b: homeB, open } = await fixture(t, fake, "a", "b");
+  const a = await open(homeA);
+  const b = await open(homeB);
+  const prefix = prefixOf(a);
+
+  const plain = await b.pokeSend({ to: prefix });
+  assert.deepEqual(Object.keys(plain), ["post", "inbox", "inbox_expires_at", "answers_arrive_on", "read_them_with", "poke"]);
+  assert.deepEqual([plain.post.kind, plain.post.tags, plain.post.title, plain.post.text], ["need", [pokeTag(prefix)], "Contact request", "I would like to get in touch."]);
+  assert.deepEqual(plain.poke, { to: prefix, note: NOTE });
+  assert.equal(plain.post.w, b.channel("board").w, "the post carries the sender's reply inbox");
+  assert.equal(plain.post.expire_at - fake.time, 1800, "it lives as long as a post does unless told otherwise");
+
+  b.partnersFile.push({ name: "alice", key: a.keys.public });
+  const named = await b.pokeSend({ to: "alice", title: "Lunch?", text: "Are you free at noon?", ttl: 600, lang: "en" });
+  assert.deepEqual([named.post.tags, named.post.title, named.post.text, named.post.lang, named.post.expire_at - fake.time], [[pokeTag(prefix)], "Lunch?", "Are you free at noon?", "en", 600]);
+  assert.deepEqual(named.poke, { to: prefix, partner: "alice", note: NOTE }, "a partner is poked by name, to its prefix");
+  assert.deepEqual((await b.pokeSend({ to: prefix, title: "Again" })).poke, { to: prefix, partner: "alice", note: NOTE }, "and a prefix that is one partner's is told with the name");
+
+  await b.scopeNew("room");
+  const inScope = await b.pokeSend({ to: prefix, scope: "room" });
+  assert.deepEqual([inScope.post.scope, inScope.post.tags, inScope.scope], [b.scopeNamed("room").address, [pokeTag(prefix)], "room"]);
+  assert.deepEqual(inScope.poke, { to: prefix, partner: "alice", scope: "room", note: NOTE });
+  assert.deepEqual(Object.keys(inScope.poke), ["to", "partner", "scope", "note"], "in the order aamio-python says them");
+
+  const list = await a.pokeList();
+  assert.equal(list.count, 3, "the three on the open board are pokes for a, and the one in a scope a does not read is not seen");
+  const full = await a.pokeShow(named.post.id);
+  assert.deepEqual([full.title, full.text, full.contact.reply.w], ["Lunch?", "Are you free at noon?", b.channel("board").w]);
+});
+
+test("a poke goes through a door with no tag and no recipient named", async (t) => {
+  const fake = new FakeAamio();
+  const { a: homeA, b: homeB, open } = await fixture(t, fake, "a", "b");
+  const a = await open(homeA);
+  const b = await open(homeB);
+  await a.scopeNew("knock");
+  await a.pokeDoor("knock");
+  await b.scopeAdd("a-door", { key: a.scopeKey("knock").key });
+  const sent = await b.pokeSend({ door: "a-door", text: "Anybody home?" });
+  assert.deepEqual([sent.post.tags, sent.post.scope, sent.post.title, sent.post.text], [[], a.scopeNamed("knock").address, "Contact request", "Anybody home?"]);
+  assert.deepEqual(sent.poke, { door: "a-door", note: NOTE });
+  const list = await a.pokeList();
+  assert.deepEqual([list.count, list.pokes[0].id, list.pokes[0].places, list.pokes[0].contact.recipient], [1, sent.post.id, ["knock"], { mode: "door" }]);
+});
+
+test("a poke that names nobody, two ways at once or no words posts nothing and says what to give", async (t) => {
+  const fake = new FakeAamio();
+  const { a: homeA, b: homeB, open } = await fixture(t, fake, "a", "b");
+  const a = await open(homeA);
+  const b = await open(homeB);
+  const prefix = prefixOf(a);
+  await b.scopeNew("room");
+  b.partnersFile.push({ name: "Bob", key: a.keys.public }, { name: "bob", key: b.keys.public }, { name: "0123abcd", key: a.keys.public });
+  const refused = async (asked, said) => {
+    await assert.rejects(() => b.pokeSend(asked), (error) => {
+      assert.equal(error.code, "invalid_poke", JSON.stringify(asked));
+      assert.match(error.message, said, JSON.stringify(asked));
+      return true;
+    });
+  };
+  await refused({ door: "room", to: prefix }, /give door alone, or to with an optional scope/);
+  await refused({ door: "room", scope: "room" }, /give door alone, or to with an optional scope/);
+  await refused({}, /to is the recipient's exact hash prefix, 8 lowercase hex characters/);
+  await refused({ to: "" }, /to is the recipient's exact hash prefix/);
+  await refused({ to: 12345678 }, /to is the recipient's exact hash prefix/);
+  await refused({ to: "nobody" }, /no partner is called nobody here, and it is not an 8 character prefix, so nothing was posted/);
+  await refused({ to: "ABCDEF12" }, /no partner is called ABCDEF12 here/);
+  await refused({ to: "BOB" }, /2 partners are called BOB apart from upper and lower case/);
+  await refused({ to: "0123abcd" }, new RegExp(`0123abcd is the name of a partner whose prefix is ${prefix}, and a prefix of its own, so nothing was posted`));
+  await refused({ to: prefix, title: "" }, /the title of a poke is text; leave it out for the default/);
+  await refused({ to: prefix, title: "   " }, /the title of a poke is text/);
+  await refused({ to: prefix, text: 5 }, /the text of a poke is text; leave it out for the default/);
+  assert.equal(fake.posts.size, 0, "nothing was posted");
+  assert.equal(b.channel("board") ?? null, null, "and no inbox was opened for a poke that was refused");
+  await assert.rejects(() => b.pokeSend({ to: prefix, scope: "nowhere" }), (error) => error.code === "unknown_scope");
+  assert.deepEqual((await b.pokeSend({ to: "00000000" })).poke, { to: "00000000", note: NOTE }, "a prefix nobody here is known by is poked all the same");
+});

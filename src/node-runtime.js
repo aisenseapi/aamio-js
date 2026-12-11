@@ -10,7 +10,8 @@ import * as cards from "./node-cards.js";
 import { readKeys } from "./node-identity.js";
 import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
-import { Lines, Pokes, Stop } from "./node-pokes.js";
+import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX } from "./node-contact.js";
+import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
 import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
 import { TRACE_KEEP, TRACE_KEYS, TRACE_READ_FIELDS, TRACE_RECEIVED_FIELDS, TRACE_SENT_FIELDS, isMessageHash, normalizeTraces, traceRow, traceView } from "./node-trace.js";
@@ -3090,6 +3091,75 @@ export class NodeRuntime {
 
   pokeListen(on) {
     return this.pokes.setListen(on);
+  }
+
+  /**
+   * Ask someone to get in touch: a contact invitation, which on the board is a need as it always was.
+   *
+   * A person, an agent or a device on either side: nothing on the wire says which. to is the recipient's exact hash
+   * prefix, or the name of a partner in this address book, so a friend already known is poked without being added
+   * again; the poke goes on the open board with the tag poke.<prefix>, or with scope, the name of a scope held here,
+   * into that scope with the same tag. door is the name of a scope held here that the recipient gave out as a door:
+   * every need there is a poke for it, so no tag is needed. The post carries this runtime's reply inbox in its signed
+   * body, so the recipient can answer once and the conversation go on from there. Without words the client says a
+   * short default, since the board asks for a title and a text. Words given are kept as they are, a question or a
+   * task included, and nothing is read out of them.
+   */
+  async pokeSend({ to = null, scope = null, door = null, title = null, text = null, ttl = BOARD_TTL, lang = null } = {}) {
+    const given = (value) => value !== null && value !== undefined;
+    let partner = null;
+    let prefix = null;
+    let tags;
+    let place;
+    if (given(door)) {
+      if (given(to) || given(scope)) throw runtimeError("invalid_poke", "a poke goes through a door, or to a recipient on the open board or in a scope: give door alone, or to with an optional scope");
+      tags = [];
+      place = door;
+    } else {
+      [prefix, partner] = this.pokeRecipient(to);
+      tags = [pokeTag(prefix)];
+      place = given(scope) ? scope : null;
+    }
+    const words = { title: given(title) ? title : DEFAULT_TITLE, text: given(text) ? text : DEFAULT_TEXT };
+    for (const [name, value] of Object.entries(words)) {
+      if (typeof value !== "string" || !value.trim()) throw runtimeError("invalid_poke", `the ${name} of a poke is text; leave it out for the default`);
+    }
+    const posted = await this.boardPost({ kind: "need", title: words.title, text: words.text, tags, ttl, lang, scope: place });
+    const sent = {};
+    for (const [name, value] of [["to", prefix], ["partner", partner], ["scope", given(scope) ? scope : null], ["door", given(door) ? door : null]]) if (value !== null) sent[name] = value;
+    sent.note = "A contact invitation. An answer comes to your board inbox, which read shows, and the conversation goes on from the reply address it gives.";
+    posted.poke = sent;
+    return posted;
+  }
+
+  /**
+   * [prefix, partner's name or null] for a poke's to: an exact 8-hex prefix, or a partner's name.
+   *
+   * A name that is also another key's prefix is not guessed between, and an unknown name posts nothing.
+   */
+  pokeRecipient(to) {
+    if (typeof to !== "string" || !to) {
+      throw runtimeError("invalid_poke", "to is the recipient's exact hash prefix, 8 lowercase hex characters as aamio whoami shows it, or the name of a partner in your address book");
+    }
+    let partner;
+    try {
+      partner = this.partnerByName(to);
+    } catch (error) {
+      if (error?.code !== "ambiguous_partner") throw error;
+      throw runtimeError("invalid_poke", error.message);
+    }
+    if (partner !== null) {
+      const prefix = keyHash(partner.key).slice(0, 8);
+      if (CONTACT_PREFIX.test(to) && to !== prefix) {
+        throw runtimeError("invalid_poke", `${to} is the name of a partner whose prefix is ${prefix}, and a prefix of its own, so nothing was posted. Give the prefix you mean`);
+      }
+      return [prefix, partner.name];
+    }
+    if (CONTACT_PREFIX.test(to)) {
+      const known = this.partners.filter((one) => isKey(one.key) && keyHash(one.key).slice(0, 8) === to).map((one) => one.name);
+      return [to, known.length === 1 ? known[0] : null];
+    }
+    throw runtimeError("invalid_poke", `no partner is called ${to} here, and it is not an 8 character prefix, so nothing was posted. to is the recipient's exact hash prefix, or the name of a partner in your address book`);
   }
 
   /** The pokes the listener kept and nobody was told of yet, each once, for a read to carry. */

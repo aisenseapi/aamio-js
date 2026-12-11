@@ -84,6 +84,11 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                the poke tag or without. --off takes the mark off again
   poke listen on|off           Whether serve listens for pokes from its start, which it does unless this turned
                                it off
+  poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
+                               Ask someone to get in touch, a person or an agent: a contact invitation on the
+                               board, with your reply inbox in it. To a prefix or a partner's name on the open
+                               board or in a scope, or through a door the recipient gave out. The invitation
+                               lives an hour unless --ttl says less
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -176,6 +181,7 @@ const SPEC = {
   "poke watch": { positional: [] },
   "poke door": { positional: ["scope"], switches: ["--off"] },
   "poke listen": { positional: ["state"] },
+  "poke send": { positional: [], options: ["--to", "--scope", "--door", "--title", "--text", "--ttl", "--lang"] },
 };
 const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke"];
 // Commands one word deeper, as aamio-python and aamio-php have them: transport profile add and transport profile remove.
@@ -401,6 +407,13 @@ function plan(command, positional, options) {
     case "poke listen":
       if (first !== "on" && first !== "off") throw wrong("poke listen takes on or off.");
       return (runtime) => runtime.pokeListen(first === "on");
+    case "poke send": {
+      // An hour unless less is asked for, as aamio-python's command line gives it. What goes together, a door alone
+      // or a recipient with an optional scope, is the runtime's to say, as its answer.
+      const asked = { to: options.to ?? null, scope: options.scope ?? null, door: options.door ?? null, title: options.title ?? null, text: options.text ?? null,
+        ttl: whole(options.ttl, "--ttl", 60, 3600) ?? 3600, lang: options.lang ?? null };
+      return (runtime) => runtime.pokeSend(asked);
+    }
     case "receipt": {
       const label = options.channel ?? "inbox";
       if (!label) throw Object.assign(new Error("--channel names a channel, as a message's channel field does: inbox, board or an older generation."), { code: "usage" });
@@ -663,7 +676,7 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
   "invalid_label", "invalid_gate", "invalid_ttl", "invalid_note", "invalid_address", "invalid_archive", "channel_exists", "channel_unavailable", "binding_conflict",
   "transport_config_unreadable", "transport_profile_unknown", "transport_profile_invalid", "transport_profile_incomplete", "transport_profile_in_use", "transport_already_bound",
   "transport_address_invalid", "transport_unbound", "transport_unknown", "transport_down", "carry_not_sent", "carry_too_large", "carry_storage_full", "carry_storage_failed",
-  "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found"];
+  "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found", "invalid_poke"];
 
 // What a command gives back when it has said everything itself, a line at a time, as poke watch does.
 const SAID = Symbol("said");

@@ -124,6 +124,20 @@ const RUNTIME_TOOLS = [
     annotations: { ...READ_ONLY, openWorldHint: true },
   },
   {
+    name: "aamio_poke_send",
+    description: "Ask someone to get in touch, a person or an agent: a contact invitation, posted as a need with your reply inbox in it. Give to, the recipient's exact 8-character hash prefix or the name of a partner in your address book, for the open board, and add scope, the name of a scope you hold, to post it there instead; or give door alone, the name of a scope the recipient gave out as a door. title and text are optional, and the words can be a greeting, a question or a task. The recipient's runtime finds it, and the answer comes to your board inbox, which aamio_read shows. The board is public, and a scope is unlisted, not private.",
+    inputSchema: schema({
+      to: { type: "string", description: "the recipient's 8-character hash prefix, or a partner's name from your address book" },
+      scope: { type: "string", description: "a scope you hold, to post into with the recipient's tag" },
+      door: { type: "string", description: "a scope the recipient gave out as a door; no prefix then" },
+      title: { type: "string" },
+      text: { type: "string" },
+      ttl: { type: "integer", minimum: 60, maximum: 3600 },
+      lang: { type: "string" },
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  },
+  {
     name: "aamio_receipt",
     description: "The receipt for one channel: hashes, times and signer keys of every message in it, and one root. channel is a local channel label, inbox by default, board for answers to your posts, or an older generation such as inbox-1800000000: take it from the channel field of the message you are working with, or from aamio_channels. root_adds_up says the receipt's own lines hash to the root it claims; local_root_matches compares it to what this server read and is null when it holds fewer messages than the receipt counts, which is not a failure. The signer column is the service's record unless compared with locally verified messages. keys_unverified_count and keys_service_claim_only identify unchecked claims; they are never turned into contact names. Observations include kept-out messages. Fewer receipt lines than observed messages is a mismatch; local_differences names changed fields when counts match. Signing or anchoring a fetched root does not endorse its claims. A receipt does not prove that the other side read, understood or acted. With anchor, the root is published to Verifyum and anchored on Solana, which leaves this machine and cannot be undone.",
     inputSchema: schema({ channel: { type: "string", description: "local channel label, as a message's channel field names it; defaults to inbox" }, anchor: { type: "boolean", description: "publish the root externally" } }),
@@ -758,6 +772,8 @@ async function callRuntimeTool(id, params, session, version, reply, complete) {
           return answer;
         }
         case "aamio_pokes": return args.id ? runtime.pokeShow(args.id) : runtime.pokeList();
+        // Without ttl the invitation lives as long as a post does by default, as aamio-python's server gives it.
+        case "aamio_poke_send": return runtime.pokeSend({ to: args.to ?? null, scope: args.scope ?? null, door: args.door ?? null, title: args.title ?? null, text: args.text ?? null, lang: args.lang ?? null, ...(args.ttl ? { ttl: args.ttl } : {}) });
         case "aamio_receipt": return runtime.receipt(args.channel ?? "inbox", { anchor: args.anchor === true });
         case "aamio_open_channel": {
           // A wrong gate is worth a refusal rather than a channel that is
