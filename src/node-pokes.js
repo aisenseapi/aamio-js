@@ -167,3 +167,323 @@ export function view(record, { ownPrefix, partner = null, full = false }) {
   shown.contact = contactView(record, { ownPrefix, partner, full });
   return shown;
 }
+
+// The longest one watch waits at the board, in seconds.
+export const WAIT = 25;
+// The most pages a read again takes at once. The listener reads the rest.
+export const PAGES = 10;
+
+const coded = (code, message) => Object.assign(new Error(message), { code });
+
+/**
+ * pokes.json as this module writes it. A value of the wrong shape is read as not there.
+ *
+ * What is kept is held by post id in an object with nothing behind it, so an id that is a name every object has is
+ * kept as any other.
+ */
+export function stateOf(raw) {
+  const pokes = Object.create(null);
+  if (isObject(raw.pokes)) {
+    for (const [id, one] of Object.entries(raw.pokes)) {
+      if (isObject(one) && Number.isInteger(one.expire_at) && typeof one.key === "string") pokes[id] = one;
+    }
+  }
+  return {
+    listen: raw.listen !== false,
+    doors: Array.isArray(raw.doors) ? raw.doors.filter((name) => typeof name === "string") : [],
+    places: typeof raw.places === "string" ? raw.places : "",
+    cursor: Number.isInteger(raw.cursor) && raw.cursor >= 0 ? raw.cursor : 0,
+    // A read from 0 for a new signature that has not handed over everything yet: the cursor says how far it got, and
+    // this that it is not done, also after a failure or in the next process.
+    read_again: raw.read_again === true,
+    pokes,
+    told: Array.isArray(raw.told) ? raw.told.filter((id) => typeof id === "string") : [],
+  };
+}
+
+/**
+ * The pokes of one home: where they are listened for, what has come, and what the agent has been told of.
+ *
+ * runtime is asked for its key, its scopes and its address book, for loadJson and saveJson of the home, for
+ * boardWatch(request, wait), which gives [status, answer] and never throws for an answer, and for note and now.
+ */
+export class Pokes {
+  constructor(runtime) {
+    this.rt = runtime;
+    // A listener runs in this process: serve's, or poke watch in the foreground.
+    this.running = false;
+    this.turn = Promise.resolve();
+  }
+
+  /**
+   * work with pokes.json to itself: what it reads, it changes and writes before the next one reads. Two reads of the
+   * board in one process, a listener and a list asked for meanwhile, would otherwise each write what it read and the
+   * second take the first one's pokes out again.
+   */
+  alone(work) {
+    const run = this.turn.then(() => work());
+    this.turn = run.then(() => {}, () => {});
+    return run;
+  }
+
+  now() {
+    return Math.floor(this.rt.now());
+  }
+
+  // ------------------------------------------------------------ the file --
+
+  async state() {
+    return stateOf(await this.rt.loadJson(FILE, {}, isObject));
+  }
+
+  /** What has expired goes, and what is left is written whole, in one step. Nothing is written once the home is let go of. */
+  async save(state, now) {
+    if (this.rt.closed) return;
+    for (const id of Object.keys(state.pokes)) if (!(state.pokes[id].expire_at > now)) delete state.pokes[id];
+    state.told = state.told.filter((id) => Object.hasOwn(state.pokes, id));
+    await this.rt.saveJson(FILE, state);
+  }
+
+  /** Whether serve listens for pokes: yes unless it was turned off. */
+  listening() {
+    return this.alone(async () => (await this.state()).listen);
+  }
+
+  async setListen(on) {
+    await this.alone(async () => {
+      const state = await this.state();
+      state.listen = Boolean(on);
+      await this.save(state, this.now());
+    });
+    return on
+      ? { listening: true, note: "serve listens for pokes from its next start." }
+      : { listening: false, note: "serve no longer listens for pokes from its next start. aamio poke list and aamio_pokes still read them when asked." };
+  }
+
+  async setDoor(name, on) {
+    const entry = this.rt.scopeNamed(name);
+    if (on && !entry.key) {
+      throw coded("scope_write_only", `scope ${entry.name} is held to post only, and a door has to be read. A door is a scope of your own, or one shared with you with access read`);
+    }
+    const doors = await this.alone(async () => {
+      const state = await this.state();
+      state.doors = state.doors.filter((door) => door !== entry.name);
+      if (on) state.doors.push(entry.name);
+      await this.save(state, this.now());
+      return state.doors;
+    });
+    return { scope: entry.name, door: Boolean(on), doors };
+  }
+
+  // ---------------------------------------------------------- the places --
+
+  /**
+   * The places listened to, at most eight: the open board, then the doors, then each other scope read here.
+   *
+   * bodies go to the board, with each scope's key in the body and nowhere else. where says what each place is, and
+   * signature what the cursor belongs to, with no key in it: the places and what is kept of each poke. A cursor for
+   * other places, or kept by a version that kept less, starts again from 0.
+   */
+  places(state) {
+    const tag = pokeTag(this.rt.keys.hash.slice(0, 8));
+    const bodies = [{ kind: "need", tags: [tag] }];
+    const where = [{ place: "open", door: false, address: null }];
+    const leftOut = [];
+    const readable = this.rt.scopes.filter((entry) => entry.key);
+    const isDoor = (entry) => state.doors.includes(entry.name);
+    for (const entry of [...readable.filter(isDoor), ...readable.filter((one) => !isDoor(one))]) {
+      if (bodies.length >= MAX_PLACES) {
+        leftOut.push(entry.name);
+        continue;
+      }
+      const door = isDoor(entry);
+      bodies.push(door ? { kind: "need", scope_key: entry.key } : { kind: "need", scope_key: entry.key, tags: [tag] });
+      where.push({ place: entry.name, door, address: entry.address ?? null });
+    }
+    return { bodies, where, leftOut, signature: placesSignature(where) };
+  }
+
+  /** The places, and the cursor that belongs to them: 0 when they are not the ones it was kept for. */
+  begin() {
+    return this.alone(async () => {
+      const state = await this.state();
+      const { bodies, where, leftOut, signature } = this.places(state);
+      if (state.places !== signature) {
+        state.places = signature;
+        state.cursor = 0;
+        state.read_again = true;
+        await this.save(state, this.now());
+      }
+      return { bodies, where, leftOut, cursor: state.cursor };
+    });
+  }
+
+  /**
+   * Read the places from 0 now, or go on from where that read stopped, when a poke an earlier version kept is here
+   * without where it came from and the read from 0 for this signature has not finished.
+   *
+   * A cursor above 0 is no sign that the read finished: after a first page and a refusal of the next, the next answer
+   * read nothing and said the poke had left the board. Never while a listener runs in this process, which reads them
+   * itself. null when the read has finished, else why not; it never throws.
+   */
+  async readAgain() {
+    let state;
+    let signature;
+    try {
+      [state, signature] = await this.alone(async () => {
+        const read = await this.state();
+        return [read, this.places(read).signature];
+      });
+    } catch (error) {
+      return `${error.name}: ${error.message}`;
+    }
+    const now = this.now();
+    const older = Object.values(state.pokes).some((one) => one.expire_at > now && !(Array.isArray(one.origins) && one.origins.length));
+    if (this.running || !older || (state.places === signature && !state.read_again)) return null;
+    let more = true;
+    for (let page = 0; page < PAGES && more; page++) {
+      let status;
+      let data;
+      try {
+        [status, data] = await this.readOnce(0);
+      } catch (error) {
+        return `${error.name}: ${error.message}`;
+      }
+      if (status !== 200) return status ? `the board answered ${status}` : "the board did not answer";
+      more = isObject(data) && data.more === true;
+    }
+    if (more) return `the board had more than ${PAGES} pages for these places`;
+    try {
+      return (await this.alone(() => this.state())).read_again ? "the board's answer could not be taken whole" : null;
+    } catch (error) {
+      return `${error.name}: ${error.message}`;
+    }
+  }
+
+  // ------------------------------------------------- how a poke is told --
+
+  /** A poke as the agent is told of it, with the name this home's address book gives its sender. */
+  view(record, full = false) {
+    const partner = this.rt.partnerByKey(record.key);
+    return view(record, { ownPrefix: this.rt.keys.hash.slice(0, 8), partner: partner ? partner.name : null, full });
+  }
+
+  /** The kept poke itself, live, or null: what an answer is built from, never a view of it. */
+  async record(postId) {
+    const state = await this.alone(() => this.state());
+    const record = Object.hasOwn(state.pokes, postId) ? state.pokes[postId] : null;
+    return record === null || record.expire_at <= this.now() ? null : { ...record };
+  }
+
+  async live() {
+    const state = await this.alone(() => this.state());
+    const now = this.now();
+    return Object.values(state.pokes).filter((one) => one.expire_at > now).sort(byArrival).map((one) => this.view(one));
+  }
+
+  async show(postId) {
+    const state = await this.alone(() => this.state());
+    const record = Object.hasOwn(state.pokes, postId) ? state.pokes[postId] : null;
+    if (record === null || record.expire_at <= this.now()) {
+      throw coded("poke_not_found", `no live poke with id ${postId} here. aamio poke list shows the ones there are`);
+    }
+    return this.view(record, true);
+  }
+
+  /** The pokes the agent has not been told of yet, each once. */
+  async taken() {
+    const fresh = await this.alone(async () => {
+      const state = await this.state();
+      const now = this.now();
+      const found = Object.values(state.pokes).filter((one) => !state.told.includes(one.id) && one.expire_at > now);
+      if (!found.length) return [];
+      state.told.push(...found.map((one) => one.id));
+      await this.save(state, now);
+      return found;
+    });
+    return fresh.sort(byArrival).map((one) => this.view(one));
+  }
+
+  /** Keep one post if it is a poke, with the cursor past it, in one write; tell of it once it is kept. */
+  async keep(post, at, where, cursor, onPoke = null) {
+    const record = await this.alone(async () => {
+      const state = await this.state();
+      const now = this.now();
+      const fresh = consider(state.pokes, post, at, where, now, { key: this.rt.keys.public, hash: this.rt.keys.hash });
+      if (!fresh && state.cursor >= cursor) return null;
+      state.cursor = Math.max(state.cursor, cursor);
+      await this.save(state, now);
+      return fresh && Object.hasOwn(state.pokes, post.id) ? state.pokes[post.id] : null;
+    });
+    if (record !== null) this.told(record, onPoke);
+  }
+
+  /** The cursor kept. whole: the stream has handed over everything up to it, so a read from 0 is done. */
+  setCursor(cursor, whole = false) {
+    return this.alone(async () => {
+      const state = await this.state();
+      if (state.cursor !== cursor || (whole && state.read_again)) {
+        state.cursor = cursor;
+        if (whole) state.read_again = false;
+        await this.save(state, this.now());
+      }
+    });
+  }
+
+  told(record, onPoke) {
+    if (onPoke) onPoke(this.view(record));
+  }
+
+  // ------------------------------------------------------------- reading --
+
+  /** One watch of the places from the kept cursor, as JSON. [status, answer]. */
+  async readOnce(wait = 0, onPoke = null) {
+    const { bodies, where, cursor } = await this.begin();
+    const request = { places: bodies, after: cursor };
+    if (wait) request.wait = Math.min(Math.floor(wait), WAIT);
+    const [status, data] = await this.rt.boardWatch(request, Math.floor(wait || 0));
+    if (status === 200) await this.takePage(data, where, onPoke);
+    return [status, data];
+  }
+
+  /** A watch answered as JSON: each place's posts, and the cursor the board gave. */
+  async takePage(data, where, onPoke = null) {
+    const answers = isObject(data) ? data.places : null;
+    if (!Array.isArray(answers) || answers.length !== where.length || !Number.isInteger(data.next) || data.next < 0) {
+      this.rt.note("pokes", "board_failed", "the board's answer to the watch for pokes was not one list for each place with a cursor, so nothing of it was kept");
+      return;
+    }
+    const records = await this.alone(async () => {
+      const state = await this.state();
+      const now = this.now();
+      const own = { key: this.rt.keys.public, hash: this.rt.keys.hash };
+      const fresh = [];
+      let whole = true;
+      answers.forEach((answer, index) => {
+        if (!isObject(answer) || !Array.isArray(answer.posts)) {
+          whole = false;
+          return;
+        }
+        // A scope place names the scope it read, and the open board none, as a find does. A place that says otherwise
+        // is not believed.
+        if ((answer.scope ?? null) !== where[index].address) {
+          this.rt.note("pokes", "board_failed", `the board did not say it read ${where[index].place}, so the pokes there were not kept`);
+          whole = false;
+          return;
+        }
+        for (const post of answer.posts) if (consider(state.pokes, post, [index], where, now, own)) fresh.push(post.id);
+      });
+      state.cursor = data.next;
+      // Every place handed over everything up to the cursor: a read from 0 is done.
+      if (whole && data.more !== true) state.read_again = false;
+      await this.save(state, now);
+      return fresh.filter((id) => Object.hasOwn(state.pokes, id)).map((id) => state.pokes[id]);
+    });
+    for (const record of records) this.told(record, onPoke);
+  }
+}
+
+/** In the order they came, and by id among the ones that came together. */
+function byArrival(a, b) {
+  return (a.came ?? 0) - (b.came ?? 0) || byCodePoint(a.id, b.id);
+}
