@@ -10,6 +10,7 @@ import * as cards from "./node-cards.js";
 import { readKeys } from "./node-identity.js";
 import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
+import { Lines, Pokes, Stop } from "./node-pokes.js";
 import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
 import { TRACE_KEEP, TRACE_KEYS, TRACE_READ_FIELDS, TRACE_RECEIVED_FIELDS, TRACE_SENT_FIELDS, isMessageHash, normalizeTraces, traceRow, traceView } from "./node-trace.js";
@@ -397,6 +398,33 @@ export function checkRe(re) {
 
 function runtimeError(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
+}
+
+/**
+ * A signal for one call that ends when its time is up or when signal does, whichever comes first. opened() stops the
+ * clock and leaves signal to end what is still held, as a stream after its open; done() lets go of both, so nothing
+ * of a call that is over stays with a signal that lives on.
+ */
+function endsWith(signal, milliseconds) {
+  const controller = new AbortController();
+  const end = () => controller.abort();
+  let timer = setTimeout(end, milliseconds);
+  if (signal) {
+    if (signal.aborted) end();
+    else signal.addEventListener("abort", end, { once: true });
+  }
+  const opened = () => {
+    clearTimeout(timer);
+    timer = null;
+  };
+  return {
+    signal: controller.signal,
+    opened,
+    done: () => {
+      opened();
+      if (signal) signal.removeEventListener("abort", end);
+    },
+  };
 }
 
 /**
@@ -1026,7 +1054,10 @@ export class NodeRuntime {
   }
 
   async close() {
-    if (this.closed) return;
+    if (this.closed || this.closing) return;
+    // Set before the wait for the listener, so a second close meanwhile does nothing, as it did before there was a wait.
+    this.closing = true;
+    await this.stopPokes();
     this.closed = true;
     try {
       // What the carriers have queued goes out for a moment, and then the transports stop (B2).
@@ -2932,6 +2963,174 @@ export class NodeRuntime {
       after = next;
     }
     return null;
+  }
+
+  // ------------------------------------------------------------- pokes --
+  //
+  // Needs on the board that ask this key to get in touch: node-pokes.js has
+  // what counts as one, the stream that listens and what is kept. serve
+  // listens from its start unless it was turned off, and a runtime that a
+  // program embeds does not until it is asked to.
+
+  get pokes() {
+    if (!this.pokesHeld) this.pokesHeld = new Pokes(this);
+    return this.pokesHeld;
+  }
+
+  /**
+   * Several places of the board in one call: {places, after, wait}, as JSON. [status, answer], with 0 for a board
+   * that did not answer: a refusal is an answer here and nothing to throw, since the listener reads the status.
+   * A watch that waits is given its wait and a quarter of a minute, and one that does not a minute.
+   */
+  async boardWatch(request, wait = 0, signal = null) {
+    const ending = endsWith(signal, (wait ? wait + 15 : 60) * 1000);
+    try {
+      const response = await this.client.fetch(this.client.board.base + "/watch", {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+        signal: ending.signal,
+      });
+      const text = await response.text();
+      try {
+        return [response.status, text ? JSON.parse(text) : null];
+      } catch {
+        return [response.status, text];
+      }
+    } catch (error) {
+      return [0, { error: "no response", detail: error?.name ?? "Error" }];
+    } finally {
+      ending.done();
+    }
+  }
+
+  /**
+   * The same places held open as a stream of server-sent events. [status, got, headers]: got is the open answer to
+   * read lines from when the board answered text/event-stream, and the parsed body otherwise, as a board too old to
+   * stream answers JSON. silent is how long the open and one read wait: the board writes a comment every twenty
+   * seconds, so a stream with nothing for longer is dead. The caller closes the stream.
+   */
+  async boardWatchStream(request, silent, signal = null) {
+    // The time is for the open alone. signal ends the open and the stream after it, for as long as the stream is held.
+    const ending = endsWith(signal, silent * 1000);
+    let response;
+    try {
+      response = await this.client.fetch(this.client.board.base + "/watch", {
+        method: "POST",
+        headers: { Accept: "text/event-stream", "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+        signal: ending.signal,
+      });
+    } catch (error) {
+      ending.done();
+      return [0, { error: "no response", detail: error?.name ?? "Error" }, {}];
+    }
+    ending.opened();
+    const headers = {};
+    for (const [name, value] of response.headers) headers[name.toLowerCase()] = value;
+    if (response.body && String(headers["content-type"] ?? "").includes("text/event-stream")) {
+      const lines = new Lines(response.body.getReader(), silent);
+      const close = lines.close.bind(lines);
+      lines.close = async () => {
+        ending.done();
+        await close();
+      };
+      return [response.status, lines, headers];
+    }
+    try {
+      const text = await response.text();
+      try {
+        return [response.status, text ? JSON.parse(text) : null, headers];
+      } catch {
+        return [response.status, text, headers];
+      }
+    } catch (error) {
+      return [response.status, { error: "the answer broke off", detail: error?.name ?? "Error" }, headers];
+    } finally {
+      ending.done();
+    }
+  }
+
+  /** Without a listener in this process, the board is read once, so what is told is current. What to say when it could not be. */
+  async pokesFresh() {
+    if (this.pokes.running) return null;
+    const [status] = await this.pokes.readOnce(0);
+    if (status === 404) return "the board has no watch, which came with the service 0.7.58, so this is what was kept";
+    if (status !== 200) return `the board could not be read just now (${status}), so this is what was kept`;
+    return null;
+  }
+
+  /** The live pokes for this key, and where they are listened for. */
+  async pokeList() {
+    const note = await this.pokesFresh();
+    const state = await this.pokes.alone(() => this.pokes.state());
+    const { where, leftOut } = this.pokes.places(state);
+    const found = await this.pokes.live();
+    const answer = { pokes: found, count: found.length, listening: state.listen, places: where.map((one) => one.place), doors: state.doors };
+    if (leftOut.length) {
+      answer.left_out = leftOut;
+      answer.left_out_note = `a stream takes at most ${where.length} places, so these scopes are not listened to for pokes`;
+    }
+    if (note) answer.note = note;
+    return answer;
+  }
+
+  /** One poke in full, its words included, also from a key that is not in the address book. */
+  async pokeShow(postId) {
+    // A poke an earlier version kept is read again from the board once after the upgrade, so where to answer it is
+    // shown with it.
+    await this.pokes.readAgain();
+    return this.pokes.show(postId);
+  }
+
+  /** Mark a scope as a door: every need in it is a poke, with the poke tag or without. */
+  pokeDoor(name, on = true) {
+    return this.pokes.setDoor(name, on);
+  }
+
+  pokeListen(on) {
+    return this.pokes.setListen(on);
+  }
+
+  /** The pokes the listener kept and nobody was told of yet, each once, for a read to carry. */
+  async pokesTaken() {
+    try {
+      return await this.pokes.taken();
+    } catch (error) {
+      // pokes.json that cannot be read is said, and takes nothing from the read it was asked beside.
+      this.note("pokes", "stopped", `the pokes could not be read: ${error?.name ?? "Error"}: ${String(error?.message ?? error)}`);
+      return [];
+    }
+  }
+
+  /**
+   * The listener for pokes asked to stop, with what it has out on the network ended, and given two seconds to finish
+   * what it holds, as aamio-python gives its threads. It ends before the home is let go of, so the last poke it took
+   * is written down.
+   */
+  async stopPokes() {
+    const listener = this.pokeListener;
+    if (!listener) return;
+    this.pokeListener = null;
+    listener.stop.set();
+    let timer = null;
+    await Promise.race([listener.stopped, new Promise((resolve) => {
+      timer = setTimeout(resolve, 2000);
+    })]);
+    clearTimeout(timer);
+  }
+
+  /** serve's listener for pokes, unless listening was turned off or it runs already. */
+  async startPokes() {
+    if (this.pokeListener) return;
+    try {
+      const stop = new Stop();
+      const started = await this.pokes.start(stop);
+      if (started !== null) this.pokeListener = { stop, stopped: started.stopped.catch(() => {}) };
+    } catch (error) {
+      // pokes.json that cannot be read stops the listening and says so, and nothing else: the inbox and the channels go on.
+      this.note("pokes", "stopped", `pokes are not listened for: ${String(error?.message ?? error)}`);
+    }
   }
 
   // -------------------------------------------------------------- read --

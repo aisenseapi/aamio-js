@@ -62,6 +62,12 @@ export class FakeAamio {
     this.boardScopeEcho = undefined;
     this.boardKnowsNoScopes = false;
     this.boardFailures = [];
+    // What the board was asked to watch, and how it answers a watch: no route at all, as a service from before 0.7.58,
+    // a refusal for the next one, or a stream of events where one was asked for.
+    this.watches = [];
+    this.watchFailures = [];
+    this.boardHasNoWatch = false;
+    this.boardStreams = false;
     // Presence answers its matches in this order, or the other way round.
     this.reverseLookup = false;
     // The arguments of every anchoring Verifyum was asked for, and what the receipt route hands out, changed if a test says so.
@@ -311,6 +317,36 @@ export class FakeAamio {
       // The answer names the scope it read.
       if (scope !== null && this.boardScopeEcho !== false) answer.scope = this.boardScopeEcho ?? scope;
       return this.reply(200, answer);
+    }
+    if (method === "POST" && path === "/watch") {
+      // Several places in one answer, as the service 0.7.58 has it: a list for each place, read against one counter,
+      // with one cursor for them all. With boardStreams, and asked for one, the same as a stream of events that hands
+      // over what lies there, says caught_up and ends with bye: the fake holds no stream open.
+      const request = body ? JSON.parse(body) : {};
+      this.watches.push({ ...request, stream: /text\/event-stream/.test(this.header(init, "Accept") || "") });
+      if (this.boardHasNoWatch) return this.reply(404, { error: "not on the fake board", fix: "none" });
+      const failure = this.watchFailures.shift();
+      if (failure) return this.reply(failure.status, failure.body, failure.headers ?? {});
+      const after = request.after ?? 0;
+      const places = (request.places ?? []).map((filter) => {
+        const scope = "scope_key" in filter ? scopeAddress(filter.scope_key) : null;
+        const covers = (tag) => (filter.tags ?? []).some((wanted) => tag === wanted || tag.startsWith(wanted + "."));
+        const matching = live.filter((post) => (post.scope ?? null) === scope && (!filter.kind || post.kind === filter.kind) && (!filter.tags?.length || post.tags.some(covers)));
+        const posts = matching.filter((post) => post.seq > after).reverse();
+        return { count: posts.length, live: matching.length, more: false, posts, ...(scope !== null ? { scope } : {}) };
+      });
+      if (this.boardStreams && this.watches.at(-1).stream) {
+        const lines = ["retry: 5000", "", "event: ready", `data: ${JSON.stringify({ stream: 1, next: after, keepalive: 20, max_seconds: 100 })}`, ""];
+        const seen = new Map();
+        places.forEach((place, index) => {
+          for (const post of place.posts) seen.set(post.id, { post, places: [...(seen.get(post.id)?.places ?? []), index] });
+        });
+        for (const { post, places: at } of [...seen.values()].sort((a, b) => a.post.seq - b.post.seq)) lines.push("event: post", `data: ${JSON.stringify({ places: at, post })}`, `id: ${post.seq}`, "");
+        lines.push("event: caught_up", `data: ${JSON.stringify({ next: this.boardSeq, live: places.map((place) => place.live) })}`, `id: ${this.boardSeq}`, "");
+        lines.push("event: bye", `data: ${JSON.stringify({ reason: "lifetime", retry: 0, next: this.boardSeq })}`, "");
+        return new Response(lines.join("\n") + "\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      return this.reply(200, { count: places.reduce((sum, place) => sum + place.count, 0), next: this.boardSeq, more: false, places });
     }
     if (method === "GET" && path === "/tags") {
       const tags = {};

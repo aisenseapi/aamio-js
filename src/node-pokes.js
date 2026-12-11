@@ -436,12 +436,12 @@ export class Pokes {
 
   // ------------------------------------------------------------- reading --
 
-  /** One watch of the places from the kept cursor, as JSON. [status, answer]. */
-  async readOnce(wait = 0, onPoke = null) {
+  /** One watch of the places from the kept cursor, as JSON. [status, answer]. signal ends a watch that waits. */
+  async readOnce(wait = 0, onPoke = null, signal = null) {
     const { bodies, where, cursor } = await this.begin();
     const request = { places: bodies, after: cursor };
     if (wait) request.wait = Math.min(Math.floor(wait), WAIT);
-    const [status, data] = await this.rt.boardWatch(request, Math.floor(wait || 0));
+    const [status, data] = await this.rt.boardWatch(request, Math.floor(wait || 0), signal);
     if (status === 200) await this.takePage(data, where, onPoke);
     return [status, data];
   }
@@ -495,7 +495,7 @@ export class Pokes {
     const { bodies, where, cursor: kept } = await this.begin();
     let cursor = kept;
     const opened = performance.now();
-    const [status, got, headers] = await this.rt.boardWatchStream({ places: bodies, after: cursor }, SILENT);
+    const [status, got, headers] = await this.rt.boardWatchStream({ places: bodies, after: cursor }, SILENT, stop.signal ?? null);
     if (status !== 200) return ["refused", status, got, headers];
     if (!isObject(got) || typeof got.readLine !== "function") {
       // The board answered the stream with JSON: it has none to hold, and this is one watch's answer.
@@ -576,7 +576,7 @@ export class Pokes {
             end = await this.streamOnce(stop, onPoke);
           } else {
             const asked = performance.now();
-            const [status, data] = await this.readOnce(WAIT, onPoke);
+            const [status, data] = await this.readOnce(WAIT, onPoke, stop.signal ?? null);
             // A board that cannot hold a wait answers at once with nothing. Asking again at once would ask it in a
             // ring, so it is asked again after a pause, unless it said more is waiting.
             end = status === 200 ? ["page", (performance.now() - asked) / 1000 < 1 && !(isObject(data) && data.more)] : ["refused", status, data, {}];
@@ -680,16 +680,25 @@ export function pauseOf(ms, shortest = 0) {
   return Math.min(BACKOFF[BACKOFF.length - 1], Math.max(shortest, ms / 1000));
 }
 
-/** What ends a listener: set once, and every wait on it ends at once from then on. */
+/**
+ * What ends a listener: set once, and every wait on it ends at once from then on. signal is given to what the listener
+ * has out on the network, a stream held open or a watch that waits, so that ends too and the process can.
+ */
 export class Stop {
   constructor() {
     this.stopped = false;
     this.waiting = new Set();
+    this.controller = new AbortController();
+  }
+
+  get signal() {
+    return this.controller.signal;
   }
 
   set() {
     this.stopped = true;
     for (const wake of [...this.waiting]) wake();
+    this.controller.abort();
   }
 
   /** So many seconds, or until it is set, whichever comes first. */
