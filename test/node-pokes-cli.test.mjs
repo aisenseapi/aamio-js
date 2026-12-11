@@ -236,6 +236,71 @@ test("over MCP the pokes are a tool, and a read tells of each new one once", asy
   assert.deepEqual((await call(b, "aamio_pokes", {})).structuredContent.pokes.map((one) => one.id), [sent.structuredContent.post.id]);
   const refused = await call(a, "aamio_poke_send", { door: "nowhere", to: "00000000" });
   assert.deepEqual([refused.isError, refused.structuredContent.error_code], [true, "invalid_poke"]);
+
+  // Answering one: the one first answer, whose outcome is the tool's answer, and a second with other words is refused.
+  const answer = (await call(b, "tools/list")).tools.find((one) => one.name === "aamio_poke_answer");
+  assert.deepEqual(answer.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true });
+  assert.deepEqual(answer.inputSchema, { type: "object", properties: { id: { type: "string", description: "the post id, as aamio_pokes shows it" }, text: { type: "string", minLength: 1 } }, required: ["id", "text"], additionalProperties: false });
+  const answered = await call(b, "aamio_poke_answer", { id: sent.structuredContent.post.id, text: "Yes, write here." });
+  assert.equal(answered.isError, false, JSON.stringify(answered));
+  assert.deepEqual(Object.keys(answered.structuredContent), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at"]);
+  assert.deepEqual([answered.structuredContent.outcome, answered.structuredContent.reused], ["delivered", false]);
+  const same = await call(b, "aamio_poke_answer", { id: sent.structuredContent.post.id, text: "Yes, write here." });
+  assert.deepEqual([same.structuredContent.message_id, same.structuredContent.reused], [answered.structuredContent.message_id, true]);
+  const other = await call(b, "aamio_poke_answer", { id: sent.structuredContent.post.id, text: "Or not." });
+  assert.deepEqual([other.isError, other.structuredContent.error_code], [true, "contact_conflict"]);
+  const none = await call(b, "aamio_poke_answer", { id: "p-not-here", text: "Hello." });
+  assert.deepEqual([none.isError, none.structuredContent.error_code], [true, "poke_not_found"]);
+  const unfit = await call(b, "aamio_poke_answer", { id: sent.structuredContent.post.id });
+  assert.deepEqual([unfit.isError, unfit.structuredContent.error_code], [true, "invalid_arguments"]);
+  const [got] = (await a.read()).filter((one) => one.body?.post === sent.structuredContent.post.id);
+  assert.deepEqual([got.body.text, got.body.reply_to, got.verified], ["Yes, write here.", answered.structuredContent.reply_to, true]);
+});
+
+test("poke answer gives the one first answer from the command line, and says how it went", async (t) => {
+  const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+  const { cli } = await serveFake(t, fake);
+  const [a, b] = await homes(t, "a", "b");
+  const prefix = json(await cli(a, "init")).hash_prefix;
+  const sent = json(await cli(b, "poke", "send", "--to", prefix, "--text", "Shall we talk?"));
+  assert.deepEqual(json(await cli(a, "poke", "list")).pokes.map((one) => one.id), [sent.post.id]);
+
+  const first = await cli(a, "poke", "answer", sent.post.id, "--text", "Yes. Write here.");
+  assert.equal(first.status, 0, first.stderr);
+  const said = json(first);
+  assert.deepEqual(Object.keys(said), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at"]);
+  assert.deepEqual([said.post_id, said.outcome, said.reused], [sent.post.id, "delivered", false]);
+  // Another process, the same home: the same words are the same message, and other words are refused.
+  const again = json(await cli(a, "poke", "answer", sent.post.id, "--text", "Yes. Write here."));
+  assert.deepEqual([again.message_id, again.action_id, again.reused, again.outcome], [said.message_id, said.action_id, true, "delivered"]);
+  const other = await cli(a, "poke", "answer", sent.post.id, "--text", "No.");
+  assert.equal(other.status, 1);
+  assert.equal(json(other).error_code, "contact_conflict");
+  assert.match(json(other).error, new RegExp(`has its first answer already, message ${said.message_id}, with other words`));
+  const none = await cli(a, "poke", "answer", "p-not-here", "--text", "Hello.");
+  assert.deepEqual([none.status, json(none).error_code], [1, "poke_not_found"]);
+  const blank = await cli(a, "poke", "answer", sent.post.id, "--text", "   ");
+  assert.deepEqual([blank.status, json(blank).error_code], [1, "invalid_answer"]);
+  assert.equal(fake.threads.get(sent.inbox).messages.length, 1, "one envelope in the inbox the poke named");
+
+  // Forgotten, the answer is still the one there was: outbox forget leaves its mark in the home.
+  const forgotten = json(await cli(a, "outbox", "forget", said.message_id));
+  assert.deepEqual([forgotten.forgotten, forgotten.outcome], [true, "delivered"]);
+  const after = json(await cli(a, "poke", "answer", sent.post.id, "--text", "Yes. Write here."));
+  assert.deepEqual([after.message_id, after.reused, after.outcome], [said.message_id, true, "delivered"]);
+  assert.equal(json(await cli(a, "poke", "answer", sent.post.id, "--text", "Something new.")).error_code, "contact_conflict");
+
+  // The sender reads the answer where answers to its posts come, and writes on to the reply address it gave.
+  const replies = json(await cli(b, "read"));
+  const [reply] = replies.messages.filter((one) => one.body?.post === sent.post.id);
+  assert.deepEqual([reply.body.text, reply.body.reply_to, reply.verified], ["Yes. Write here.", said.reply_to, true]);
+
+  for (const [args, wrong] of [[["poke", "answer"], /poke answer takes ID/], [["poke", "answer", sent.post.id], /poke answer takes --text/], [["poke", "answer", sent.post.id, "--text"], /--text/]]) {
+    const done = await cli(a, ...args);
+    assert.deepEqual([done.status, done.stdout], [2, ""], args.join(" "));
+    assert.match(done.stderr, wrong, args.join(" "));
+  }
+  assert.equal(fake.threads.get(sent.inbox).messages.length, 1);
 });
 
 test("poke send posts a contact invitation from the command line", async (t) => {

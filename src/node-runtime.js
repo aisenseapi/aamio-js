@@ -10,7 +10,7 @@ import * as cards from "./node-cards.js";
 import { readKeys } from "./node-identity.js";
 import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
-import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX } from "./node-contact.js";
+import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
 import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
 import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
@@ -25,8 +25,11 @@ import { TRACE_KEEP, TRACE_KEYS, TRACE_READ_FIELDS, TRACE_RECEIVED_FIELDS, TRACE
  * partners.json, scopes.json, state.json, outbox.json and trace.json in the
  * same shape, written the same way, and archive/ with what was read, sent
  * and posted, under the policy in config.json. A home one of them made opens
- * here, and one this makes opens there. What Python keeps that this does not
- * touch yet, effects, is left as it is.
+ * here, and one this makes opens there. effects.json is theirs too: what an
+ * application wrote down as done through one of them, and the mark a first
+ * answer to a poke leaves when its entry is forgotten. It is read here, and
+ * written when such a mark is made, with what an application keeps there going
+ * back as it came.
  */
 
 export const INBOX_TTL = 3600;
@@ -41,7 +44,69 @@ export const ANSWER_MARGIN = 600;
 // Files this runtime writes back. One that is there and cannot be read stops
 // the runtime before anything is saved over it: a save is how a broken file
 // becomes a lost one.
-const KEPT_FILES = ["partners.json", "scopes.json", "state.json", "outbox.json"];
+const KEPT_FILES = ["partners.json", "scopes.json", "state.json", "outbox.json", "effects.json"];
+
+// A number as JSON writes one, at the place a search starts from, and a text that is one and nothing else.
+const JSON_NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+const WHOLE_JSON_NUMBER = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+
+/** Where the string that opens at start ends: the index of its closing quote, or the length of the text when it never closes. */
+function stringEnd(text, start) {
+  let at = start + 1;
+  while (at < text.length && text[at] !== '"') at += text[at] === "\\" ? 2 : 1;
+  return Math.min(at, text.length);
+}
+
+/**
+ * The text of a JSON file with every number JavaScript would write otherwise made a string that says so: 2^60, which a
+ * JavaScript number cannot hold, and 1.0, which it writes as 1. mark is what such a string starts with, a text the
+ * file does not hold. effects.json is the one file of a home where an application keeps values of its own, through
+ * aamio-python or aamio-php, and a parse and a write here changed them without a word: an id of nineteen digits came
+ * back as another number. What is inside a string is the string's, and is left as it is.
+ */
+export function numbersKept(text, mark) {
+  let out = "";
+  let from = 0;
+  for (let at = 0; at < text.length; at++) {
+    const character = text[at];
+    if (character === '"') {
+      at = stringEnd(text, at);
+      continue;
+    }
+    if (character !== "-" && (character < "0" || character > "9")) continue;
+    JSON_NUMBER.lastIndex = at;
+    const literal = JSON_NUMBER.exec(text)?.[0];
+    if (literal === undefined) continue;
+    if (String(Number(literal)) !== literal) {
+      out += text.slice(from, at) + JSON.stringify(mark + literal);
+      from = at + literal.length;
+    }
+    at += literal.length - 1;
+  }
+  return out + text.slice(from);
+}
+
+/**
+ * JSON text with every string numbersKept made written as the number it stands for, digit for digit. Only a whole
+ * string that is a value: one that holds the mark somewhere inside, and a member's name, are strings.
+ */
+export function numbersBack(text, mark) {
+  let out = "";
+  let from = 0;
+  for (let at = 0; at < text.length; at++) {
+    if (text[at] !== '"') continue;
+    const end = stringEnd(text, at);
+    const inner = text.slice(at + 1, end);
+    let next = end + 1;
+    while (next < text.length && " \t\r\n".includes(text[next])) next++;
+    if (inner.startsWith(mark) && WHOLE_JSON_NUMBER.test(inner.slice(mark.length)) && text[next] !== ":") {
+      out += text.slice(from, at) + inner.slice(mark.length);
+      from = end + 1;
+    }
+    at = end;
+  }
+  return out + text.slice(from);
+}
 // The largest X-Max-Bytes the service takes: one to eight digits.
 const MAX_BYTES_HEADER = 99_999_999;
 // How long after a thread expires what this process read of it is kept for its
@@ -587,7 +652,12 @@ export class NodeRuntime {
 
   // ------------------------------------------------------------- files --
 
-  async loadJson(name, fallback, valid) {
+  /**
+   * A file of the home as its value, or the fallback when it is not there or holds nothing. With held, a rewriting of
+   * the file's text that the value is read from once the text itself has been read as JSON: how effects.json keeps
+   * the numbers of an application as they were written.
+   */
+  async loadJson(name, fallback, valid, held = null) {
     let bytes;
     try {
       bytes = await readFile(join(this.home, name));
@@ -613,7 +683,22 @@ export class NodeRuntime {
       throw runtimeError("state_unreadable", `${name} in ${this.home} is not JSON, so nothing is saved over it. Restore it from a copy, or move it aside.`);
     }
     if (!valid(value)) throw runtimeError("state_unreadable", `${name} in ${this.home} does not hold what it should, so nothing is saved over it. Restore it from a copy, or move it aside.`);
-    return value;
+    return held ? JSON.parse(held(text)) : value;
+  }
+
+  /**
+   * effects.json, with every number JavaScript would write otherwise held as a marked string (numbersKept), so the
+   * file can be written again with what an application keeps in it unchanged. The mark is this process's own, made
+   * from random bits when the file is read and given to nobody, so no text in the file is one that starts with it.
+   */
+  loadEffects() {
+    this.effectsMark = `aamio-number-${randomUUID()}:`;
+    return this.loadJson("effects.json", {}, isObject, (text) => numbersKept(text, this.effectsMark));
+  }
+
+  /** A value of effects.json as the number it is, when it is one that is held as text. */
+  effectsNumber(value) {
+    return typeof value === "string" && value.startsWith(this.effectsMark) ? Number(value.slice(this.effectsMark.length)) : value;
   }
 
   async load() {
@@ -624,6 +709,7 @@ export class NodeRuntime {
     if (scopes.unusable) this.note("scopes", "scopes_unusable", `scopes.json: ${scopes.unusable} entries are not scopes this runtime can use, and stay in the file as they are`);
     this.state = await this.loadJson("state.json", {}, isObject);
     this.outbox = await this.loadJson("outbox.json", {}, isObject);
+    this.effects = await this.loadEffects();
     if (!Array.isArray(this.state.tags)) this.state.tags = [];
     if (!isObject(this.state.peers)) this.state.peers = {};
     if (!Array.isArray(this.state.channels)) this.state.channels = [];
@@ -986,14 +1072,16 @@ export class NodeRuntime {
    * A file of this home, private from its first byte, replaced in one step and only over bytes that reached the disk.
    * On Windows the replace is tried again for up to two seconds while another program holds the file for a moment.
    */
-  async saveJson(name, value) {
+  async saveJson(name, value, written = null) {
     if (this.closed) throw runtimeError("runtime_closed", `${name} not written: this runtime has let go of ${this.home}`);
     const path = join(this.home, name);
     const temporary = join(this.home, `${name}.${randomUUID()}.tmp`);
+    // written is the last word on the text: how effects.json gets back the numbers that were held as text.
+    const text = written ? written(JSON.stringify(value, null, 2)) : JSON.stringify(value, null, 2);
     const handle = await open(temporary, "wx", 0o600);
     try {
       try {
-        await handle.writeFile(JSON.stringify(value, null, 2), "utf8");
+        await handle.writeFile(text, "utf8");
         await handle.sync();
       } finally {
         await handle.close();
@@ -1038,6 +1126,10 @@ export class NodeRuntime {
 
   saveOutbox() {
     return this.saveJson("outbox.json", this.outbox);
+  }
+
+  saveEffects() {
+    return this.saveJson("effects.json", this.effects, (text) => numbersBack(text, this.effectsMark));
   }
 
   /**
@@ -1925,8 +2017,13 @@ export class NodeRuntime {
     return said;
   }
 
-  /** One durable entry per message, written before the first attempt. Every retry sends the same bytes, so the recipient sees a replay, not a new message. */
-  async outboxAdd(w, key, envelope, body, replaces = null) {
+  /**
+   * One durable entry per message, written before the first attempt. Every retry sends the same bytes, so the
+   * recipient sees a replay, not a new message. extra is written with it in the same save: what an action keyed above
+   * the message has to find again, as the one first answer to a poke does, without a moment where the envelope is
+   * kept and its key is not.
+   */
+  async outboxAdd(w, key, envelope, body, replaces = null, extra = null) {
     const size = Buffer.byteLength(envelope, "utf8");
     if (size > MESSAGE_MAX_BYTES) throw runtimeError("too_large", `this message is ${size} bytes sealed, and a message is at most ${MESSAGE_MAX_BYTES}, so nothing was stored or sent. Send a URL and a hash instead.`);
     const summary = {};
@@ -1936,6 +2033,7 @@ export class NodeRuntime {
       w, to_key: key, envelope, summary, shape: messageShape(body, envelope),
       created_at: Math.floor(this.now()), attempts: 0, status: "sending", last_status: null, replaces, tracked: true,
     };
+    if (extra) Object.assign(entry, extra);
     const earlier = this.outbox[entry.id];
     this.outbox[entry.id] = entry;
     try {
@@ -1959,6 +2057,16 @@ export class NodeRuntime {
       // No answer at all: the bytes may be on the other side.
       return { status: 0, result: { error: error.message } };
     }
+  }
+
+  /**
+   * A send whose entry was forgotten while it was made ready stops before its bytes leave. Forget has said that nothing
+   * will be sent for it, or that what was away cannot be recalled, and a post after that made the first untrue: the
+   * mark a first answer to a poke leaves said never sent of an answer that then went.
+   */
+  stopDropped(entry) {
+    if (entry.tracked !== true || this.outbox[entry.id] === entry) return;
+    throw runtimeError("not_sent", `message ${entry.id} was dropped before it was sent, so nothing was sent for it now`, { message_id: entry.id, outcome: entry.ever_open ? "unknown" : "never_sent" });
   }
 
   /** The stored bytes sent once, and what the answer allows this side to claim recorded. */
@@ -1993,6 +2101,8 @@ export class NodeRuntime {
     try {
       withinBudget(advice, budget);
       if (advice.bits) headers["X-Work"] = this.client.work(entry.w, this.keys.public, entry.envelope, advice.bits);
+      // The last moment before the bytes leave: forgotten since it was written to the outbox, it stops here.
+      this.stopDropped(entry);
       answer = await this.post(entry.w, entry.envelope, headers);
     } catch (error) {
       if (!(error instanceof GateStop)) throw error;
@@ -2088,10 +2198,14 @@ export class NodeRuntime {
   async outboxRetry(id = null) {
     const out = [];
     for (const entry of Object.values(this.outbox)) {
-      if (!isObject(entry) || (id !== null && entry.id !== id) || !outboxRetryable(entry)) continue;
+      // One forgotten while an earlier one of this run was sent is not in the outbox any more, and is not sent.
+      if (!isObject(entry) || (id !== null && entry.id !== id) || this.outbox[entry.id] !== entry || !outboxRetryable(entry)) continue;
       let answer;
       try {
-        answer = await this.deliver(entry, await this.client.planFor(entry.w));
+        // The first answer to a poke goes again under the turn its answer is made under, so a retry and a second call
+        // for the answer never send the same entry at once, and one forgotten or settled meanwhile is not sent.
+        const again = async () => (this.outbox[entry.id] === entry && outboxRetryable(entry) ? this.deliver(entry, await this.client.planFor(entry.w)) : null);
+        answer = await (entry.action_key ? this.contactTurn(entry.action_key, again) : again());
       } catch (error) {
         if (error instanceof Error) {
           // What was sent again before this one stopped is said with the stop.
@@ -2108,6 +2222,8 @@ export class NodeRuntime {
         }
         throw error;
       }
+      // Forgotten or settled while it waited for its turn: nothing was sent for it in this run.
+      if (answer === null) continue;
       const row = { id: entry.id, w: entry.w, status: entry.status, http: answer.status };
       if (answer.outboxError) {
         // What the service answered stands. Only the record of it on this
@@ -2132,8 +2248,33 @@ export class NodeRuntime {
    */
   async outboxForget(id) {
     const held = Object.hasOwn(this.outbox, id) && isObject(this.outbox[id]) ? this.outbox[id] : null;
-    const outcome = outboxOutcome(held);
-    if (held !== null) {
+    let outcome = outboxOutcome(held);
+    if (held !== null && held.action_key) {
+      // The first answer to a poke is found as its entry or as the mark it leaves, never as neither: the mark is
+      // written down while the entry is still here, and the entry goes only when the mark is on disk. A mark that
+      // cannot be written forgets nothing. The outbox is written after it, so a stop between the two finds the entry
+      // again at the next start, and the same answer with it. No turn of the answer is taken for this: forgetting
+      // stays a way to stop a first answer that has not left, and takes nothing a send holds across the network.
+      const mark = { action_kind: held.action_kind ?? null, action_key: held.action_key, post_id: held.post_id ?? null, message_id: held.id,
+        request_text_sha256: held.request_text_sha256 ?? null, action_fingerprint: held.action_fingerprint ?? null, contact_reply_to: held.contact_reply_to ?? null,
+        contact_reply_expires_at: held.contact_reply_expires_at ?? null, w: held.w ?? null, created_at: held.created_at ?? null, outcome, at: Math.floor(this.now()) };
+      const had = Object.hasOwn(this.effects, held.action_key);
+      const before = this.effects[held.action_key];
+      do {
+        // What a send under way settled while the mark was being written is the mark's to say.
+        outcome = mark.outcome = outboxOutcome(held);
+        this.effects[held.action_key] = mark;
+        try {
+          await this.saveEffects();
+        } catch (error) {
+          if (had) this.effects[held.action_key] = before;
+          else delete this.effects[held.action_key];
+          throw runtimeError("not_saved", `effects.json could not be written (${error.code || error.message}), so the mark this first answer to a poke leaves was not kept: message ${id} is still in the outbox and nothing was dropped. Free the disk, then forget it again.`, { message_id: id, outcome });
+        }
+      } while (outboxOutcome(held) !== mark.outcome);
+    }
+    // Still the entry that was asked about: another call may have forgotten it while the mark was written.
+    if (held !== null && this.outbox[id] === held) {
       delete this.outbox[id];
       try {
         await this.saveOutbox();
@@ -3160,6 +3301,153 @@ export class NodeRuntime {
       return [to, known.length === 1 ? known[0] : null];
     }
     throw runtimeError("invalid_poke", `no partner is called ${to} here, and it is not an 8 character prefix, so nothing was posted. to is the recipient's exact hash prefix, or the name of a partner in your address book`);
+  }
+
+  /**
+   * The one first answer to a poke, by its owner: sealed to the sender's key, signed by this one, to the inbox the
+   * poke named, with this runtime's reply address in it. A person or an agent answering as this home.
+   *
+   * One for each invitation, whoever asks and whatever happens around it. It is written to the outbox with the key of
+   * the action and the digest of its exact words before anything is sent, so a second call with the same words gives
+   * the same message and its outcome, also after a restart or from another runtime in this home, and never seals a
+   * new one; other words are a conflict. A send whose answer was lost is unknown and goes again only as the same
+   * bytes, with aamio outbox retry. What it gives back is the outcome, whatever it is: delivered, or what the answer
+   * of the service left open. The conversation goes on with ordinary messages to the reply address the answer gives.
+   */
+  async pokeAnswer(postId, text) {
+    if (typeof postId !== "string" || !postId || !postId.isWellFormed() || [...postId].length > 256) {
+      throw runtimeError("invalid_answer", "post_id is the id of a poke, as poke list shows it");
+    }
+    if (typeof text !== "string" || !text.trim()) {
+      throw runtimeError("invalid_answer", "the answer to a poke is text; the conversation goes on with ordinary messages to the reply address it gives");
+    }
+    // Half a character has no bytes: the digest of the words would be of other words than the ones sent.
+    if (!text.isWellFormed()) throw runtimeError("invalid_answer", `${unfitText(["the answer", "half a pair"])}, so nothing was sent`);
+    const action = contactActionKey(this.keys.hash, this.boardIdentity(), postId);
+    const digest = contactTextDigest(text);
+    const made = await this.contactTurn(action, async () => {
+      const earlier = this.contactAction(action);
+      if (earlier !== null) {
+        // Before anything is looked up or opened: an answer made earlier has its own kept outcome, also when the poke
+        // has expired since.
+        if (earlier.request_text_sha256 !== digest) {
+          throw runtimeError("contact_conflict", `poke ${postId} has its first answer already, message ${earlier.id ?? earlier.message_id}, with other words, so nothing more was sent. Go on with an ordinary message to the reply address that answer gave`);
+        }
+        return { answer: this.contactOutcome(earlier, true) };
+      }
+      let record = await this.pokes.record(postId);
+      let trouble = null;
+      if (record !== null && contactReplyAddress(record.w) === null) {
+        // A poke an earlier version kept has no reply address, and gets it when the board is read again from 0, once
+        // after the upgrade: an answer asked for first reads it too.
+        trouble = await this.pokes.readAgain();
+        record = await this.pokes.record(postId);
+      }
+      if (record === null) throw runtimeError("poke_not_found", `no live poke with id ${postId} here, so nothing was sent. aamio poke list shows the ones there are`);
+      const w = contactReplyAddress(record.w);
+      if (w === null) {
+        if (trouble) {
+          throw runtimeError("contact_not_available", `poke ${postId} was kept without its reply address, and reading the board again to find it did not finish (${trouble}), so nothing was sent. Ask again: the reading goes on where it stopped`);
+        }
+        const back = isKey(record.key) ? `. A poke back reaches its sender: aamio poke send --to ${keyHash(record.key).slice(0, 8)}` : "";
+        throw runtimeError("contact_not_available", `poke ${postId} has no reply address here, so it cannot be answered as a contact, and nothing was sent: a version from before 0.7.9 kept it and it was not on the board when this home read it again, or the runtime that sent it named none${back}`);
+      }
+      // What the inbox asks of writers is read before anything is opened or kept: a requirement this client cannot
+      // meet stops here, with nothing made, and the poke can be answered when it can be met.
+      const advice = await this.client.planFor(w);
+      const remaining = Math.max(0, Math.floor(Number(record.expire_at) || 0) - Math.floor(this.now()));
+      const channel = await this.ensureBoardInbox(remaining + ANSWER_MARGIN);
+      const body = { post: postId, reply_to: channel.w, from: this.keys.hash.slice(0, 8), ...this.conversation(record.key), text };
+      let envelope;
+      try {
+        envelope = this.keys.seal(record.key, JSON.stringify(body));
+      } catch (error) {
+        // The key on a post is a stranger's: one that signs and cannot be sealed to is theirs to have made.
+        throw runtimeError("contact_not_available", `poke ${postId} carries a key that nothing can be sealed to (${error?.message ?? error}), so it cannot be answered, and nothing was sent`);
+      }
+      const entry = await this.outboxAdd(w, record.key, envelope, body, null, {
+        action_key: action, action_kind: "contact_reply", action_fingerprint: contactFingerprint(record, text), request_text_sha256: digest,
+        post_id: postId, contact_reply_to: channel.w, contact_reply_expires_at: channel.expire_at,
+      });
+      if (!(w in this.state.peers)) this.state.peers[w] = record.key;
+      let sent = null;
+      let stopped = null;
+      try {
+        sent = await this.deliver(entry, advice);
+      } catch (error) {
+        if (!(error instanceof GateStop)) throw error;
+        // Stopped at the gate before it left: the entry says so, and the answer says why beside its outcome.
+        stopped = error.reason ?? error.message;
+      }
+      return { entry, body, w, sent, stopped };
+    });
+    if (made.answer) return made.answer;
+    const { entry, body, w, sent, stopped } = made;
+    const archiveError = await this.archiveSafely("board", { kind: "answered", at: this.now(), post: postId, w, status: sent?.status ?? 0, message_id: entry.id, outcome: entry.status, body, contact: action }, `the answer ${entry.id}`);
+    const answer = this.contactOutcome(entry, false);
+    if (stopped !== null) answer.stopped = stopped;
+    // Beside the outcome, never instead of it: a delivery whose record, trace or archive could not be written is delivered.
+    if (sent?.outboxError) answer.outbox_error = sent.outboxError;
+    if (sent?.traceError) answer.trace_error = sent.traceError;
+    if (archiveError !== null) answer.archive_error = archiveError;
+    return answer;
+  }
+
+  /**
+   * The board this home posts to and reads, as its client was given it: part of a first answer's key, since a post id
+   * names a post on one board.
+   */
+  boardIdentity() {
+    const board = this.client.board?.base;
+    return typeof board === "string" && board ? board : this.host;
+  }
+
+  /**
+   * work run when every first answer asked for before it, for the same action, has finished: one turn for each
+   * action, held while the answer is made and sent, and never one turn over all of them. A process holds its home
+   * alone, so the turns of one process are all there are.
+   */
+  async contactTurn(action, work) {
+    const turns = (this.contactTurns ??= new Map());
+    const before = turns.get(action) ?? Promise.resolve();
+    let finished;
+    const turn = new Promise((resolve) => { finished = resolve; });
+    // Whoever asks next waits for this one, however it ends.
+    const mine = before.then(() => turn);
+    turns.set(action, mine);
+    await before;
+    try {
+      return await work();
+    } finally {
+      finished();
+      if (turns.get(action) === mine) turns.delete(action);
+    }
+  }
+
+  /** The first answer already made for this action: its outbox entry, or the mark it left when it was forgotten. */
+  contactAction(action) {
+    for (const entry of Object.values(this.outbox)) if (isObject(entry) && entry.action_key === action) return entry;
+    const kept = Object.hasOwn(this.effects, action) ? this.effects[action] : null;
+    if (!isObject(kept) || kept.action_kind !== "contact_reply") return null;
+    // A mark another runtime wrote may hold a number as this file's numbers are held: as its digits.
+    return Object.fromEntries(Object.entries(kept).map(([name, value]) => [name, this.effectsNumber(value)]));
+  }
+
+  /** What a first answer was and how it went, as its entry says it, or as the mark of a forgotten one does. */
+  contactOutcome(entry, reused) {
+    const held = "envelope" in entry;
+    const messageId = (held ? entry.id : entry.message_id) ?? null;
+    const outcome = held ? outboxOutcome(entry) : entry.outcome ?? null;
+    const answer = { post_id: entry.post_id ?? null, action_id: entry.action_key ?? null, message_id: messageId, outcome, reply_to: entry.contact_reply_to ?? null, reused };
+    // How long the conversation can go on at reply_to before a new address is needed.
+    if (entry.contact_reply_expires_at) answer.reply_to_expires_at = entry.contact_reply_expires_at;
+    if (!held && ["unknown", "attempted", "never_sent"].includes(outcome)) {
+      // A mark: its entry was forgotten, so outbox retry has nothing to send again.
+      answer.note = `Its entry was forgotten with aamio outbox forget, so it is not sent again${outcome === "never_sent" ? "" : ", and whether it arrived is unknown"}; a new answer is never sealed for this poke.`;
+    } else if (["unknown", "attempted"].includes(outcome)) {
+      answer.note = `Whether it arrived is unknown. aamio outbox retry --id ${messageId} sends the same bytes again; a new answer is never sealed for this poke.`;
+    }
+    return answer;
   }
 
   /** The pokes the listener kept and nobody was told of yet, each once, for a read to carry. */

@@ -89,6 +89,9 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                board, with your reply inbox in it. To a prefix or a partner's name on the open
                                board or in a scope, or through a door the recipient gave out. The invitation
                                lives an hour unless --ttl says less
+  poke answer ID --text TEXT   Your one first answer to a poke, sealed to its sender and sent to the inbox it
+                               named. The same words again give the same message and how it went, and other
+                               words are refused: the conversation goes on with ordinary messages
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -182,6 +185,7 @@ const SPEC = {
   "poke door": { positional: ["scope"], switches: ["--off"] },
   "poke listen": { positional: ["state"] },
   "poke send": { positional: [], options: ["--to", "--scope", "--door", "--title", "--text", "--ttl", "--lang"] },
+  "poke answer": { positional: ["id"], options: ["--text"] },
 };
 const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke"];
 // Commands one word deeper, as aamio-python and aamio-php have them: transport profile add and transport profile remove.
@@ -414,6 +418,10 @@ function plan(command, positional, options) {
         ttl: whole(options.ttl, "--ttl", 60, 3600) ?? 3600, lang: options.lang ?? null };
       return (runtime) => runtime.pokeSend(asked);
     }
+    case "poke answer":
+      // The answer is the outcome, whatever it is: delivered, or what was left open, with the id to settle it by.
+      if (options.text === undefined) throw wrong("poke answer takes --text, your answer, as long as a message may be.");
+      return (runtime) => runtime.pokeAnswer(first, options.text);
     case "receipt": {
       const label = options.channel ?? "inbox";
       if (!label) throw Object.assign(new Error("--channel names a channel, as a message's channel field does: inbox, board or an older generation."), { code: "usage" });
@@ -676,7 +684,7 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
   "invalid_label", "invalid_gate", "invalid_ttl", "invalid_note", "invalid_address", "invalid_archive", "channel_exists", "channel_unavailable", "binding_conflict",
   "transport_config_unreadable", "transport_profile_unknown", "transport_profile_invalid", "transport_profile_incomplete", "transport_profile_in_use", "transport_already_bound",
   "transport_address_invalid", "transport_unbound", "transport_unknown", "transport_down", "carry_not_sent", "carry_too_large", "carry_storage_full", "carry_storage_failed",
-  "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found", "invalid_poke"];
+  "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found", "invalid_poke", "invalid_answer", "contact_conflict", "contact_not_available"];
 
 // What a command gives back when it has said everything itself, a line at a time, as poke watch does.
 const SAID = Symbol("said");
