@@ -3446,6 +3446,12 @@ export class NodeRuntime {
       answer.note = `Its entry was forgotten with aamio outbox forget, so it is not sent again${outcome === "never_sent" ? "" : ", and whether it arrived is unknown"}; a new answer is never sealed for this poke.`;
     } else if (["unknown", "attempted"].includes(outcome)) {
       answer.note = `Whether it arrived is unknown. aamio outbox retry --id ${messageId} sends the same bytes again; a new answer is never sealed for this poke.`;
+    } else if (outcome === "never_sent") {
+      answer.note = `It has not left this machine. aamio outbox retry --id ${messageId} sends it; a new answer is never sealed for this poke.`;
+    } else if (outcome === "delivered") {
+      answer.note = "Delivered to the sender's inbox, which is not the same as read. A reply comes to your board inbox at reply_to, and read shows it.";
+    } else if (outcome === "refused") {
+      answer.note = "The sender's inbox refused it, so it was not stored there. This poke keeps its first answer as it was.";
     }
     return answer;
   }

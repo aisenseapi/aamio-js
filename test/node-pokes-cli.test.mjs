@@ -243,7 +243,7 @@ test("over MCP the pokes are a tool, and a read tells of each new one once", asy
   assert.deepEqual(answer.inputSchema, { type: "object", properties: { id: { type: "string", description: "the post id, as aamio_pokes shows it" }, text: { type: "string", minLength: 1 } }, required: ["id", "text"], additionalProperties: false });
   const answered = await call(b, "aamio_poke_answer", { id: sent.structuredContent.post.id, text: "Yes, write here." });
   assert.equal(answered.isError, false, JSON.stringify(answered));
-  assert.deepEqual(Object.keys(answered.structuredContent), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at"]);
+  assert.deepEqual(Object.keys(answered.structuredContent), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at", "note"]);
   assert.deepEqual([answered.structuredContent.outcome, answered.structuredContent.reused], ["delivered", false]);
   const same = await call(b, "aamio_poke_answer", { id: sent.structuredContent.post.id, text: "Yes, write here." });
   assert.deepEqual([same.structuredContent.message_id, same.structuredContent.reused], [answered.structuredContent.message_id, true]);
@@ -268,7 +268,7 @@ test("poke answer gives the one first answer from the command line, and says how
   const first = await cli(a, "poke", "answer", sent.post.id, "--text", "Yes. Write here.");
   assert.equal(first.status, 0, first.stderr);
   const said = json(first);
-  assert.deepEqual(Object.keys(said), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at"]);
+  assert.deepEqual(Object.keys(said), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at", "note"]);
   assert.deepEqual([said.post_id, said.outcome, said.reused], [sent.post.id, "delivered", false]);
   // Another process, the same home: the same words are the same message, and other words are refused.
   const again = json(await cli(a, "poke", "answer", sent.post.id, "--text", "Yes. Write here."));
