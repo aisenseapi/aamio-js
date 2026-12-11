@@ -218,10 +218,14 @@ test("a post asked for as long as an inbox lives leaves the inbox room for the w
   const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
   const { a: homeA, open } = await fixture(t, fake, "a");
   const a = await open(homeA);
+  // The post's life is what the inbox has left on the machine's clock when it is posted, less the margin: the clock is
+  // read before and after, so a machine busy with other work, which took three seconds over it once, proves the same.
+  const before = Math.floor(Date.now() / 1000) - fake.time;
   const posted = await a.boardPost({ kind: "need", title: "a whole hour", text: "as long as it may", ttl: 3600 });
+  const after = Math.floor(Date.now() / 1000) - fake.time;
   const inbox = a.channel("board");
   assert.equal(inbox.expire_at, fake.time + 3600, "the inbox lives the hour, and no longer");
   const life = posted.post.expire_at - fake.time;
-  assert.ok(life >= 3600 - 32 && life <= 3600 - 30, `the post gives way by the margin, not the promise: ${life}`);
+  assert.ok(life >= 3600 - 30 - after && life <= 3600 - 30 - before, `the post gives way by the margin, not the promise: ${life}, posted between ${before} and ${after} s after the inbox's hour began`);
   assert.ok(posted.inbox_expires_at - posted.post.expire_at >= 30);
 });
