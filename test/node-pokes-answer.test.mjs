@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GateStop } from "../src/aamio.js";
 import { initIdentity } from "../src/node-identity.js";
 import { ANSWER_MARGIN, NodeRuntime, numbersBack, numbersKept } from "../src/node-runtime.js";
 import { actionKey, fingerprint, textDigest } from "../src/node-contact.js";
@@ -523,15 +524,107 @@ test("an answer stopped at the gate of the inbox says why beside its outcome, an
   const two = await pair(t);
   const { fake, receiver } = two;
   const [postId, sent] = await two.invited();
-  // An inbox that asks for more work than a tool call is given time for.
-  receiver.client.gates.set(sent.inbox, { require: { pow: { bits: 24, covers: 1 } } });
+  // An inbox that asks for more work than a tool call is given time for: estimated past the time, and done in about
+  // a second where it may take what it needs.
+  receiver.client.gates.set(sent.inbox, { require: { pow: { bits: 18, covers: 1 } } });
   receiver.workBudget = 0.000001;
   const stopped = await receiver.pokeAnswer(postId, "Hi.");
   assert.deepEqual(Object.keys(stopped), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at", "note", "stopped"]);
   assert.deepEqual([stopped.outcome, stopped.reused], ["never_sent", false]);
   assert.equal(stopped.note, `It has not left this machine. aamio outbox retry --id ${stopped.message_id} sends it; a new answer is never sealed for this poke.`);
-  assert.match(stopped.stopped, /proof of work of 24 bits.*so the work was not started/);
+  assert.match(stopped.stopped, /proof of work of 18 bits.*so the work was not started/);
   assert.deepEqual([bodies(fake, sent.inbox), receiver.outbox[stopped.message_id].status], [[], "stopped"]);
+  // What its note says is so: a retry sends it. Under the same time it stops again, kept as it was, and where the
+  // work has the time it needs, the command line, it goes.
+  const again = await refusal(() => receiver.outboxRetry(stopped.message_id));
+  assert.ok(again instanceof GateStop);
+  assert.deepEqual([again.message_id, again.outcome, receiver.outbox[stopped.message_id].status, bodies(fake, sent.inbox)], [stopped.message_id, "never_sent", "stopped", []]);
+  assert.match(again.fix, new RegExp(`aamio outbox retry --id ${stopped.message_id} on the command line sends them again`));
+  receiver.workBudget = null;
+  const retried = await receiver.outboxRetry(stopped.message_id);
+  assert.deepEqual(retried.map((row) => [row.id, row.status, row.http]), [[stopped.message_id, "delivered", 201]]);
+  assert.equal(bodies(fake, sent.inbox).length, 1);
+  assert.deepEqual([(await receiver.pokeAnswer(postId, "Hi.")).outcome, await receiver.outboxRetry(stopped.message_id)], ["delivered", []]);
+});
+
+for (const [cause, asked] of [["the disk was full as it was sent", "by its id"], ["the disk was full as it was sent", "with the others"], ["the process stopped before it was sent", "by its id"]]) {
+  test(`a first answer that never left the machine goes with outbox retry: ${cause}, asked for ${asked}`, async (t) => {
+    // It could never be sent: the same words gave the entry back, a new answer is never sealed for the poke, and
+    // outbox retry passed it by as a message that never left, while its own note said that retry sends it.
+    const two = await pair(t);
+    const { fake } = two;
+    const [postId, sent] = await two.invited();
+    let receiver = two.receiver;
+    if (cause.startsWith("the disk")) {
+      const real = receiver.saveOutbox.bind(receiver);
+      let saves = 0;
+      // The first write is the entry written down. The second is the attempt counted, before the post.
+      receiver.saveOutbox = async () => {
+        saves += 1;
+        if (saves === 2) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        return real();
+      };
+      const failed = await refusal(() => receiver.pokeAnswer(postId, "Hi."));
+      assert.equal(failed.code, "not_sent");
+      receiver.saveOutbox = real;
+    } else {
+      class Crash extends Error {}
+      receiver.deliver = async () => { throw new Crash("the process stopped here"); };
+      await assert.rejects(() => receiver.pokeAnswer(postId, "Hi."), Crash);
+      receiver = await two.restarted();
+    }
+    const [entry] = Object.values(receiver.outbox);
+    assert.deepEqual([entry.status, bodies(fake, sent.inbox)], ["stopped", []]);
+    const same = await receiver.pokeAnswer(postId, "Hi.");
+    assert.deepEqual([same.message_id, same.reused, same.outcome], [entry.id, true, "never_sent"]);
+    assert.equal(same.note, `It has not left this machine. aamio outbox retry --id ${entry.id} sends it; a new answer is never sealed for this poke.`);
+    assert.equal((await refusal(() => receiver.pokeAnswer(postId, "Other words."))).code, "contact_conflict");
+    const retried = await receiver.outboxRetry(asked === "by its id" ? entry.id : null);
+    assert.deepEqual(retried.map((row) => [row.id, row.status, row.http]), [[entry.id, "delivered", 201]]);
+    assert.deepEqual(bodies(fake, sent.inbox), [entry.envelope], "the bytes that were written down, and no new ones");
+    const after = await receiver.pokeAnswer(postId, "Hi.");
+    assert.deepEqual([after.message_id, after.reused, after.outcome], [entry.id, true, "delivered"]);
+    assert.deepEqual(await receiver.outboxRetry(entry.id), [], "and once it is delivered, a retry sends nothing");
+    assert.deepEqual((await answersOf(two.sender, postId)).map((one) => one.body.text), ["Hi."]);
+  });
+}
+
+test("a message that never left and is no first answer is not sent by a retry, as before", async (t) => {
+  // Whoever sent it sends it again: a retry sends only what was attempted.
+  const two = await pair(t);
+  const { fake, sender, receiver } = two;
+  await sender.partnerAdd("receiver", receiver.keys.public);
+  await receiver.partnerAdd("sender", sender.keys.public);
+  await sender.read();
+  const real = receiver.saveOutbox.bind(receiver);
+  let saves = 0;
+  receiver.saveOutbox = async () => {
+    saves += 1;
+    if (saves === 2) throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    return real();
+  };
+  const failed = await refusal(() => receiver.send("sender", { text: "an ordinary message" }));
+  assert.equal(failed.code, "not_sent");
+  receiver.saveOutbox = real;
+  const [entry] = Object.values(receiver.outbox);
+  assert.deepEqual([entry.status, entry.action_key ?? null], ["stopped", null]);
+  assert.deepEqual([await receiver.outboxRetry(entry.id), await receiver.outboxRetry()], [[], []]);
+  assert.deepEqual(bodies(fake, sender.channel("inbox").w), []);
+});
+
+test("a poke whose key is text nothing can be sealed to is refused before anything is opened", async (t) => {
+  const two = await pair(t);
+  const { fake } = two;
+  const [postId, sent] = await two.invited();
+  const state = await onDisk(two.homeReceiver, "pokes.json");
+  state.pokes[postId].key = "a-key-that-is-no-key";
+  await two.receiver.close();
+  await writeFile(join(two.homeReceiver, "pokes.json"), JSON.stringify(state));
+  const again = await two.open(two.homeReceiver);
+  const refused = await refusal(() => again.pokeAnswer(postId, "Hi."));
+  assert.equal(refused.code, "contact_not_available");
+  assert.match(refused.message, new RegExp(`^poke ${postId} carries a key that nothing can be sealed to \\(.+\\), so it cannot be answered, and nothing was sent$`));
+  assert.deepEqual([again.outbox, again.channel("board") ?? null, bodies(fake, sent.inbox), again.effects], [{}, null, [], {}]);
 });
 
 test("an answer the sender's inbox refused is the answer this poke keeps", async (t) => {

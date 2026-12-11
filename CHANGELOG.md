@@ -12,7 +12,9 @@ not what moved in the source.
   `aamio_poke_send` and `aamio_poke_answer`. `serve` listens for the pokes for this key from its start, with one
   stream of the board, and a read tells of each new one once, in `pokes`. `poke answer` is the one first answer to a
   poke: the same words again are the same message and how it went, other words are refused as `contact_conflict`,
-  and `outbox forget` leaves a mark so the poke is not greeted twice. The home is shared with aamio-python and
+  and `outbox forget` leaves a mark so the poke is not greeted twice. A first answer that never left the machine,
+  as when the disk was full or a gate asked for more work than a tool call is given time for, goes with `outbox
+  retry`, the one message a retry sends for the first time. The home is shared with aamio-python and
   aamio-php: `pokes.json`, the key of a first answer and its mark are the same in the three, so a poke answered from
   one is answered in all. Starting a model when a poke comes, `poke wake`, stays in aamio-python.
 - `effects.json` is a file of the home in this runtime too. It is read at the start, and one that is there and cannot

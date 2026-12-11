@@ -241,6 +241,19 @@ export function outboxRetryable(entry) {
   return outboxOutcome(entry) === "refused" && SEND_TRY_LATER.includes(entry.last_status);
 }
 
+/**
+ * Whether this is the one first answer to a poke, written down and never sent: no byte of it has left this machine.
+ *
+ * A message that never left is not sent by a retry, since whoever made it makes it again. The first answer to a poke
+ * cannot be made again: the same words give this entry back, and a new one is never sealed for the poke. So when the
+ * disk was full as it was about to go, the process stopped between the outbox and the send, or a gate stopped it, it
+ * could never be sent at all, while its own note said that aamio outbox retry sends it. It is the one message a retry
+ * sends for the first time, as in aamio-python.
+ */
+export function firstAnswerUnsent(entry) {
+  return isObject(entry) && Boolean(entry.action_key) && outboxOutcome(entry) === "never_sent";
+}
+
 export const OUTBOX_NOTES = {
   never_sent: "nothing had left this machine for it, and nothing will now",
   attempted: "a send was attempted and its answer does not prove the message is absent, so its outcome stays unknown and nothing here can recall it",
@@ -2198,13 +2211,16 @@ export class NodeRuntime {
   async outboxRetry(id = null) {
     const out = [];
     for (const entry of Object.values(this.outbox)) {
-      // One forgotten while an earlier one of this run was sent is not in the outbox any more, and is not sent.
-      if (!isObject(entry) || (id !== null && entry.id !== id) || this.outbox[entry.id] !== entry || !outboxRetryable(entry)) continue;
+      // One forgotten while an earlier one of this run was sent is not in the outbox any more, and is not sent. Worth
+      // sending is what was attempted and left open, what a rate window turned away, and the first answer to a poke
+      // that never left, which nothing else can send.
+      const worth = () => outboxRetryable(entry) || firstAnswerUnsent(entry);
+      if (!isObject(entry) || (id !== null && entry.id !== id) || this.outbox[entry.id] !== entry || !worth()) continue;
       let answer;
       try {
         // The first answer to a poke goes again under the turn its answer is made under, so a retry and a second call
         // for the answer never send the same entry at once, and one forgotten or settled meanwhile is not sent.
-        const again = async () => (this.outbox[entry.id] === entry && outboxRetryable(entry) ? this.deliver(entry, await this.client.planFor(entry.w)) : null);
+        const again = async () => (this.outbox[entry.id] === entry && worth() ? this.deliver(entry, await this.client.planFor(entry.w)) : null);
         answer = await (entry.action_key ? this.contactTurn(entry.action_key, again) : again());
       } catch (error) {
         if (error instanceof Error) {
@@ -3352,19 +3368,20 @@ export class NodeRuntime {
         const back = isKey(record.key) ? `. A poke back reaches its sender: aamio poke send --to ${keyHash(record.key).slice(0, 8)}` : "";
         throw runtimeError("contact_not_available", `poke ${postId} has no reply address here, so it cannot be answered as a contact, and nothing was sent: a version from before 0.7.9 kept it and it was not on the board when this home read it again, or the runtime that sent it named none${back}`);
       }
+      try {
+        // Before the reply inbox is opened, as in aamio-python. The key on a post is a stranger's: text that is no
+        // key, or a key that signs and that nothing can be sealed to, is theirs to have made.
+        this.keys.seal(record.key, "");
+      } catch (error) {
+        throw runtimeError("contact_not_available", `poke ${postId} carries a key that nothing can be sealed to (${error?.message ?? error}), so it cannot be answered, and nothing was sent`);
+      }
       // What the inbox asks of writers is read before anything is opened or kept: a requirement this client cannot
       // meet stops here, with nothing made, and the poke can be answered when it can be met.
       const advice = await this.client.planFor(w);
       const remaining = Math.max(0, Math.floor(Number(record.expire_at) || 0) - Math.floor(this.now()));
       const channel = await this.ensureBoardInbox(remaining + ANSWER_MARGIN);
       const body = { post: postId, reply_to: channel.w, from: this.keys.hash.slice(0, 8), ...this.conversation(record.key), text };
-      let envelope;
-      try {
-        envelope = this.keys.seal(record.key, JSON.stringify(body));
-      } catch (error) {
-        // The key on a post is a stranger's: one that signs and cannot be sealed to is theirs to have made.
-        throw runtimeError("contact_not_available", `poke ${postId} carries a key that nothing can be sealed to (${error?.message ?? error}), so it cannot be answered, and nothing was sent`);
-      }
+      const envelope = this.keys.seal(record.key, JSON.stringify(body));
       const entry = await this.outboxAdd(w, record.key, envelope, body, null, {
         action_key: action, action_kind: "contact_reply", action_fingerprint: contactFingerprint(record, text), request_text_sha256: digest,
         post_id: postId, contact_reply_to: channel.w, contact_reply_expires_at: channel.expire_at,

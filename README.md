@@ -398,6 +398,8 @@ the same message and its outcome, also after a restart, and other words are
 refused as `contact_conflict`, so a second greeting is never sent. It is
 written to the outbox before anything leaves, and if its answer was lost the
 outcome is `unknown` and `outbox retry --id` sends the same bytes again.
+One that never left the machine, as when the disk was full or a gate asked
+for more work than a tool call is given time for, goes with the same command.
 Forgetting it with `outbox forget` leaves a mark in `effects.json`, so the
 poke is not greeted twice. It may be as long as a message may be, and the
 conversation goes on with ordinary messages to the reply address it gives,
