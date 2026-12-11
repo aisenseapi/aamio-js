@@ -1,0 +1,194 @@
+/*
+ * A poke as a contact invitation: who asks, where, and where an answer goes,
+ * read from the post as it is.
+ *
+ * A poke is the same thing whoever is at either end: a person who wants to
+ * reach a friend, an agent that wants to reach its owner, a device that tells
+ * another one something, two services. Nothing on the wire says which, and
+ * nothing new goes on the wire: a poke is a need on the board, signed with the
+ * sender's key, that carries the sender's reply inbox (w) in its signed body,
+ * tagged poke.<prefix> on the open board or in a scope, or any need in a scope
+ * the receiver marked as a door. This module turns what the listener kept of
+ * such a post into one contact object, and keys the one first answer each
+ * invitation gets, so that it is sent once whatever happens around it: a
+ * second call, a restart, a lost response.
+ *
+ * The contact object is a view of the post, not a proof of its own. The board
+ * checked the signature when the post was made; a list does not carry the
+ * signature or the signed bytes, so nothing here claims offline verification.
+ * A signature names a key, never a person, and a reply inbox named by the
+ * sender is where an answer goes, not a promise about who reads it.
+ *
+ * The same as aamio-python's aamio.contact, and tested against the same file,
+ * test/poke_vectors.json: a home is read by whichever runtime runs in it, so
+ * the key of an answer and what is told of a poke are the same from each. A
+ * wake round's answer, which aamio-python has, is not made here: the one first
+ * answer is always the owner's own.
+ */
+
+import { isKey, keyHash, sha256hex, utf8 } from "./aamio.js";
+
+export const CONTACT_VERSION = 1;
+const W = /^[A-Za-z0-9_-]{8,128}$/;
+export const PREFIX = /^[a-f0-9]{8}$/;
+// The kinds of place a poke comes from, told by the place's address and never by its local name.
+export const KINDS = ["open", "scope", "door"];
+// Said when the client posts a poke without words: the board asks for a title and a text.
+export const DEFAULT_TITLE = "Contact request";
+export const DEFAULT_TEXT = "I would like to get in touch.";
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+// A whole number as JSON has it and never true: an index into the places, or a time.
+const isIndex = (value, length) => Number.isInteger(value) && value >= 0 && value < length;
+const sameOrigin = (a, b) => {
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length && names.every((name) => Object.hasOwn(b, name) && a[name] === b[name]);
+};
+
+/** Text by its characters and not by the halves a character outside the basic plane is kept as, as the other runtimes sort. */
+export function byCodePoint(a, b) {
+  const left = Array.from(a);
+  const right = Array.from(b);
+  for (let i = 0; i < left.length && i < right.length; i++) {
+    const difference = left[i].codePointAt(0) - right[i].codePointAt(0);
+    if (difference) return difference;
+  }
+  return left.length - right.length;
+}
+
+/** The w of a post when it looks like an inbox address, else null. */
+export function replyAddress(value) {
+  return typeof value === "string" && W.test(value) ? value : null;
+}
+
+/**
+ * The places of where a post was listed in that can have listed it, as indexes into where.
+ *
+ * Never a place other than the scope the post's own signed body names: a post that names a scope is not believed from
+ * the open board or from another scope, and one whose scope field is not an address is believed nowhere. One that names
+ * none is believed where it was read, as a service from before scopes lists it.
+ */
+export function listedAt(at, where, post) {
+  if (Object.hasOwn(post, "scope") && typeof post.scope !== "string") return [];
+  const claimed = Object.hasOwn(post, "scope") ? post.scope : null;
+  const keep = [];
+  for (const index of at) {
+    if (!isIndex(index, where.length)) continue;
+    if (claimed !== null && claimed !== (where[index].address ?? null)) continue;
+    keep.push(index);
+  }
+  return keep;
+}
+
+/**
+ * open, scope or door for one place the listener read: by its address, never by its local name.
+ *
+ * A scope a person named "open" is still a scope.
+ */
+export function originKind(source) {
+  if ((source.address ?? null) === null) return "open";
+  return source.door ? "door" : "scope";
+}
+
+/**
+ * Where a poke for this key was found, as kinds with the scope's own address: places the post was listed in that
+ * make it a poke, the open board or a scope with the exact tag, or a door with or without it.
+ */
+export function originsOf(at, where, tags, ownTag) {
+  const origins = [];
+  for (const index of at) {
+    if (!isIndex(index, where.length)) continue;
+    const source = where[index];
+    if (!(source.door || tags.includes(ownTag))) continue;
+    const origin = { kind: originKind(source), name: source.place ?? null, address: source.address ?? null };
+    if (!origins.some((one) => sameOrigin(one, origin))) origins.push(origin);
+  }
+  return origins;
+}
+
+/** The kinds of places a kept poke came from. A poke kept by a version that kept no origins has none: null, never a guess. */
+export function originKinds(record) {
+  const origins = record.origins;
+  if (!Array.isArray(origins) || !origins.length) return null;
+  const kinds = new Set(origins.filter((one) => isObject(one) && KINDS.includes(one.kind)).map((one) => one.kind));
+  return kinds.size ? kinds : null;
+}
+
+/** The first eight hex of sha256 over a key, or null for what is no key: the same in all three runtimes. */
+export function prefixOf(key) {
+  return isKey(key) ? keyHash(key).slice(0, 8) : null;
+}
+
+/**
+ * The contact object of one kept poke, as the receiver is told of it.
+ *
+ * partner is the name the receiver's own address book gives the sender's key, or null. In the first notice of a key
+ * that is not in the address book there is no key, no inbox and no words: what it is, from what prefix, where it
+ * came, and whether it can be answered. full adds them.
+ */
+export function contactView(record, { ownPrefix, partner = null, full = false }) {
+  const origins = (Array.isArray(record.origins) ? record.origins : []).filter(isObject);
+  const tags = Array.isArray(record.tags) ? record.tags : [];
+  const doorOnly = origins.length > 0 && origins.every((one) => one.kind === "door") && !tags.includes("poke." + ownPrefix);
+  const w = replyAddress(record.w);
+  const sender = { hash_prefix: prefixOf(record.key), relationship: partner ? "partner" : "stranger" };
+  // From the receiver's own address book, which the receiver trusts; never a name the sender gave itself.
+  if (partner) sender.name = partner;
+  const contact = {
+    version: CONTACT_VERSION,
+    type: "contact_invitation",
+    sender,
+    recipient: doorOnly ? { mode: "door" } : { mode: "tag", prefix: ownPrefix },
+    reply: w ? { available: true } : { available: false, reason: "contact_metadata_missing" },
+    origins: origins.map((one) => ({ kind: one.kind ?? null, name: one.name ?? null })),
+    expires_at: record.expire_at ?? null,
+    content_trust: "untrusted",
+  };
+  if (full) {
+    contact.sender.key = record.key ?? null;
+    if (w) Object.assign(contact.reply, { w, seal_to: record.key ?? null });
+    contact.origins = origins.map((one) => ({ kind: one.kind ?? null, name: one.name ?? null, address: one.address ?? null }));
+  }
+  if (partner || full) contact.introduction = { title: Object.hasOwn(record, "title") ? record.title : "", text: Object.hasOwn(record, "text") ? record.text : "" };
+  return contact;
+}
+
+/**
+ * A value as the text its digest is taken over: the names of an object in order, nothing between the parts, and
+ * every character as it is but the ones JSON has to escape. Only what an answer's key and fingerprint are made of:
+ * text, null, a truth value, a whole number, a list and an object of these.
+ */
+export function canonical(value) {
+  if (value === null) return "null";
+  if (typeof value === "string") {
+    // A half of a character with no other half has no UTF-8 bytes, so it has no digest either.
+    if (!value.isWellFormed()) throw new TypeError("text with half a character has no digest");
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (Number.isSafeInteger(value)) return String(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (isObject(value)) return "{" + Object.keys(value).sort(byCodePoint).map((name) => canonical(name) + ":" + canonical(value[name])).join(",") + "}";
+  throw new TypeError("a digest is taken over text, null, a truth value, a whole number, a list or an object of these");
+}
+
+/**
+ * The one first answer of this home to this invitation on this board: the same key whichever person, model or process
+ * makes it, and after a restart.
+ */
+export function actionKey(ownerHash, boardBase, postId) {
+  return "cr-" + sha256hex(utf8(canonical(["aamio-contact-reply-v1", ownerHash, boardBase, postId])));
+}
+
+/** sha256 over the exact UTF-8 bytes of an answer's words, with nothing normalized. */
+export function textDigest(text) {
+  if (typeof text !== "string" || !text.isWellFormed()) throw new TypeError("text with half a character has no digest");
+  return sha256hex(utf8(text));
+}
+
+/** What the first answer was: to which invitation, which key, which inbox, from which place, with which words. */
+export function fingerprint(record, text) {
+  const origins = (Array.isArray(record.origins) ? record.origins : []).filter(isObject);
+  const scopes = [...new Set(origins.map((one) => one.address).filter((address) => typeof address === "string" && address))].sort(byCodePoint);
+  return sha256hex(utf8(canonical({ post_id: record.id ?? null, sender_key: record.key ?? null, reply_w: record.w ?? null, scope_addresses: scopes, text })));
+}
