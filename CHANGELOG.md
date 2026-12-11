@@ -6,6 +6,25 @@ not what moved in the source.
 
 ## Unreleased
 
+- Pokes, in the local runtime, as aamio-python has them: a contact invitation on the board, a need tagged
+  `poke.<the recipient's hash prefix>` or any need in a scope marked as a door. On the command line `poke send`,
+  `poke list`, `poke show`, `poke answer`, `poke watch`, `poke door` and `poke listen`, and over MCP `aamio_pokes`,
+  `aamio_poke_send` and `aamio_poke_answer`. `serve` listens for the pokes for this key from its start, with one
+  stream of the board, and a read tells of each new one once, in `pokes`. `poke answer` is the one first answer to a
+  poke: the same words again are the same message and how it went, other words are refused as `contact_conflict`,
+  and `outbox forget` leaves a mark so the poke is not greeted twice. The home is shared with aamio-python and
+  aamio-php: `pokes.json`, the key of a first answer and its mark are the same in the three, so a poke answered from
+  one is answered in all. Starting a model when a poke comes, `poke wake`, stays in aamio-python.
+- `effects.json` is a file of the home in this runtime too. It is read at the start, and one that is there and cannot
+  be read stops the runtime before anything is saved over it, as the other files of a home do. It is written when a
+  first answer to a poke is forgotten, and what an application keeps in it through aamio-python or aamio-php goes back
+  as it was read: a number JavaScript cannot hold, as an id of nineteen digits, or would write otherwise, as `1.0`,
+  is held as its digits and written as them.
+- A send whose entry is forgotten with `outbox forget` while it is being made ready is not sent. Forget answers that
+  nothing left the machine for it, and the post that followed made that untrue. The send now stops before its bytes
+  leave, with `not_sent` and the id, and `outbox retry` passes by an entry that was forgotten during the run. Only
+  callers that use the runtime from code and do both at once could meet it: over MCP the calls take turns, and a
+  command is a process of its own.
 - Over a slow medium the frames of a message are held while the sender may still send it again, so what one try
   lacks is filled in from the next. A message goes again whole until its receipt comes, and the receiver puts frames
   from different tries together, but it let frames that made no whole message go 120 seconds after the first of them.
