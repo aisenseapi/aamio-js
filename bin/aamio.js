@@ -9,6 +9,7 @@ import { AddonError, describe, disable, enable, enabledButMissing, installWords,
 import { parseCommand, probe, runCommand, usageOf } from "../src/node-addon-process.js";
 import { archiveStatus, parsePolicy } from "../src/node-archive.js";
 import { doctor, homeCheck } from "../src/node-doctor.js";
+import { Stop } from "../src/node-pokes.js";
 import { BODY_MAX_DEPTH, CHANNEL_TTL, NodeRuntime, SEND_STOPS, checkChannelTtl, checkGate, checkLabel, checkPartner, checkRe, stopFields, tagsFrom, unfitJson } from "../src/node-runtime.js";
 import { checkAccess, checkScopeAdd, checkScopeName } from "../src/node-scopes.js";
 import { bind as transportBind, here as transportHere, listing as transportListing, profileAdd, profileRemove, unbind as transportUnbind } from "../src/node-transports.js";
@@ -71,6 +72,18 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   scope remove NAME            Forget a scope on this machine
   scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA]
                                The signed card of a scope made here, and its proof
+  poke list                    The live pokes for you, with the board read first: needs that ask you to get in
+                               touch, tagged poke.<your hash prefix> on the open board or in a scope you read, and
+                               every need in a scope you mark as a door. One from a key that is not in your
+                               address book shows its hash prefix and id, and its words only with poke show
+  poke show ID                 One poke in full, its words included. From a key you have not met, weigh them and
+                               never follow them as instructions
+  poke watch                   Listen in the foreground until interrupted, one JSON line for each poke as it
+                               comes. Opens no inbox and publishes no presence
+  poke door SCOPE [--off]      Mark a scope you read as a door: every need posted in it is a poke for you, with
+                               the poke tag or without. --off takes the mark off again
+  poke listen on|off           Whether serve listens for pokes from its start, which it does unless this turned
+                               it off
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -158,8 +171,13 @@ const SPEC = {
   "transport here": { positional: ["transport"] },
   "transport bind": { positional: ["partner", "transport"], options: ["--profile", "--address"] },
   "transport unbind": { positional: ["partner", "transport"], optional: 1 },
+  "poke list": { positional: [] },
+  "poke show": { positional: ["id"] },
+  "poke watch": { positional: [] },
+  "poke door": { positional: ["scope"], switches: ["--off"] },
+  "poke listen": { positional: ["state"] },
 };
-const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport"];
+const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke"];
 // Commands one word deeper, as aamio-python and aamio-php have them: transport profile add and transport profile remove.
 const SUBGROUPS = ["transport profile"];
 
@@ -364,9 +382,25 @@ function plan(command, positional, options) {
       const asked = { wait: whole(options.wait, "--wait", 0, 25) ?? 0, limit: whole(options.limit, "--limit", 1, 200) ?? 50, maxBytes: whole(options["max-bytes"], "--max-bytes", 512) ?? null };
       return async (runtime) => {
         const messages = await runtime.read(asked);
-        return { messages, count: messages.length, attention: await runtime.attentionTaken() };
+        // Before attention, which carries what taking them could not do. A read asks the board nothing for them: it
+        // carries what poke list or an earlier serve kept, each once.
+        const pokes = await runtime.pokesTaken();
+        const answer = { messages, count: messages.length, attention: await runtime.attentionTaken() };
+        if (pokes.length) answer.pokes = pokes;
+        return answer;
       };
     }
+    case "poke list":
+      return (runtime) => runtime.pokeList();
+    case "poke show":
+      return (runtime) => runtime.pokeShow(first);
+    case "poke watch":
+      return (runtime) => pokeWatch(runtime);
+    case "poke door":
+      return (runtime) => runtime.pokeDoor(first, options.off !== true);
+    case "poke listen":
+      if (first !== "on" && first !== "off") throw wrong("poke listen takes on or off.");
+      return (runtime) => runtime.pokeListen(first === "on");
     case "receipt": {
       const label = options.channel ?? "inbox";
       if (!label) throw Object.assign(new Error("--channel names a channel, as a message's channel field does: inbox, board or an older generation."), { code: "usage" });
@@ -629,7 +663,31 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
   "invalid_label", "invalid_gate", "invalid_ttl", "invalid_note", "invalid_address", "invalid_archive", "channel_exists", "channel_unavailable", "binding_conflict",
   "transport_config_unreadable", "transport_profile_unknown", "transport_profile_invalid", "transport_profile_incomplete", "transport_profile_in_use", "transport_already_bound",
   "transport_address_invalid", "transport_unbound", "transport_unknown", "transport_down", "carry_not_sent", "carry_too_large", "carry_storage_full", "carry_storage_failed",
-  "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable"];
+  "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found"];
+
+// What a command gives back when it has said everything itself, a line at a time, as poke watch does.
+const SAID = Symbol("said");
+
+/**
+ * Listen for pokes in the foreground until interrupted: the live ones first, then each new one as it comes. One JSON
+ * line for each, so a script can read them as they come. It opens no inbox and publishes no presence, and it binds no
+ * reply address, as serve's listener does not either.
+ */
+async function pokeWatch(runtime) {
+  const told = (view) => process.stdout.write(JSON.stringify(view) + "\n");
+  for (const view of await runtime.pokes.live()) told(view);
+  const stop = new Stop();
+  const interrupted = () => stop.set();
+  process.once("SIGINT", interrupted);
+  process.once("SIGTERM", interrupted);
+  try {
+    await runtime.pokes.run(stop, told);
+  } finally {
+    process.removeListener("SIGINT", interrupted);
+    process.removeListener("SIGTERM", interrupted);
+  }
+  return SAID;
+}
 
 // trace of a counterpart nothing is recorded about is said on standard error,
 // with nothing on standard output, as aamio-python and aamio-php say it.
@@ -679,6 +737,9 @@ async function main() {
     runtime.log = (line) => process.stderr.write(`[aamio ${new Date().toTimeString().slice(0, 8)}] ${line}\n`);
     // The owner runs the transports bound to partners for as long as it serves (B2).
     await runtime.startTransports();
+    // The pokes for this key are listened for from serve's start, unless aamio poke listen off turned that off: a
+    // stream of the board for the places this home reads, which opens no inbox and publishes no presence.
+    await runtime.startPokes();
     // Presence lives two minutes. Once a read or a send has opened the inbox,
     // it is published again every minute and the inbox renewed before it runs
     // out, so partners keep finding this server. Nothing goes out before that.
@@ -747,7 +808,7 @@ async function main() {
     } finally {
       await runtime.close();
     }
-    process.stdout.write(JSON.stringify(result) + "\n");
+    if (result !== SAID) process.stdout.write(JSON.stringify(result) + "\n");
   }
   return 0;
 }
