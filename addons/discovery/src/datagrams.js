@@ -86,6 +86,22 @@ export function cardDatagram(card, proof) {
 }
 
 /** [card, proof] from a datagram that carries a card, or null for one that does not. */
+export const KNOCK_MAGIC = Buffer.from("AK1\n", "ascii");
+// A knock is a poke on the local network, made and signed by the core (aamio poke send --over lan): this add-on carries
+// it as it is and checks nothing in it but its start, its size and that it is text.
+export const KNOCK_MOST = 2048;
+const strictText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** A datagram that carries a knock, as text, or null for one that does not. */
+export function knockOf(data) {
+  if (data.length < KNOCK_MAGIC.length || data.length > KNOCK_MOST || !Buffer.from(data.subarray(0, KNOCK_MAGIC.length)).equals(KNOCK_MAGIC)) return null;
+  try {
+    return strictText.decode(data);
+  } catch {
+    return null;
+  }
+}
+
 export function cardOf(data) {
   if (data.length < CARD_MAGIC.length || !data.subarray(0, CARD_MAGIC.length).equals(CARD_MAGIC)) return null;
   const rest = data.subarray(CARD_MAGIC.length);
@@ -111,6 +127,16 @@ function bound(sock, address, port) {
  * data to host:port, repeat times with interval seconds between: how many went. From source when it is given, an
  * address of this machine. Sent without a receipt: an error when the system would not send one whole.
  */
+/** A send that stopped: sent is how many datagrams the system took before it, 0 when none did. */
+export class NotAllSent extends Error {
+  constructor(cause, sent) {
+    super(cause?.message ?? String(cause));
+    this.name = "NotAllSent";
+    this.code = cause?.code;
+    this.sent = sent;
+  }
+}
+
 export async function send(data, host, port, source = null, broadcast = false, repeat = 1, interval = 1, sleep = pause) {
   const sock = dgram.createSocket({ type: "udp4", reuseAddr: false });
   let sent = 0;
@@ -126,6 +152,9 @@ export async function send(data, host, port, source = null, broadcast = false, r
       }));
       sent += 1;
     }
+  } catch (error) {
+    // How many went before it: one that went may be heard.
+    throw error instanceof NotAllSent ? error : new NotAllSent(error, sent);
   } finally {
     sock.close();
   }

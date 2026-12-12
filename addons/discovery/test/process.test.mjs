@@ -237,3 +237,76 @@ test("a datagram larger than the most is counted and passed over", async () => {
   const got = await listening;
   assert.deepEqual([got.received, got.reasons, got.heard.map(([from, data]) => [from, data.toString("ascii")])], [2, { too_large: 1 }, [[sender, cardDatagram().toString("ascii")]]]);
 });
+
+// ----------------------------------------------------------------- a poke on the local network (step 4b)
+
+const KNOCK = `AK1\n{"v":1}\n${"s".repeat(86)}`;
+
+test("a knock the core made goes as it is to one machine, and only on the command line", async () => {
+  let network = new Network();
+  let said = await run(request("command", "knock", { knock: KNOCK, to: "192.168.1.31", repeat: "3" }), network);
+  assert.deepEqual([said.exit_code, said.result.status, said.result.to, said.result.datagrams], [0, "sent", "192.168.1.31:47475", 3]);
+  assert.ok(said.result.note.includes("aamio poke hear"));
+  assert.deepEqual(network.sent, [{ data: Buffer.from(KNOCK, "utf8"), host: "192.168.1.31", port: 47475, source: null, broadcast: false, repeat: 3, interval: 1 }]);
+  for (const [args, reason] of [[{ knock: "AC1\nnot a knock", to: "192.168.1.31" }, "invalid_knock"], [{ knock: KNOCK + "x".repeat(2048), to: "192.168.1.31" }, "invalid_knock"],
+    [{ knock: KNOCK }, "invalid_to"], [{ knock: KNOCK, to: "8.8.8.8" }, "invalid_to"], [{ knock: KNOCK, to: "192.168.1.31", port: "0" }, "invalid_port"]]) {
+    network = new Network();
+    said = await run(request("command", "knock", args), network);
+    assert.deepEqual([said.exit_code, said.result.reason, network.sent], [2, reason, []], JSON.stringify(args));
+  }
+  said = await run(request("tool", "aamio_addon_discovery_knock", { knock: KNOCK, to: "192.168.1.31" }));
+  assert.equal(said.result.reason, "unknown_call", "no model sends a knock");
+});
+
+test("knocks heard come back as text for the core, and count as heard", async () => {
+  const heard = [["192.168.1.31:51000", Buffer.from(KNOCK)], ["192.168.1.31:51000", Buffer.from(KNOCK)], ["192.168.1.40:52000", Buffer.from(KNOCK)],
+    ["192.168.1.41:53000", Buffer.concat([Buffer.from("AK1\n"), Buffer.alloc(10, 0xff)])], ["192.168.1.42:54000", Buffer.concat([Buffer.from("AK1\n"), Buffer.alloc(2048, 0x78)])]];
+  const { exit_code: code, result } = await run(request("command", "listen", { bind: "192.168.1.20" }), new Network(heard));
+  assert.deepEqual([code, result.status, result.cards], [0, "heard", []]);
+  assert.deepEqual(result.knocks, [{ knock: KNOCK, heard_from: ["192.168.1.31:51000", "192.168.1.40:52000"] }]);
+  assert.ok(result.knocks_note.includes("aamio poke hear"));
+  assert.deepEqual(result.ignored_reasons, { not_a_card: 2 }, "a knock that is no text or too large is passed over");
+  const plain = (await run(request("command", "listen", { bind: "192.168.1.20" }), new Network([["192.168.1.31:51000", cardDatagram()]]))).result;
+  assert.ok(!("knocks" in plain) && !("knocks_note" in plain));
+});
+
+test("a card heard after its end is shown without a way to knock on it", async () => {
+  const network = new Network([["192.168.1.31:51000", cardDatagram()]]);
+  const expires = card.read(SIGNED.card).expires_at;
+  const before = (await run(request("command", "listen", { bind: "192.168.1.20" }, KNOCKS), network, expires - 1)).result.cards[0];
+  assert.ok("knock" in before && before.note.includes("It is good until") && !before.note.includes("ended"));
+  for (const now of [expires, expires + 1, expires + 120]) {
+    const heard = (await run(request("command", "listen", { bind: "192.168.1.20" }, KNOCKS), network, now)).result.cards[0];
+    assert.ok(heard.signature === "verified" && !("knock" in heard) && heard.note.includes("It has ended") && !heard.note.includes("good until"), String(now));
+  }
+});
+
+const SENDS = [["announce", { card: SIGNED.card, proof: SIGNED.proof, to: "192.168.1.31" }], ["knock", { knock: KNOCK, to: "192.168.1.31" }]];
+
+for (const [call, args] of SENDS) {
+  test(`a send that stopped says whether anything went: ${call}`, async () => {
+    for (const [went, reason] of [[0, "not_sent"], [2, "partial_send"]]) {
+      const said = await run(request("command", call, { repeat: "3", ...args }), new Network([], new datagrams.NotAllSent(new Error("Network is unreachable"), went)));
+      assert.deepEqual([said.exit_code, said.result.reason, said.result.datagrams], [5, reason, went]);
+      assert.equal(said.result.fix.includes("may have been heard"), went > 0);
+    }
+  });
+
+  test(`datagrams that would outlast the call are not begun: ${call}`, async () => {
+    let network = new Network();
+    assert.deepEqual([(await run(request("command", call, { repeat: "10", interval: "9", ...args }), network)).exit_code, network.sent.length], [0, 1], "81 seconds fit in 85");
+    network = new Network();
+    let said = await run(request("command", call, { repeat: "10", interval: "10", ...args }), network);
+    assert.deepEqual([said.exit_code, said.result.reason, network.sent], [2, "too_long", []]);
+    const asked = request("command", call, { repeat: "4", interval: "10", ...args });
+    asked.deadline_seconds = 30;
+    network = new Network();
+    said = await run(asked, network);
+    assert.deepEqual([said.result.reason, network.sent], ["too_long", []], "the call's own time, when the request gives it");
+  });
+}
+
+test("the system turning a datagram down is said with how many went", async () => {
+  await assert.rejects(datagrams.send(Buffer.alloc(70000, 0x78), "127.0.0.1", 9, null, false, 2, 0, async () => {}),
+    (error) => error instanceof datagrams.NotAllSent && error.sent === 0);
+});

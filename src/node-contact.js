@@ -28,13 +28,17 @@
 
 import { isKey, keyHash, sha256hex, utf8 } from "./aamio.js";
 import * as cards from "./node-cards.js";
+import { reachOf as lanReach } from "./node-knock.js";
 import { pairOf, pairView } from "./node-pair.js";
 
 export const CONTACT_VERSION = 1;
 const W = /^[A-Za-z0-9_-]{8,128}$/;
 export const PREFIX = /^[a-f0-9]{8}$/;
-// The kinds of place a poke comes from, told by the place's address and never by its local name.
+// The kinds of place a poke comes from, told by the place's address and never by its local name. These are the places a
+// wake may handle; a poke heard on the local network came through lan as well, which no wake handles (step 4 of first
+// contact), and is said as such.
 export const KINDS = ["open", "scope", "door"];
+export const ORIGIN_KINDS = [...KINDS, "lan"];
 // Said when the client posts a poke without words: the board asks for a title and a text.
 export const DEFAULT_TITLE = "Contact request";
 export const DEFAULT_TEXT = "I would like to get in touch.";
@@ -112,7 +116,7 @@ export function originsOf(at, where, tags, ownTag) {
 export function originKinds(record) {
   const origins = record.origins;
   if (!Array.isArray(origins) || !origins.length) return null;
-  const kinds = new Set(origins.filter((one) => isObject(one) && KINDS.includes(one.kind)).map((one) => one.kind));
+  const kinds = new Set(origins.filter((one) => isObject(one) && ORIGIN_KINDS.includes(one.kind)).map((one) => one.kind));
   return kinds.size ? kinds : null;
 }
 
@@ -131,8 +135,10 @@ export function prefixOf(key) {
 export function contactView(record, { ownPrefix, partner = null, full = false }) {
   const origins = (Array.isArray(record.origins) ? record.origins : []).filter(isObject);
   const tags = Array.isArray(record.tags) ? record.tags : [];
-  const doorOnly = origins.length > 0 && origins.every((one) => one.kind === "door") && !tags.includes("poke." + ownPrefix);
+  // A poke heard on the local network came through a door as well: the card it knocked on was made for one.
+  const doorOnly = origins.length > 0 && origins.every((one) => one.kind === "door" || one.kind === "lan") && !tags.includes("poke." + ownPrefix);
   const w = replyAddress(record.w);
+  const reach = w === null ? lanReach(record.reach) : null;
   const sender = { hash_prefix: prefixOf(record.key), relationship: partner ? "partner" : "stranger" };
   // From the receiver's own address book, which the receiver trusts; never a name the sender gave itself.
   if (partner) sender.name = partner;
@@ -141,7 +147,7 @@ export function contactView(record, { ownPrefix, partner = null, full = false })
     type: "contact_invitation",
     sender,
     recipient: doorOnly ? { mode: "door" } : { mode: "tag", prefix: ownPrefix },
-    reply: w ? { available: true } : { available: false, reason: "contact_metadata_missing" },
+    reply: w ? { available: true } : reach ? { available: true, over: "lan" } : { available: false, reason: "contact_metadata_missing" },
     origins: origins.map((one) => ({ kind: one.kind ?? null, name: one.name ?? null })),
     expires_at: record.expire_at ?? null,
     content_trust: "untrusted",
@@ -149,6 +155,7 @@ export function contactView(record, { ownPrefix, partner = null, full = false })
   if (full) {
     contact.sender.key = record.key ?? null;
     if (w) Object.assign(contact.reply, { w, seal_to: record.key ?? null });
+    else if (reach) Object.assign(contact.reply, { reach, seal_to: record.key ?? null });
     contact.origins = origins.map((one) => ({ kind: one.kind ?? null, name: one.name ?? null, address: one.address ?? null }));
   }
   if (partner || full) contact.introduction = { title: Object.hasOwn(record, "title") ? record.title : "", text: Object.hasOwn(record, "text") ? record.text : "" };
@@ -212,7 +219,7 @@ export const CONTACTS_MOST = 8;
 // the record is taken to be from another start of the machine or from before the clock was set.
 export const CONTACT_SLACK = 60;
 export const CONTACT_ROLES = ["knocker", "answerer"];
-export const CONTACT_FIELDS = ["id", "role", "key", "expect", "w", "via", "name", "card", "made_at", "steady", "boot", "ttl"];
+export const CONTACT_FIELDS = ["id", "role", "key", "expect", "w", "lan", "pending_lan", "via", "name", "card", "made_at", "steady", "boot", "ttl"];
 
 const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
 
@@ -222,11 +229,14 @@ const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
  * postId is the poke the two met over, and the contact's name in both homes. key is the other one's public key, or
  * null while the one who knocked does not know it yet; expect is who may answer then: {key} when a card or the address
  * book named the key, {prefix} when the poke was for a prefix, null through a door without a card. w is the other
- * one's reply address at the service. via is what a card said of how its owner is reached.
+ * one's reply address at the service, and lan where the other one is reached on the local network, lan:IP:PORT, when
+ * the two met there (step 4 of first contact). pending_lan is where a poke sent on the local network went, the place
+ * its answer comes from, while the one who knocked waits for it: it becomes lan when the answer comes. via is what a
+ * card said of how its owner is reached, and is never a route by itself.
  */
-export function contactRecord(postId, role, { wall, steady, boot, key = null, expect = null, w = null, via = null, name = null, card = false, ttl = CONTACT_TTL }) {
+export function contactRecord(postId, role, { wall, steady, boot, key = null, expect = null, w = null, lan = null, pending_lan = null, via = null, name = null, card = false, ttl = CONTACT_TTL }) {
   return {
-    id: postId, role, key, expect, w, via: [...(via ?? [])], name, card: Boolean(card),
+    id: postId, role, key, expect, w, lan, pending_lan, via: [...(via ?? [])], name, card: Boolean(card),
     // The steady clock as it was read, to its last digit: rounded to a thousandth it was rounded up half of the time,
     // which put the record half a millisecond ahead of the clock that made it, and a contact asked for in that instant
     // had no time left.
@@ -271,8 +281,10 @@ export function contactSummary(record, left) {
   let prefix = key !== null ? prefixOf(key) : null;
   if (prefix === null && typeof expect.prefix === "string") prefix = expect.prefix;
   const w = replyAddress(record.w);
+  // Reached on the local network, where the two met there: a contact with a key is open with either.
+  const lan = lanReach(record.lan);
   const shown = {
-    id: record.id ?? null, role: record.role ?? null, state: key !== null && w !== null ? "open" : "waiting", hash_prefix: prefix, key, w,
+    id: record.id ?? null, role: record.role ?? null, state: key !== null && (w !== null || lan !== null) ? "open" : "waiting", hash_prefix: prefix, key, w, lan,
     via: (Array.isArray(record.via) ? record.via : []).filter((one) => typeof one === "string"), card: record.card === true, ends_in: Math.ceil(left),
   };
   // A pairing begun with the contact, as node-pair.js shows one: there only when one was begun.

@@ -379,6 +379,8 @@ export class Service {
   async manifests() {
     const found = new Map();
     for (const manifest of await loaded(this.runtime.home)) if (manifest instanceof TransportManifest) found.set(manifest.NAME, manifest);
+    // Kept for what is asked without waiting: which transport carries lan for a contact.
+    this.manifestsKnown = found;
     return found;
   }
 
@@ -387,9 +389,35 @@ export class Service {
     return this.state;
   }
 
-  /** Whether some partner in the address book is bound to a transport; transport_config_unreadable when that cannot be known. */
+  /**
+   * Whether some partner in the address book is bound to a transport, or a live contact is reached on the local network;
+   * transport_config_unreadable when that cannot be known. Before the manifests are read it is not known whether a
+   * transport carries lan, and a contact starts the service to find out.
+   */
   bound() {
-    return Object.keys(this.config.bindings()).some((key) => this.runtime.partnerByKey(key) !== null);
+    if (Object.keys(this.config.bindings()).some((key) => this.runtime.partnerByKey(key) !== null)) return true;
+    return Object.keys(this.contactRoutes()).length > 0 && (this.manifestsKnown === undefined || this.lanTransport() !== null);
+  }
+
+  /**
+   * b64url key -> lan:IP:PORT for each live contact reached on the local network, as the runtime last held its contacts:
+   * never a binding, and each only while its contact lives (step 4 of first contact).
+   */
+  contactRoutes() {
+    return typeof this.runtime.lanRoutesNow === "function" ? this.runtime.lanRoutesNow() : {};
+  }
+
+  /** The enabled transport whose medium is lan, the one a contact on the local network is reached over, or null: as the manifests last read say it. */
+  lanTransport() {
+    const known = this.manifestsKnown;
+    if (known === undefined) return null;
+    return [...known.keys()].sort().find((name) => known.get(name).medium === "lan") ?? null;
+  }
+
+  /** The enabled transport whose medium is lan, with the manifests read now, or null. */
+  async lanTransportName() {
+    await this.manifests();
+    return this.lanTransport();
   }
 
   /** Whether something came over a transport and waits for a read, whatever is bound now: an unbind leaves it to be read. */
@@ -405,22 +433,38 @@ export class Service {
       if (this.runtime.partnerByKey(key) === null) continue;
       for (const route of routes) if (!names.includes(route.transport)) names.push(route.transport);
     }
+    const lan = Object.keys(this.contactRoutes()).length ? this.lanTransport() : null;
+    if (lan !== null && !names.includes(lan)) names.push(lan);
     return names;
   }
 
-  /** The keys a transport takes messages from: partners in the address book bound to it, and no one who has left the book. */
+  /**
+   * The keys a transport takes messages from: partners in the address book bound to it, and no one who has left the book;
+   * and for the one that carries lan, the live contacts reached on the local network, while they live.
+   */
   knownFor(transport) {
-    return Object.entries(this.config.bindings())
+    const keys = Object.entries(this.config.bindings())
       .filter(([key, routes]) => this.runtime.partnerByKey(key) !== null && routes.some((route) => route.transport === transport))
-      .map(([key]) => unb64url(key));
+      .map(([key]) => key);
+    if (transport === this.lanTransport()) for (const key of Object.keys(this.contactRoutes())) if (!keys.includes(key)) keys.push(key);
+    return keys.map((key) => unb64url(key));
   }
 
   routeOf(pk) {
-    return this.config.routes(b64url(pk))[0] ?? null;
+    const routes = this.config.routes(b64url(pk));
+    if (routes.length) return routes[0];
+    if (Object.hasOwn(this.contactRoutes(), b64url(pk))) {
+      const lan = this.lanTransport();
+      if (lan !== null) return { transport: lan, profile: DEFAULT_PROFILE, contact: true };
+    }
+    return null;
   }
 
   profileFor(pk) {
     const route = this.routeOf(pk);
+    // A contact's messages go sealed to its key, as the built-in profile seals them, whatever a profile kept here under
+    // that name says: a first answer is sealed to the key that knocked, never readable on the way.
+    if (route !== null && route.contact === true) return checked(profileRecord(DEFAULT_PROFILE));
     return checked(this.config.profile(route ? route.profile : DEFAULT_PROFILE));
   }
 
@@ -443,6 +487,8 @@ export class Service {
   }
 
   async #start() {
+    // Read first, so a contact on the local network knows the transport that carries lan.
+    await this.manifests();
     await this.#add(this.wanted());
     await this.#startDue();
     if (!this.stopping && !this.loop && this.running.size) this.loop = this.#run();
@@ -576,16 +622,28 @@ export class Service {
    * left behind for one no longer bound, or no longer in the address book, is never used.
    */
   #addressesFor(name, addresses = null) {
-    const bound = new Set(this.knownFor(name).map((pk) => b64url(pk)));
+    // A hint the home keeps is a partner's, bound to this transport: one left behind for a key that is now only a contact
+    // took the place of where the contact is reached (a review of 12 December 2026).
+    const bound = new Set(Object.entries(this.config.bindings())
+      .filter(([key, routes]) => this.runtime.partnerByKey(key) !== null && routes.some((route) => route.transport === name)).map(([key]) => key));
     const found = new Map();
     for (const [key, by] of Object.entries(addresses ?? this.config.addresses())) {
       if (Object.hasOwn(by, name) && bound.has(key)) found.set(hexOf(key), by[name].address);
     }
+    if (name === this.lanTransport()) {
+      // Where a live contact is reached, from the poke it came over or the answer to it: the place of this conversation,
+      // also for a partner, whose older hint it goes before while the contact lives.
+      for (const [key, address] of Object.entries(this.contactRoutes())) found.set(hexOf(key), address);
+    }
     return found;
   }
 
-  /** A fresh envelope from the partner came from address: kept, so the next owner of the home asks there first. */
+  /**
+   * A fresh envelope from the partner came from address: kept, so the next owner of the home asks there first. Never for
+   * a contact that is no partner: when it is over, nothing is left of it, its address neither.
+   */
   #heard(name, pk, address) {
+    if (this.runtime.partnerByKey(b64url(pk)) === null) return;
     try {
       this.config.setAddress(b64url(pk), name, address, "heard", unixNow());
     } catch (error) {

@@ -30,6 +30,7 @@
     "src/node-pair.js",
     "src/node-doctor.js",
     "src/node-identity.js",
+    "src/node-knock.js",
     "src/node-lock.js",
     "src/node-mcp.js",
     "src/node-pokes.js",

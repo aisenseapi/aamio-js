@@ -83,7 +83,7 @@ test("a contact as its owner is shown it", () => {
   for (const vector of VECTORS.summary) {
     const shown = plain(contact.contactSummary(vector.record, vector.left), vector.about);
     assert.deepEqual(shown, vector.summary, vector.about);
-    assert.deepEqual(Object.keys(shown), ["id", "role", "state", "hash_prefix", "key", "w", "via", "card", "ends_in"], vector.about);
+    assert.deepEqual(Object.keys(shown), ["id", "role", "state", "hash_prefix", "key", "w", "lan", "via", "card", "ends_in"], vector.about);
     assert.ok(Number.isInteger(shown.ends_in) && shown.ends_in >= 1, vector.about);
   }
 });

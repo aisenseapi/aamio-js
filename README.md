@@ -437,6 +437,28 @@ one that does not fit its proof and one that has ended post nothing
 (`card_unverified`, `card_invalid_proof`, `card_expired`), and with eight
 contacts held a card posts nothing either (`contacts_full`).
 
+`poke send --card CARD --proof PROOF --over lan` sends the poke on the local
+network instead, with no service between: one signed datagram to the place on
+the local network the card names, sent by the add-on aamio-discovery, and the
+answer comes over aamio-lan. Both machines need aamio-discovery and aamio-lan,
+and the card a place there, as `scope card NAME --via lan` gives it. Whoever
+made the card hears the pokes sent to it for a while with `poke hear --bind IP
+[--seconds N] [--broadcast IP/PREFIX] [--port PORT]`: each one is checked
+here, its signature, the card it knocks on, which has to be one this home made
+for a door, and its time, and kept as a poke from the board is, through that
+door. What is not a poke for this home is counted by why under `refused`, and
+kept nowhere. `poke answer ID --text TEXT` answers it once over aamio-lan,
+sealed to the key that knocked. Its mark is written before the answer goes, so
+a home that stops while it sends never makes a second one, and says
+`attempted`; an answer the other machine did not take is `never_sent`, holds
+no contact, and the same words try once more while the poke lives. The contact
+holds where the other one is reached on the local network, under `lan`, and
+the transport that carries lan takes the other key's messages while the
+contact lives, also in a home started again before the answer came. No binding
+or address is written for it: when the contact is over, nothing of it is left.
+Every message to a contact goes sealed, whatever a profile kept here says.
+Pokes go to port 47475, or `AAMIO_DISCOVERY_PORT`, on both machines.
+
 `poke pair ID` makes a contact a partner, when both owners want it:
 `aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.
 Called alone it does the step that is due and says where the pairing stands: it

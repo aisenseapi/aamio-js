@@ -115,7 +115,7 @@ for (const place of ["open", "scope", "door"]) {
     const { clock, sender, receiver, root } = two;
     const [postId, sent] = await two.invited();
     const prefix = place === "door" ? null : prefixOf(receiver);
-    assert.deepEqual(sent.contact, { id: postId, role: "knocker", state: "waiting", hash_prefix: prefix, key: null, w: null, via: [], card: false, ends_in: 3600 });
+    assert.deepEqual(sent.contact, { id: postId, role: "knocker", state: "waiting", hash_prefix: prefix, key: null, w: null, lan: null, via: [], card: false, ends_in: 3600 });
     assert.ok(!("contact_note" in sent));
     assert.deepEqual([await sender.contactList(), (await sender.pokeList()).contacts], [[sent.contact], [sent.contact]]);
     assert.deepEqual([await receiver.contactList(), (await receiver.pokeList()).contacts], [[], []], "receiving a poke, and listing it, holds nothing");
@@ -124,7 +124,7 @@ for (const place of ["open", "scope", "door"]) {
     clock.pass(60);
     const answer = await receiver.pokeAnswer(postId, "Hi.");
     assert.deepEqual([answer.outcome, "contact_note" in answer, "contact" in answer], ["delivered", false, false]);
-    const theirs = { id: postId, role: "answerer", state: "open", hash_prefix: prefixOf(sender), key: sender.keys.public, w: sent.inbox, via: [], card: false, ends_in: 3540 };
+    const theirs = { id: postId, role: "answerer", state: "open", hash_prefix: prefixOf(sender), key: sender.keys.public, w: sent.inbox, lan: null, via: [], card: false, ends_in: 3540 };
     assert.deepEqual([await receiver.contactList(), (await receiver.pokeList()).contacts], [[theirs], [theirs]], "as long as the poke's inbox takes writes");
     assert.deepEqual(await sender.contactList(), [{ ...sent.contact, ends_in: 3540 }], "and the knocker's from the poke, with no answer read yet: the two end together");
     // Each was opened for the hour a thread can have: the poke's inbox with the poke, and the answer's with the answer.
@@ -133,7 +133,7 @@ for (const place of ["open", "scope", "door"]) {
 
     clock.pass(40);
     assert.deepEqual(await texts(sender), ["Hi."]);
-    const ours = { id: postId, role: "knocker", state: "open", hash_prefix: prefixOf(receiver), key: receiver.keys.public, w: answer.reply_to, via: [], card: false, ends_in: 3500 };
+    const ours = { id: postId, role: "knocker", state: "open", hash_prefix: prefixOf(receiver), key: receiver.keys.public, w: answer.reply_to, lan: null, via: [], card: false, ends_in: 3500 };
     assert.deepEqual(await sender.contactList(), [ours]);
     const [said, ...more] = await notes(sender, "contact_open");
     assert.deepEqual([more, said.channel], [[], "contact " + postId]);
@@ -258,7 +258,7 @@ test("a poke sent with a card goes through its door, and only the key on it is t
   const postId = sent.post.id;
   const prefix = prefixOf(receiver);
   assert.deepEqual(sent.poke, { card: { address: made.address, key: receiver.keys.public, hash_prefix: prefix, name: "stue-tv", via: [] }, note: NOTE });
-  assert.deepEqual(sent.contact, { id: postId, role: "knocker", state: "waiting", hash_prefix: prefix, key: receiver.keys.public, w: null, via: [], card: true, ends_in: 3600 });
+  assert.deepEqual(sent.contact, { id: postId, role: "knocker", state: "waiting", hash_prefix: prefix, key: receiver.keys.public, w: null, lan: null, via: [], card: true, ends_in: 3600 });
   const [post, ...others] = [...fake.posts.values()];
   assert.deepEqual([others, post.scope, post.tags, post.kind, post.text], [[], made.address, ["poke." + prefix], "need", "From the card."]);
   assert.deepEqual(sender.scopeList().map((one) => one.name), [], "the scope on a card is posted to and never held");

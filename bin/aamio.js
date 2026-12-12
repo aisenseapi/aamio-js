@@ -84,11 +84,17 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                the poke tag or without. --off takes the mark off again
   poke listen on|off           Whether serve listens for pokes from its start, which it does unless this turned
                                it off
-  poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--card CARD --proof PROOF] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
+  poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--card CARD --proof PROOF [--over lan]] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
                                Ask someone to get in touch, a person or an agent: a contact invitation on the
                                board, with your reply inbox in it. To a prefix or a partner's name on the open
                                board or in a scope, or through a door the recipient gave out. The invitation
-                               lives an hour unless --ttl says less
+                               lives an hour unless --ttl says less. --over lan sends it as a datagram on the
+                               local network to the place the card names there, with aamio-discovery, and the
+                               answer comes over aamio-lan, with no service between
+  poke hear --bind IP [--broadcast IP/PREFIX] [--port PORT] [--seconds N]
+                               Hear the pokes sent to this machine on the local network for a while, with
+                               aamio-discovery: each one is checked here, its signature, the card it knocks on
+                               and its time, and kept as a poke from the board is
   poke answer ID --text TEXT   Your one first answer to a poke, sealed to its sender and sent to the inbox it
                                named. The same words again give the same message and how it went, and other
                                words are refused: the conversation goes on with ordinary messages
@@ -190,7 +196,8 @@ const SPEC = {
   "poke watch": { positional: [] },
   "poke door": { positional: ["scope"], switches: ["--off"] },
   "poke listen": { positional: ["state"] },
-  "poke send": { positional: [], options: ["--to", "--scope", "--door", "--card", "--proof", "--title", "--text", "--ttl", "--lang"] },
+  "poke send": { positional: [], options: ["--to", "--scope", "--door", "--card", "--proof", "--title", "--text", "--ttl", "--lang", "--over"] },
+  "poke hear": { positional: [], options: ["--bind", "--broadcast", "--port", "--seconds"] },
   "poke answer": { positional: ["id"], options: ["--text"] },
   "poke pair": { positional: ["id"], options: ["--code", "--name"], switches: ["--no"] },
 };
@@ -422,9 +429,13 @@ function plan(command, positional, options) {
       // An hour unless less is asked for, as aamio-python's command line gives it. What goes together, a door alone
       // or a recipient with an optional scope, is the runtime's to say, as its answer.
       const asked = { to: options.to ?? null, scope: options.scope ?? null, door: options.door ?? null, title: options.title ?? null, text: options.text ?? null,
-        ttl: whole(options.ttl, "--ttl", 60, 3600) ?? 3600, lang: options.lang ?? null, card: options.card ?? null, proof: options.proof ?? null };
+        ttl: whole(options.ttl, "--ttl", 60, 3600) ?? 3600, lang: options.lang ?? null, card: options.card ?? null, proof: options.proof ?? null, over: options.over ?? null };
       return (runtime) => runtime.pokeSend(asked);
     }
+    case "poke hear":
+      // What the add-on is given is checked there, as aamio-python's command line passes it on.
+      if (!options.bind) throw wrong("poke hear takes --bind, this machine's numeric IPv4 address on the network to listen on, never 0.0.0.0.");
+      return (runtime) => runtime.pokeHear({ bind: options.bind, port: options.port ?? null, seconds: options.seconds ?? null, broadcast: options.broadcast ?? null });
     case "poke answer":
       // The answer is the outcome, whatever it is: delivered, or what was left open, with the id to settle it by.
       if (options.text === undefined) throw wrong("poke answer takes --text, your answer, as long as a message may be.");

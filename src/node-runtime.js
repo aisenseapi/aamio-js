@@ -14,6 +14,9 @@ import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as con
 import { CONTACT_TTL, CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
 import { CODE as PAIR_CODE, NUMBER_BYTES as PAIR_NUMBER_BYTES, PAIR_NOTED, PAIR_OVER, PAIR_TEXT, PAIR_TOLD, PAIR_TOLD_WAITING, isPairId, pairChosen, pairConfirm, pairDigest, pairJoin, pairMessage, pairNext, pairOf, pairOffer, pairRead, pairRefuse, pairReveal, pairSaid, pairStart, pairTake, pairTold } from "./node-pair.js";
 import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
+import * as lanKnock from "./node-knock.js";
+import { loaded as loadedAddons } from "./node-addons.js";
+import { MAX_AT_ONCE as ADDON_AT_ONCE, MAX_PER_WINDOW as ADDON_PER_WINDOW, limitsOf as addonLimits, run as runAddon } from "./node-addon-process.js";
 import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
 import { TRACE_KEEP, TRACE_KEYS, TRACE_READ_FIELDS, TRACE_RECEIVED_FIELDS, TRACE_SENT_FIELDS, isMessageHash, normalizeTraces, traceRow, traceView } from "./node-trace.js";
@@ -554,6 +557,24 @@ function runtimeError(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
 }
 
+/** How a first answer on the local network went, by its outcome, as aamio-python says it. */
+const LAN_ANSWER_NOTES = {
+  delivered: "Delivered over the local network, with the other machine's receipt, which is not the same as read. An answer comes over the local network, and read shows it.",
+  unknown: "Handed to the local network without a receipt yet, so whether it arrived is unknown; the transport tries the same bytes again while it runs. A new answer is never sealed for this poke.",
+  never_sent: "It did not go: the other machine did not answer on the local network. The same words again try once more while the poke lives; other words are refused.",
+  attempted: "This home stopped while the answer was being sent, so whether it went is unknown. It is not made again; a new answer is never sealed for this poke.",
+};
+
+/**
+ * The port pokes on the local network go to and are heard on: AAMIO_DISCOVERY_PORT, else 47475, the port aamio-discovery
+ * listens on. The card does not carry it, so both machines use the same.
+ */
+export function discoveryPort() {
+  const said = process.env.AAMIO_DISCOVERY_PORT ?? "";
+  const port = /^[0-9]{1,5}$/.test(said) ? Number(said) : 0;
+  return port >= 1 && port <= 65535 ? port : 47475;
+}
+
 /**
  * A signal for one call that ends when its time is up or when signal does, whichever comes first. opened() stops the
  * clock and leaves signal to end what is still held, as a stream after its open; done() lets go of both, so nothing
@@ -710,6 +731,11 @@ export class NodeRuntime {
     // puts in the place of the machine's.
     this.contacts = null;
     this.contactClock = null;
+    // Where each contact is reached on the local network, for the transports to read: made when the contacts are read.
+    this.lanRoutes = null;
+    // What runs a call of aamio-discovery's process, for a test to put its own in its place: (manifest, kind, name, args,
+    // options) -> the answer, as runAddon gives it.
+    this.discoveryRun = null;
     this.presenceFailed = false;
     this.presenceRetryAt = 0;
     this.closed = false;
@@ -3414,8 +3440,13 @@ export class NodeRuntime {
    * short default, since the board asks for a title and a text. Words given are kept as they are, a question or a
    * task included, and nothing is read out of them.
    */
-  async pokeSend({ to = null, scope = null, door = null, title = null, text = null, ttl = BOARD_TTL, lang = null, card = null, proof = null } = {}) {
+  async pokeSend({ to = null, scope = null, door = null, title = null, text = null, ttl = BOARD_TTL, lang = null, card = null, proof = null, over = null } = {}) {
     const given = (value) => value !== null && value !== undefined;
+    // over is lan for a poke on the local network, with no service between: sent as one signed datagram to the place on
+    // the local network the card names, by the add-on aamio-discovery, and answered over aamio-lan (step 4 of first
+    // contact). It goes with a card and its proof alone.
+    if (given(over) && over !== "lan") throw runtimeError("invalid_poke", "over is lan, for a poke sent on the local network to the place a card names there; leave it out for the board");
+    if (given(over) && !given(card)) throw runtimeError("invalid_poke", "a poke goes over the local network only to the place a signed card names there: give card and proof with it");
     let partner = null;
     let prefix = null;
     let tags;
@@ -3446,6 +3477,7 @@ export class NodeRuntime {
     for (const [name, value] of Object.entries(words)) {
       if (typeof value !== "string" || !value.trim()) throw runtimeError("invalid_poke", `the ${name} of a poke is text; leave it out for the default`);
     }
+    if (over === "lan") return this.pokeOverLan(knock, card, words.title, words.text, ttl);
     // What boardPost would refuse before its inbox, refused here before this one, so a poke that cannot go costs nothing.
     if (place !== null && place !== undefined) this.scopeNamed(place);
     // A poke has an inbox of its own, opened now for the hour the service gives a thread, whatever this home holds: the
@@ -3480,6 +3512,337 @@ export class NodeRuntime {
     return posted;
   }
 
+  // ------------------------------------------------------------------------------------------- the local network --
+  //
+  // A poke with no service between (step 4 of first contact): signed here as a knock (node-knock.js), sent and heard by
+  // the add-on aamio-discovery, which carries text and holds no key, and answered over aamio-lan, which knows a contact's
+  // key while the contact lives. Nothing an add-on answers changes this home by itself: poke hear takes in only what it
+  // checked here. The same as aamio-python's.
+
+  /** The add-on aamio-discovery, as enabled here, or why a poke on the local network cannot go. */
+  async discoveryAddon() {
+    const found = (await loadedAddons(this.home)).find((one) => one?.NAME === "discovery");
+    if (found === undefined) {
+      throw runtimeError("discovery_not_enabled", "a poke on the local network is sent and heard by the add-on aamio-discovery, and it is not enabled here, so nothing was sent. "
+        + "npm install aamio-discovery, then aamio addon enable discovery");
+    }
+    return found;
+  }
+
+  /** Where this home's transport on the local network is reached, lan:IP:PORT, as it says it itself: the place a poke on the local network gives for its answer. */
+  async lanReachHere() {
+    let said = [];
+    try {
+      said = await this.transportService().hereForAddons();
+    } catch (error) {
+      this.log?.(`transports: where they are reached could not be read: ${error?.message ?? error}`);
+    }
+    for (const item of said) {
+      if (!isObject(item) || item.medium !== "lan") continue;
+      for (const address of item.here ?? []) if (lanKnock.reachOf(address) !== null) return address;
+    }
+    throw runtimeError("lan_not_here", "this home has no transport on the local network that says where it is reached, so an answer to a poke there could not come, and nothing "
+      + "was sent. aamio addon enable lan, and aamio transport here lan says where it is reached");
+  }
+
+  /** One call of aamio-discovery's process: its result, or the reason it gave as an error with that code. */
+  async discoveryCall(name, args) {
+    const manifest = await this.discoveryAddon();
+    // Held to the same few calls at once and starts a minute as the add-on's own commands are.
+    const limits = addonLimits(manifest.NAME);
+    const busy = limits.take();
+    if (busy !== null) {
+      throw runtimeError(busy, `at most ${ADDON_AT_ONCE} calls of the add-on ${manifest.NAME} run at once and ${ADDON_PER_WINDOW} start per minute here, so nothing was done. Try again shortly`,
+        { nothing_went: true });
+    }
+    let said;
+    try {
+      said = await (this.discoveryRun ?? runAddon)(manifest, "command", name, args, { stderr: (text) => this.log?.(`discovery: ${String(text).trim()}`) });
+    } finally {
+      limits.giveBack();
+    }
+    const result = isObject(said.result) ? said.result : {};
+    if (![0, 3].includes(said.exit_code) || ["invalid", "unreachable"].includes(result.status)) {
+      // Sure only where the add-on said it itself: it turned the call down before anything went, or no datagram left this
+      // machine. A process that stopped or answered nothing readable may have sent.
+      const nothingWent = result.status === "invalid" || (result.status === "unreachable" && result.reason === "not_sent" && result.datagrams === 0);
+      throw runtimeError(typeof result.reason === "string" ? result.reason : "discovery_failed", `aamio-discovery did not ${name}: ${result.fix ?? said.raw ?? JSON.stringify(said)}`,
+        { nothing_went: nothingWent });
+    }
+    return result;
+  }
+
+  /**
+   * A poke as one signed datagram on the local network, to the place the card names there, and the contact of the one
+   * who knocks held from before it goes, with the key and the place on the card.
+   */
+  async pokeOverLan(knock, card, title, text, ttl) {
+    const target = (knock.via ?? []).find((entry) => lanKnock.reachOf(entry) !== null) ?? null;
+    if (target === null) {
+      throw runtimeError("card_not_on_lan", "the card names no place on the local network, so a poke cannot go there, and nothing was sent. Send it without --over lan, through the board");
+    }
+    // Before anything is held: the add-on that sends it, and where the answer comes to.
+    await this.discoveryAddon();
+    const reach = await this.lanReachHere();
+    const life = Math.max(lanKnock.TTL_MIN, Math.min(Math.trunc(Number(ttl)), lanKnock.TTL_MAX));
+    let data;
+    try {
+      data = lanKnock.make(this.keys, card, reach, title, text, Math.floor(this.now()), life);
+    } catch (error) {
+      if (!(error instanceof lanKnock.NotAKnock)) throw error;
+      throw runtimeError("invalid_poke", `a poke on the local network has a title of 1 to ${lanKnock.TITLE_MOST} characters and words of 1 to ${lanKnock.TEXT_MOST}, and fits in `
+        + `${lanKnock.MAX_BYTES} bytes, so nothing was sent (${error.reason})`);
+    }
+    const made = lanKnock.read(data);
+    const before = (await this.contactsHeld()).some((one) => isObject(one) && one.id === made.id && one.role === "knocker");
+    // Held before the poke goes: an answer comes over the transport only from a contact's key, and may come at once.
+    const [held, full] = await this.contactHold(made.id, "knocker", "A poke on the local network is answered over it, and only to a contact, so nothing was sent.",
+      { key: knock.key, expect: { key: knock.key }, pending_lan: target, via: knock.via, name: knock.name, card: true });
+    if (held === null) throw runtimeError("contacts_full", full);
+    let sent;
+    try {
+      // Three times, a second apart: a datagram goes without a receipt, and the one heard first is kept, the rest by id.
+      sent = await this.discoveryCall("knock", { knock: Buffer.from(data).toString("utf8"), to: target.split(":")[1], port: String(discoveryPort()), repeat: "3", interval: "1" });
+    } catch (error) {
+      // Only what surely went nowhere takes the contact out again, and only the one made here now: a knock that may have
+      // gone keeps the way its answer comes back for as long as the contact lives (a review of 12 December 2026).
+      if (error?.nothing_went === true && !before) await this.contactDrop(made.id, "knocker");
+      throw error;
+    }
+    return {
+      post: { id: made.id, over: "lan", to: sent.to ?? null, made_at: made.made_at, expire_at: made.expire_at },
+      poke: {
+        card: { address: knock.address, key: knock.key, hash_prefix: knock.hash_prefix, name: knock.name, via: knock.via }, over: "lan", reach,
+        note: "A contact invitation on the local network. Whoever made the card hears it with aamio poke hear and may answer once, over the local network; the answer "
+          + "comes to this home's transport there, and read shows it.",
+      },
+      contact: held,
+    };
+  }
+
+  /**
+   * The door a knock heard here is for, [name, address], or NotAKnock with why not: its card is one this home made, for a
+   * scope that is a door here, and the knock is good now and was made while the card was.
+   */
+  async knockDoor(made, now) {
+    let found;
+    try {
+      found = cards.read(made.card);
+    } catch {
+      throw new lanKnock.NotAKnock("not_our_card");
+    }
+    if (found.key !== this.keys.public) throw new lanKnock.NotAKnock("not_our_card");
+    const entry = this.scopes.find((one) => one.address === found.address && one.made_here === true) ?? null;
+    const doors = entry !== null ? await this.pokes.doors() : [];
+    if (entry === null || !doors.includes(entry.name)) throw new lanKnock.NotAKnock("not_a_door");
+    if (made.key === this.keys.public) throw new lanKnock.NotAKnock("own_knock");
+    if (made.expire_at <= now) throw new lanKnock.NotAKnock("knock_expired");
+    if (made.made_at > now + lanKnock.SKEW) throw new lanKnock.NotAKnock("knock_ahead");
+    if (found.expires_at !== null && made.made_at >= found.expires_at) throw new lanKnock.NotAKnock("card_expired");
+    return [entry.name, entry.address];
+  }
+
+  /**
+   * Hear the pokes sent to this home on the local network for a while, with aamio-discovery: each one checked here, its
+   * signature, the card it knocks on and its time, and kept as a poke from the board is, through the door its card is
+   * for. What is not a poke for this home is counted by why, and kept nowhere.
+   */
+  async pokeHear({ bind, port = null, seconds = null, broadcast = null } = {}) {
+    const args = { bind, port: String(port ?? discoveryPort()) };
+    if (seconds !== null && seconds !== undefined) args.seconds = String(seconds);
+    if (broadcast !== null && broadcast !== undefined) args.broadcast = String(broadcast);
+    const result = await this.discoveryCall("listen", args);
+    const now = Math.floor(this.now());
+    const knocks = Array.isArray(result.knocks) ? result.knocks : [];
+    const kept = [];
+    const refused = {};
+    for (const one of knocks) {
+      const text = isObject(one) && typeof one.knock === "string" ? one.knock : "";
+      let made;
+      let door;
+      let address;
+      try {
+        made = lanKnock.read(text);
+        [door, address] = await this.knockDoor(made, now);
+      } catch (error) {
+        if (!(error instanceof lanKnock.NotAKnock)) throw error;
+        refused[error.reason] = (refused[error.reason] ?? 0) + 1;
+        continue;
+      }
+      if (await this.pokes.takeKnock(made, door, address, now)) kept.push(made.id);
+    }
+    const shown = [];
+    for (const postId of kept) {
+      const record = await this.pokes.record(postId);
+      if (record !== null) shown.push(this.pokes.view(record));
+    }
+    const said = { heard: knocks.length, pokes: shown, refused, bound: result.bound ?? null, seconds: result.seconds ?? null };
+    if (Array.isArray(result.cards) && result.cards.length) said.cards = result.cards;
+    said.note = shown.length
+      ? `${shown.length} new poke${shown.length === 1 ? "" : "s"} kept, each checked here: its signature, the card it knocks on and its time. aamio poke show ID shows one, `
+        + "and aamio poke answer ID --text TEXT answers it once, over the local network."
+      : `No new poke for this home was heard. Whoever knocks sends to this machine's address on port ${args.port} with aamio poke send --card --over lan.`;
+    return said;
+  }
+
+  /**
+   * The mark of a first answer on the local network, written to effects.json: before the answer goes, and again with how
+   * it went. One that cannot be written stops the answer, which then never went.
+   */
+  async lanMark(action, mark) {
+    const had = Object.hasOwn(this.effects, action);
+    const before = this.effects[action];
+    this.effects[action] = { ...mark };
+    try {
+      await this.saveEffects();
+    } catch (error) {
+      if (had) this.effects[action] = before;
+      else delete this.effects[action];
+      throw runtimeError("not_saved", `effects.json could not be written (${error?.code || error?.message || error}), so the first answer was not sent: an answer whose mark is not kept could be made twice`);
+    }
+  }
+
+  /** The contact of this poke and role taken out again: made for an answer that did not go. */
+  async contactDrop(postId, role) {
+    const held = await this.contactsHeld();
+    const kept = held.filter((one) => !(isObject(one) && one.id === postId && one.role === role));
+    if (kept.length !== held.length) {
+      held.splice(0, held.length, ...kept);
+      await this.contactsWrite();
+    }
+  }
+
+  /**
+   * The one first answer to a poke heard on the local network, over aamio-lan to the place it came from, sealed by the
+   * carrier. The contact is held first, so the transport knows the key, and the mark of the one answer is written before
+   * anything is sent: the same words again give this answer, and other words are a conflict.
+   *
+   * The mark says attempted before the transport is called: once the bytes are in the carrier's outbox they go, also
+   * after a restart, so a home that stops while it sends knows only that the answer may have gone, and never makes it
+   * again. Only what the transport refused before anything went, as when the other machine does not answer on the local
+   * network, makes it never_sent: the contact is taken out again, and the same words try once more while the poke lives.
+   * The caller holds the action's turn.
+   */
+  async answerOverLan(postId, record, text, action, digest) {
+    const key = record.key;
+    const reach = lanKnock.reachOf(record.reach);
+    try {
+      this.keys.seal(key, "");
+    } catch (error) {
+      throw runtimeError("contact_not_available", `poke ${postId} carries a key that nothing can be sealed to (${error?.message ?? error}), so it cannot be answered, and nothing was sent`);
+    }
+    const service = this.transportService();
+    if ((await service.lanTransportName()) === null) {
+      throw runtimeError("lan_not_here", `poke ${postId} came on the local network, and this home has no transport there, so it cannot be answered there, and nothing was sent. aamio addon enable lan`);
+    }
+    const now = Math.floor(this.now());
+    // No longer than the one who knocked holds its contact: an hour from its knock, which is when the poke came here.
+    const left = Math.max(0, Math.floor(Number(record.came) || now) + CONTACT_TTL - now);
+    const [held, full] = await this.contactHold(postId, "answerer", "An answer on the local network goes to a contact, so nothing was sent.", { key, lan: reach, ttl: left });
+    if (held === null) throw runtimeError("contacts_full", full);
+    const mark = {
+      action_kind: "contact_reply", action_key: action, post_id: postId, message_id: null, request_text_sha256: digest, action_fingerprint: contactFingerprint(record, text),
+      contact_reply_to: null, contact_reply_expires_at: null, w: null, created_at: now, outcome: "attempted", at: now, over: "lan", reach,
+    };
+    try {
+      await this.lanMark(action, mark);
+    } catch (error) {
+      await this.contactDrop(postId, "answerer");
+      throw error;
+    }
+    const body = { post: postId, from: this.keys.hash.slice(0, 8), ...this.conversation(key), text };
+    // As a message to a partner over a transport waits: a work budget holds it, and without one it waits as long as the
+    // medium needs.
+    const budget = this.workBudget;
+    const wait = budget === undefined || budget === null ? transportTiming.waitDefault : Math.max(1, Math.min(transportTiming.waitDefault, Math.floor(budget)));
+    let result;
+    try {
+      result = await service.send(new Uint8Array(Buffer.from(key, "base64url")), new TextEncoder().encode(JSON.stringify(body)), wait, budget === undefined || budget === null);
+    } catch (error) {
+      // An error of aamio's own, with its code in lower case, is raised before the bytes are in the carrier's outbox:
+      // nothing went. Any other may have come after, and the mark stays attempted.
+      if (typeof error?.code !== "string" || !/^[a-z][a-z0-9_]*$/.test(error.code) || error.code === "runtime_closed") throw error;
+      await this.contactDrop(postId, "answerer");
+      Object.assign(mark, { outcome: "never_sent", at: Math.floor(this.now()), error: error.code });
+      try {
+        await this.lanMark(action, mark);
+      } catch (kept) {
+        // The mark stays attempted, so the answer is never made again: whether it went stays unknown.
+        this.log?.(`contacts: ${kept.message}`);
+      }
+      throw runtimeError(error.code, `${String(error.message).trimEnd()} The first answer to poke ${postId} did not go, and no contact is held for it.`);
+    }
+    Object.assign(mark, { message_id: result.mark, outcome: result.status === "confirmed" ? "delivered" : "unknown", at: Math.floor(this.now()) });
+    try {
+      await this.lanMark(action, mark);
+    } catch (kept) {
+      // It went: the mark kept says attempted, which never makes it again, and the outcome is said as it is.
+      this.log?.(`contacts: ${kept.message}`);
+    }
+    const archiveError = await this.archiveSafely("board", { kind: "answered", at: this.now(), post: postId, over: "lan", reach, status: result.status, message_id: result.mark,
+      outcome: mark.outcome, body, contact: action }, `the answer ${result.mark}`);
+    const answer = this.contactOutcome(mark, false);
+    if (archiveError !== null) answer.archive_error = archiveError;
+    return answer;
+  }
+
+  /**
+   * Where a contact is reached on the local network, lan:IP:PORT, or null: where the two met there, or, while a poke sent
+   * there waits for its answer, where it went. Never what a card only said of its owner: a card used on the board opens no
+   * way in on the local network (a review of 12 December 2026).
+   */
+  static lanRouteOf(record) {
+    if (!isObject(record)) return null;
+    const met = lanKnock.reachOf(record.lan);
+    if (met !== null) return met;
+    if (record.role === "knocker" && contactReplyAddress(record.w) === null) return lanKnock.reachOf(record.pending_lan);
+    return null;
+  }
+
+  lanRoutesFrom(records) {
+    const routes = new Map();
+    for (const record of records ?? []) {
+      const key = isObject(record) ? record.key : null;
+      const address = NodeRuntime.lanRouteOf(record);
+      // A copy of the record, so its time is told again each time the route is asked for.
+      if (typeof key === "string" && isKey(key) && address !== null && key !== this.keys.public) routes.set(key, { address, record: { ...record } });
+    }
+    return routes;
+  }
+
+  /** Where each contact is reached on the local network, as the transport that carries lan takes it: kept beside the contacts. */
+  lanRoutesHeld() {
+    this.lanRoutes = this.lanRoutesFrom(this.contacts);
+  }
+
+  /**
+   * key -> where a live contact is reached on the local network, lan:IP:PORT: what the contacts last held said, and each
+   * only while its contact has time left, told now. Never a partner's binding: what a contact is reached by ends with it,
+   * and nothing of it is written for the transports (step 4 of first contact).
+   *
+   * Asked before this process has read its contacts, it reads contacts.json as it is, and writes nothing: a home started
+   * again before the answer to its poke came knew none of them, and the transport turned the answer away (a review of 12
+   * December 2026).
+   */
+  lanRoutesNow() {
+    if (this.lanRoutes === null) {
+      let listed = [];
+      try {
+        const text = readFileSync(join(this.home, "contacts.json"), "utf8");
+        // One byte order mark at the start is not the file's, as loadJson reads it.
+        const kept = JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+        if (isObject(kept) && Array.isArray(kept.contacts)) listed = kept.contacts;
+      } catch {
+        listed = [];
+      }
+      this.lanRoutes = this.lanRoutesFrom(listed);
+    }
+    const [wall, steady, boot] = this.clocks();
+    const out = {};
+    for (const [key, one] of this.lanRoutes) if (contactLeft(one.record, wall, steady, boot) > 0) out[key] = one.address;
+    return out;
+  }
+
   // ------------------------------------------------------------------------------------------------ contacts --
   //
   // Two keys that have knocked and answered, and how they reach each other, for at most an hour: node-contact.js says
@@ -3504,6 +3867,7 @@ export class NodeRuntime {
         kept = null;
       }
       this.contacts = isObject(kept) && Array.isArray(kept.contacts) ? [...kept.contacts] : [];
+      this.lanRoutesHeld();
     }
     const [wall, steady, boot] = this.clocks();
     const live = this.contacts.filter((one) => contactLeft(one, wall, steady, boot) > 0);
@@ -3519,6 +3883,7 @@ export class NodeRuntime {
   /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
   async contactsKeep() {
     await this.saveJson("contacts.json", { version: 1, contacts: this.contacts });
+    this.lanRoutesHeld();
   }
 
   /** The ids of the live contacts of this home, for what is kept while they live; none where they cannot be read. */
@@ -3535,6 +3900,7 @@ export class NodeRuntime {
    * never the poke or the answer that made them.
    */
   async contactsWrite() {
+    this.lanRoutesHeld();
     try {
       await this.saveJson("contacts.json", { version: 1, contacts: this.contacts });
     } catch (error) {
@@ -3610,20 +3976,25 @@ export class NodeRuntime {
       return;
     }
     const w = contactReplyAddress(entry.body.reply_to);
-    if (record.key === entry.from_key && (record.w !== null || w === null)) return;
-    const [hadKey, hadW] = [record.key, record.w];
+    // An answer over the transport that carries lan, to a poke sent on the local network: the place it went is where the
+    // contact is reached from now on, as a reply address is over the service.
+    const lan = entry.mark !== null && entry.mark !== undefined ? lanKnock.reachOf(record.pending_lan) : null;
+    if (record.key === entry.from_key && (record.w !== null || w === null) && ((record.lan ?? null) !== null || lan === null)) return;
+    const had = { key: record.key, w: record.w, lan: record.lan ?? null, pending_lan: record.pending_lan ?? null };
     record.key = entry.from_key;
     if (record.w === null && w !== null) record.w = w;
+    if ((record.lan ?? null) === null && lan !== null) [record.lan, record.pending_lan] = [lan, null];
     try {
       await this.contactsKeep();
     } catch (error) {
-      [record.key, record.w] = [hadKey, hadW];
+      Object.assign(record, had);
       if (error?.code === "runtime_closed") throw error;
       throw new ContactsNotKept(error);
     }
     const [wall, steady, boot] = this.clocks();
     const shown = contactSummary(record, contactLeft(record, wall, steady, boot));
-    this.note("contact " + postId, "contact_open", `Poke ${postId} was answered by the key with prefix ${shown.hash_prefix}${record.card === true ? ", the key its card named" : ""}. You are in contact for ${shown.ends_in} more seconds${shown.w ? `, at the reply address ${shown.w}` : ""}.`, channel.w);
+    const where = shown.w ? `, at the reply address ${shown.w}` : shown.lan ? `, on the local network at ${shown.lan}` : "";
+    this.note("contact " + postId, "contact_open", `Poke ${postId} was answered by the key with prefix ${shown.hash_prefix}${record.card === true ? ", the key its card named" : ""}. You are in contact for ${shown.ends_in} more seconds${where}.`, channel.w);
   }
 
   /**
@@ -4315,10 +4686,19 @@ export class NodeRuntime {
         if (earlier.request_text_sha256 !== digest) {
           throw runtimeError("contact_conflict", `poke ${postId} has its first answer already, message ${earlier.id ?? earlier.message_id}, with other words, so nothing more was sent. Go on with an ordinary message to the reply address that answer gave`);
         }
+        if (earlier.over === "lan" && earlier.outcome === "never_sent") {
+          // Nothing went on the local network: the same words try once more while the poke lives.
+          const again = await this.pokes.record(postId);
+          if (again !== null && lanKnock.reachOf(again.reach) !== null) return { answer: await this.answerOverLan(postId, again, text, action, digest) };
+        }
         return { answer: this.contactOutcome(earlier, true) };
       }
       let record = await this.pokes.record(postId);
       let trouble = null;
+      if (record !== null && contactReplyAddress(record.w) === null && lanKnock.reachOf(record.reach) !== null) {
+        // Heard on the local network: answered there, over aamio-lan, and never through the board.
+        return { answer: await this.answerOverLan(postId, record, text, action, digest) };
+      }
       if (record !== null && contactReplyAddress(record.w) === null) {
         // A poke an earlier version kept has no reply address, and gets it when the board is read again from 0, once
         // after the upgrade: an answer asked for first reads it too.
@@ -4433,6 +4813,13 @@ export class NodeRuntime {
     const answer = { post_id: entry.post_id ?? null, action_id: entry.action_key ?? null, message_id: messageId, outcome, reply_to: entry.contact_reply_to ?? null, reused };
     // How long the conversation can go on at reply_to before a new address is needed.
     if (entry.contact_reply_expires_at) answer.reply_to_expires_at = entry.contact_reply_expires_at;
+    if (entry.over === "lan") {
+      // A first answer on the local network: its mark is all there is, and the carrier kept its bytes.
+      answer.over = "lan";
+      answer.reach = entry.reach ?? null;
+      answer.note = LAN_ANSWER_NOTES[outcome] ?? "";
+      return answer;
+    }
     if (!held && ["unknown", "attempted", "never_sent"].includes(outcome)) {
       // A mark: its entry was forgotten, so outbox retry has nothing to send again.
       answer.note = `Its entry was forgotten with aamio outbox forget, so it is not sent again${outcome === "never_sent" ? "" : ", and whether it arrived is unknown"}; a new answer is never sealed for this poke.`;
@@ -5348,17 +5735,34 @@ export class NodeRuntime {
     }
   }
 
-  /** What may be handed over: a message from a key that has left the address book is not, and that is said. */
+  /**
+   * What may be handed over: a message from a key that has left the address book is not, and that is said. One from a
+   * live contact on the local network is, and opens the contact or moves its pairing as one over the service does; one
+   * whose contact could not be written down waits for the next read.
+   */
   async #carriedReady(entries) {
     const ready = [];
     for (const entry of entries) {
-      if (this.partnerByKey(entry.from_key) === null) {
+      if (this.partnerByKey(entry.from_key) !== null) {
+        ready.push(entry);
+      } else if (Object.hasOwn(this.lanRoutesNow(), entry.from_key)) {
+        if (await this.#carriedContact(entry)) ready.push(entry);
+      } else {
         // The key of a scope in it comes out before it goes to the archive, and nothing is kept from it.
         await this.#carriedScope(entry);
         await this.#carriedWithheld(entry);
-      } else ready.push(entry);
+      }
     }
     return ready;
+  }
+
+  /**
+   * A message from a live contact that came over the transport that carries lan: looked at as one over the service is,
+   * for the contact it opens and the pairing it moves. false when contacts.json could not be written, and the message waits.
+   */
+  async #carriedContact(entry) {
+    if (!isObject(entry.body)) return true;
+    return this.contactSafely({ label: entry.channel ?? "lan", w: null }, entry);
   }
 
   async #carriedWithheld(entry) {

@@ -77,7 +77,7 @@ test("the core lists discovery from its manifest, enables it with the probe, and
   assert.equal(enabled.status, 0, enabled.stderr);
   listed = await cli(home, "addon", "list");
   const row = listed.said.addons[0];
-  assert.deepEqual([row.enabled, row.commands, row.mcp_tools], [true, ["announce", "listen"], ["aamio_addon_discovery_announce", "aamio_addon_discovery_listen"]]);
+  assert.deepEqual([row.enabled, row.commands, row.mcp_tools], [true, ["announce", "knock", "listen"], ["aamio_addon_discovery_announce", "aamio_addon_discovery_listen"]]);
 
   const quiet = await cli(home, "addon", "discovery", "listen", "--bind", "127.0.0.1", "--port", String(await freePort()), "--seconds", "1");
   assert.deepEqual([quiet.status, quiet.said?.status, quiet.said?.cards], [3, "nothing_heard", []], quiet.stderr);

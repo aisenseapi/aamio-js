@@ -434,6 +434,32 @@ export class Pokes {
     if (record !== null) this.told(record, onPoke);
   }
 
+  /**
+   * A poke heard on the local network, its signature, card and time checked by the caller (aamio poke hear): kept as one
+   * from the board is, through the door its card is for, with where its sender is reached there and no reply inbox, and
+   * told of once. true when it is one not kept before.
+   */
+  async takeKnock(read, door, address, now, onPoke = null) {
+    const record = await this.alone(async () => {
+      const state = await this.state();
+      if (Object.hasOwn(state.pokes, read.id) || read.expire_at <= now) return null;
+      state.pokes[read.id] = {
+        id: read.id, key: read.key, places: [door], origins: [{ kind: "lan", name: door, address }], w: null, reach: read.reach,
+        expire_at: read.expire_at, title: read.title, text: read.text, tags: [], came: now,
+      };
+      await this.save(state, now);
+      return state.pokes[read.id];
+    });
+    if (record === null) return false;
+    this.told(record, onPoke);
+    return true;
+  }
+
+  /** The doors of this home, as names: the scopes every need in which is a poke for it. */
+  async doors() {
+    return (await this.alone(() => this.state())).doors;
+  }
+
   /** The cursor kept. whole: the stream has handed over everything up to it, so a read from 0 is done. */
   setCursor(cursor, whole = false) {
     return this.alone(async () => {
