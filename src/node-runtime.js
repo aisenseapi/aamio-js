@@ -4024,7 +4024,15 @@ export class NodeRuntime {
       }
       if (entry.sha256 !== null) remember(channel, entry.sha256, entry.from_key);
       if (share !== null) await this.scopeShareTake(entry, share, said);
-      if (isObject(entry.body) && entry.verified && entry.from_key) await this.contactAnswerCame(channel, entry);
+      if (isObject(entry.body) && entry.verified && entry.from_key) {
+        // A read never fails because a contact could not be looked at: whatever goes wrong there costs the contact,
+        // never the message, which is handed over as it is, and it is said in attention.
+        try {
+          await this.contactAnswerCame(channel, entry);
+        } catch (error) {
+          this.note("contacts", "contact_failed", `The contacts of this home could not be looked at for message ${entry.seq} on ${channel.label} (${error?.name ?? "Error"}). The message is handed over as it is, and no contact was opened by it.`, channel.w);
+        }
+      }
       for (const planned of bindings) {
         if (planned.conflict === null) {
           this.state.peers[planned.address] = entry.from_key;

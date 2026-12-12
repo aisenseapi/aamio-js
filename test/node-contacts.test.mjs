@@ -438,3 +438,29 @@ test("contacts.json that cannot be written costs no poke and no answer", async (
   const [said] = await notes(two.sender, "not_saved");
   assert.ok(said.channel === "contacts" && said.what.startsWith("contacts.json could not be written ("), said.what);
 });
+
+test("a contact just made has its whole hour, whatever the steady clock reads", async (t) => {
+  // A machine's steady clock reads no whole thousandths of a second. Kept rounded, the record was ahead of the clock
+  // half of the time, and the contact that had just been made had no time left.
+  const two = await pair(t);
+  two.clock.steady = 439304.19961;
+  const [postId, sent] = await two.invited();
+  assert.deepEqual([sent.contact.ends_in, (await two.sender.contactList()).map((one) => one.ends_in)], [3600, [3600]]);
+  assert.equal((await onDisk(join(two.root, "sender"))).contacts[0].steady, 439304.19961);
+  assert.ok(!("contact_note" in (await two.receiver.pokeAnswer(postId, "Hi."))));
+  assert.deepEqual([(await two.receiver.contactList()).map((one) => one.ends_in), (await onDisk(join(two.root, "receiver"))).contacts[0].steady], [[3600], 439304.19961]);
+});
+
+test("a read never fails because a contact could not be looked at", async (t) => {
+  // Whatever goes wrong where the contacts are kept costs the contact, never the message.
+  const two = await pair(t);
+  const { sender, receiver, clock } = two;
+  const [postId, sent] = await two.invited();
+  await receiver.pokeAnswer(postId, "Hi.");
+  sender.contactClock = () => { throw new RangeError("the clock could not be read"); };
+  assert.deepEqual(await texts(sender), ["Hi."], "the message is handed over all the same");
+  const [said, ...more] = await notes(sender, "contact_failed");
+  assert.deepEqual([more, said.channel, said.what], [[], "contacts", "The contacts of this home could not be looked at for message 1 on board (RangeError). The message is handed over as it is, and no contact was opened by it."]);
+  clock.hold(sender);
+  assert.deepEqual(await sender.contactList(), [sent.contact], "and the contact is as it was, still waiting");
+});

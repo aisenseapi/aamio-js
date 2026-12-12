@@ -226,7 +226,10 @@ const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
 export function contactRecord(postId, role, { wall, steady, boot, key = null, expect = null, w = null, via = null, name = null, card = false, ttl = CONTACT_TTL }) {
   return {
     id: postId, role, key, expect, w, via: [...(via ?? [])], name, card: Boolean(card),
-    made_at: Math.trunc(wall), steady: Math.round(steady * 1000) / 1000, boot: typeof boot === "string" && boot ? boot : null,
+    // The steady clock as it was read, to its last digit: rounded to a thousandth it was rounded up half of the time,
+    // which put the record half a millisecond ahead of the clock that made it, and a contact asked for in that instant
+    // had no time left.
+    made_at: Math.trunc(wall), steady, boot: typeof boot === "string" && boot ? boot : null,
     ttl: Math.max(1, Math.min(Math.trunc(ttl), CONTACT_TTL)),
   };
 }
