@@ -125,6 +125,24 @@ async function udpBound(port) {
   return stdout.split(/\r?\n/).some((line) => line.includes(`127.0.0.1:${port} `) || line.includes(`127.0.0.1.${port} `));
 }
 
+let seesPorts = null;
+
+/**
+ * Whether udpBound tells a port held from a free one on this system, tried once on a socket of this process's own:
+ * WSL 1 lists no socket in /proc/net/udp, and there a wait of a few seconds has to do.
+ */
+async function canSeePorts() {
+  if (seesPorts === null) {
+    const holder = createSocket("udp4");
+    await new Promise((resolve) => holder.bind(0, "127.0.0.1", resolve));
+    const port = holder.address().port;
+    const held = await udpBound(port).catch(() => false);
+    await new Promise((resolve) => holder.close(resolve));
+    seesPorts = held && !(await udpBound(port).catch(() => true));
+  }
+  return seesPorts;
+}
+
 /**
  * b hears on the poke port for seconds while act runs, once b's listening is bound. Under load the add-on's process can
  * take seconds to start, and a fixed wait of two seconds with a window of six lost the knocks when the suites of two
@@ -134,8 +152,12 @@ async function hearWhile(b, act, seconds = 12) {
   const hearing = b.pokeHear({ bind: "127.0.0.1", seconds });
   let settled = false;
   hearing.then(() => (settled = true), () => (settled = true));
-  const until = Date.now() + 60000;
-  while (!settled && Date.now() < until && !(await udpBound(discoveryPort()))) await sleep(50);
+  if (await canSeePorts()) {
+    const until = Date.now() + 60000;
+    while (!settled && Date.now() < until && !(await udpBound(discoveryPort()))) await sleep(50);
+  } else {
+    await sleep(3000);
+  }
   const done = await act();
   return [await hearing, done];
 }
