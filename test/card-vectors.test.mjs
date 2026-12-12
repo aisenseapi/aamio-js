@@ -14,11 +14,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import * as discoveryCard from "../addons/discovery/src/card.js";
 import * as earshotCard from "../addons/earshot/src/card.js";
 import * as qrcastCard from "../addons/qrcast/src/card.js";
 
 const VECTORS = JSON.parse(readFileSync(new URL("./card_vectors.json", import.meta.url), "utf8"));
-const CARDS = { earshot: earshotCard, qrcast: qrcastCard };
+// A card heard on the local network is the same card as well (aamio-discovery, from 0.4.0).
+const CARDS = { discovery: discoveryCard, earshot: earshotCard, qrcast: qrcastCard };
 const PROOF = VECTORS.proof;
 // The reference beside this repository, when it is there: the file is copied from it as it is.
 const REFERENCE = new URL("../../aamio-python/tests/card_vectors.json", import.meta.url);

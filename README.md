@@ -304,8 +304,9 @@ caller, a model over MCP among them, can have the key sign another address or
 route. Only a scope made here is signed: `scope new` writes `made_here` in
 `scopes.json`, and a scope added from elsewhere, or made before this version,
 is refused with `scope_not_made_here`. `aamio addon qrcast show-signed CARD
-PROOF` shows the two, and `aamio addon earshot broadcast-signed CARD PROOF`
-plays them. A reader that checks sees that whoever holds this key made the
+PROOF` shows the two, `aamio addon earshot broadcast-signed CARD PROOF`
+plays them, and `aamio addon discovery announce CARD PROOF` sends them on the
+local network, from aamio-discovery 0.4.0. A reader that checks sees that whoever holds this key made the
 card, not whose key it is: the address book or Domain Keys says that. Anyone
 can show a copy of a signed card until it ends.
 

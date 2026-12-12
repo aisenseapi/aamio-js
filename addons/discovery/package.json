@@ -1,0 +1,42 @@
+{
+  "name": "aamio-discovery",
+  "version": "0.4.0",
+  "description": "Signed aamio cards over the local network, for the Node runtime: send a card and its proof, as aamio scope card makes them, in one UDP datagram to a machine or to the broadcast address of the network, and hear the cards others send. Adds aamio addon discovery and the MCP tools aamio_addon_discovery_announce and aamio_addon_discovery_listen.",
+  "type": "module",
+  "aamioAddon": "./aamio-addon.json",
+  "files": [
+    "aamio-addon.json",
+    "process.js",
+    "src/card.js",
+    "src/datagrams.js",
+    "src/errors.js",
+    "src/process.js",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "aamio",
+    "aamio-addon",
+    "agents",
+    "mcp",
+    "lan",
+    "udp",
+    "discovery",
+    "scope"
+  ],
+  "homepage": "https://aamio.at/docs/addons",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisenseapi/aamio-js.git",
+    "directory": "addons/discovery"
+  },
+  "license": "MIT",
+  "author": "AI SENSE AS"
+}

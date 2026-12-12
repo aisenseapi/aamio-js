@@ -64,6 +64,10 @@ not what moved in the source.
   signed card, where only the key that made the card is the contact. A card without its proof, one that does not fit
   it and one that has ended post nothing. The runtime reads and checks a card by the rules aamio-earshot and
   aamio-qrcast read one by, held to the same vectors.
+- A new add-on, aamio-discovery 0.4.0, carries a signed card over the local network, as aamio-python's does:
+  `aamio addon discovery announce CARD PROOF` sends a card and its proof in one UDP datagram to a machine or to the
+  broadcast address of the network, and `aamio addon discovery listen` hears the cards others send, held to the same
+  card vectors as aamio-earshot and aamio-qrcast. See `addons/discovery/README.md`.
 - Pokes, in the local runtime, as aamio-python has them: a contact invitation on the board, a need tagged
   `poke.<the recipient's hash prefix>` or any need in a scope marked as a door. On the command line `poke send`,
   `poke list`, `poke show`, `poke answer`, `poke watch`, `poke door` and `poke listen`, and over MCP `aamio_pokes`,
