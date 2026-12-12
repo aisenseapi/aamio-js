@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createSocket } from "node:dgram";
 import { tmpdir } from "node:os";
 import { delimiter, join, dirname } from "node:path";
@@ -270,10 +270,16 @@ for (const [mode, medium, label] of [["readable", {}, "clean"], ["readable", POO
     try {
       for (const [own, peer] of [[portA, portB], [portB, portA]]) {
         const env = { ...environment([], baseEnv), PYTHONPATH: join(pythonRepo, "addons", "sim-radio", "src"), AAMIO_SIM_PORT: String(own), AAMIO_SIM_PEERS: String(peer), ...medium };
-        // A whole suite starts many processes at once, and a radio may then need longer than ten seconds to describe itself.
-        const radio = new TransportProcess("sim-radio", "0.1.0", [...python, "-u", "-m", "aamio_sim_radio.transport"], tmpdir(), env, { describeSeconds: 30 });
-        await radio.start("0.0.0-test", "node", tmpdir());
+        // A folder of its own, as a home gives each transport. Started with -m, Python puts the folder it starts in first
+        // where it looks for modules, and the system's temporary folder holds a hundred thousand names that other
+        // processes change all the time: each import read it again, and the radio needed more than ten seconds, and
+        // more than thirty under load, to describe itself. A random.py left there would also have been run.
+        const folder = join(root, `radio-${own}`);
+        mkdirSync(folder, { recursive: true });
+        const radio = new TransportProcess("sim-radio", "0.1.0", [...python, "-u", "-m", "aamio_sim_radio.transport"], folder, env);
+        // Stopped below also when its start fails: its process would go on in the folder that is taken away.
         radios.push(radio);
+        await radio.start("0.0.0-test", "node", folder);
       }
       const p = profile({ mode });
       const atA = new Carrier(new CarryState(A, join(root, "a", "carry.json")), radios[0], p, [B.publicRaw], { retrySeconds: 1, askRetrySeconds: 3 });
