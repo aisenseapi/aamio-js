@@ -254,7 +254,7 @@ test("a poke is sent to a prefix or a partner's name, on the open board or in a 
   const list = await a.pokeList();
   assert.equal(list.count, 3, "the three on the open board are pokes for a, and the one in a scope a does not read is not seen");
   const full = await a.pokeShow(named.post.id);
-  assert.deepEqual([full.title, full.text, full.contact.reply.w], ["Lunch?", "Are you free at noon?", b.channel("board").w]);
+  assert.deepEqual([full.title, full.text, full.contact.reply.w], ["Lunch?", "Are you free at noon?", named.inbox], "the inbox of its own poke");
 });
 
 test("a poke goes through a door with no tag and no recipient named", async (t) => {
@@ -302,5 +302,7 @@ test("a poke that names nobody, two ways at once or no words posts nothing and s
   assert.equal(fake.posts.size, 0, "nothing was posted");
   assert.equal(b.channel("board") ?? null, null, "and no inbox was opened for a poke that was refused");
   await assert.rejects(() => b.pokeSend({ to: prefix, scope: "nowhere" }), (error) => error.code === "unknown_scope");
+  await assert.rejects(() => b.pokeSend({ door: "nowhere" }), (error) => error.code === "unknown_scope");
+  assert.equal(b.channel("board") ?? null, null, "nor for a scope or a door that is not here");
   assert.deepEqual((await b.pokeSend({ to: "00000000" })).poke, { to: "00000000", note: NOTE }, "a prefix nobody here is known by is poked all the same");
 });

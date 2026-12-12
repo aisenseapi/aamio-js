@@ -97,6 +97,8 @@ export interface Thread {
   id: string;
   w: string;
   expireAt?: number;
+  /** When the service opened the thread, on its own clock, as open() was told it: expireAt less createdAt is its life. */
+  createdAt?: number;
   /**
    * The instance the service named the thread by, kept by open() and by listen(). A thread opened again at
    * this address has another one, and listen() reads it from the start and says so once, as a reset; so does

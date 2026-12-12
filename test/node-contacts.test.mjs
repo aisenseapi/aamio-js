@@ -26,8 +26,8 @@ const NOTE = "A contact invitation. An answer comes to your board inbox, which r
 
 /** The three clocks a contact is held to, in the test's hands: the calendar clock, the steady clock and the name of this start of the machine. */
 class Clock {
-  constructor(boot = "boot-1") {
-    Object.assign(this, { wall: 1797000000, steady: 5000, boot });
+  constructor(boot = "boot-1", fake = null) {
+    Object.assign(this, { wall: 1797000000, steady: 5000, boot, fake, passed: 0 });
   }
 
   hold(runtime) {
@@ -38,6 +38,13 @@ class Clock {
   pass(seconds) {
     this.wall += seconds;
     this.steady += seconds;
+    // And the fake service's clock with them, which the runtime reads its calendar from, in whole seconds as the service
+    // counts them: what the service says an address has left moves as the test's time does.
+    if (this.fake !== null) {
+      const before = Math.floor(this.passed);
+      this.passed += seconds;
+      this.fake.time += Math.floor(this.passed) - before;
+    }
   }
 }
 
@@ -57,7 +64,7 @@ const refusal = async (act) => {
 /** Two homes, a sender and a receiver, with the clocks in the test's hands, and where the poke goes. */
 async function pair(t, place = "open", { boot = "boot-1", partners = false } = {}) {
   const fake = new FakeAamio();
-  const clock = new Clock(boot);
+  const clock = new Clock(boot, fake);
   const root = await mkdtemp(join(tmpdir(), "aamio-node-contacts-"));
   const opened = [];
   t.after(async () => {
@@ -117,9 +124,12 @@ for (const place of ["open", "scope", "door"]) {
     clock.pass(60);
     const answer = await receiver.pokeAnswer(postId, "Hi.");
     assert.deepEqual([answer.outcome, "contact_note" in answer, "contact" in answer], ["delivered", false, false]);
-    const theirs = { id: postId, role: "answerer", state: "open", hash_prefix: prefixOf(sender), key: sender.keys.public, w: sent.inbox, via: [], card: false, ends_in: 3600 };
-    assert.deepEqual([await receiver.contactList(), (await receiver.pokeList()).contacts], [[theirs], [theirs]], "its hour is counted from the answer");
-    assert.deepEqual(await sender.contactList(), [{ ...sent.contact, ends_in: 3540 }], "and the knocker's from the poke, with no answer read yet");
+    const theirs = { id: postId, role: "answerer", state: "open", hash_prefix: prefixOf(sender), key: sender.keys.public, w: sent.inbox, via: [], card: false, ends_in: 3540 };
+    assert.deepEqual([await receiver.contactList(), (await receiver.pokeList()).contacts], [[theirs], [theirs]], "as long as the poke's inbox takes writes");
+    assert.deepEqual(await sender.contactList(), [{ ...sent.contact, ends_in: 3540 }], "and the knocker's from the poke, with no answer read yet: the two end together");
+    // Each was opened for the hour a thread can have: the poke's inbox with the poke, and the answer's with the answer.
+    const [poked, replied] = [two.fake.threads.get(sent.inbox), two.fake.threads.get(answer.reply_to)];
+    assert.deepEqual([poked.expire_at - poked.created_at, replied.expire_at - two.fake.time], [3600, 3600]);
 
     clock.pass(40);
     assert.deepEqual(await texts(sender), ["Hi."]);
@@ -139,10 +149,10 @@ for (const place of ["open", "scope", "door"]) {
     assert.deepEqual(await again.contactList(), [{ ...ours, ends_in: 3400 }], "and the next process holds it as it was opened");
 
     // Written down in each home, in the fields and the order every runtime writes them. And no partner came of it.
-    for (const [name, role] of [["sender", "knocker"], ["receiver", "answerer"]]) {
+    for (const [name, role, ttl] of [["sender", "knocker", 3600], ["receiver", "answerer", 3540]]) {
       const file = await onDisk(join(root, name));
       assert.deepEqual([Object.keys(file), file.version, file.contacts.map((one) => Object.keys(one))], [["version", "contacts"], 1, [CONTACT_FIELDS]]);
-      assert.deepEqual([file.contacts[0].id, file.contacts[0].role, file.contacts[0].boot, file.contacts[0].ttl], [postId, role, "boot-1", 3600]);
+      assert.deepEqual([file.contacts[0].id, file.contacts[0].role, file.contacts[0].boot, file.contacts[0].ttl], [postId, role, "boot-1", ttl]);
       assert.deepEqual([two[name].partnerList().length, existsSync(join(root, name, "partners.json"))], [0, false]);
     }
   });
@@ -219,9 +229,9 @@ test("a home holds eight contacts, and says so when it is full", async (t) => {
   for (const postId of ids) assert.ok(!("contact_note" in (await receiver.pokeAnswer(postId, "Hi."))));
   const answer = await receiver.pokeAnswer(ninth, "Hi.");
   assert.deepEqual([answer.outcome, answer.contact_note], ["delivered", "8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact "
-    + "waits until one of them ends, the first in 3600 seconds. The answer went as before, and the conversation goes on from the reply address in it."]);
+    + "waits until one of them ends, the first in 3520 seconds. The answer went as before, and the conversation goes on from the reply address in it."]);
   assert.deepEqual((await receiver.contactList()).map((one) => one.id), ids);
-  assert.deepEqual((await sender.read()).map((entry) => entry.body.post), [...ids, ninth], "and all nine answers are read");
+  assert.deepEqual((await sender.read()).map((entry) => entry.body.post).sort(), [...ids, ninth].sort(), "and all nine answers are read, each from its poke's inbox");
 
   // A poke sent with a card is sent to be in contact: with no room for one, nothing is posted.
   await receiver.scopeNew("door");
@@ -230,10 +240,11 @@ test("a home holds eight contacts, and says so when it is full", async (t) => {
   const full = await refusal(() => sender.pokeSend({ card: card.card, proof: card.proof }));
   assert.deepEqual([full.code, full.message.includes("Nothing was posted"), fake.posts.size], ["contacts_full", true, 9]);
 
-  // When the oldest is over there is room for one.
+  // When the oldest is over there is room for one, with a card that is good then.
   clock.pass(3600 - 80);
   assert.deepEqual((await sender.contactList()).map((one) => one.id), ids.slice(1));
-  const knocked = await sender.pokeSend({ card: card.card, proof: card.proof });
+  const later = await receiver.scopeCard("door");
+  const knocked = await sender.pokeSend({ card: later.card, proof: later.proof });
   assert.deepEqual([knocked.contact.card, (await sender.contactList()).length], [true, CONTACTS_MOST]);
 });
 
@@ -358,7 +369,8 @@ test("a retry that sends a first answer makes the contact the answer would have"
   assert.deepEqual([entry.status, await receiver.contactList()], ["stopped", []], "an answer that has not left is no contact yet");
   clock.pass(120);
   assert.deepEqual((await receiver.outboxRetry(entry.id)).map((row) => row.status), ["delivered"]);
-  assert.deepEqual((await receiver.contactList()).map((one) => [one.id, one.role, one.key, one.w, one.ends_in]), [[postId, "answerer", sender.keys.public, sent.inbox, 3600]], "counted from when it left");
+  assert.deepEqual((await receiver.contactList()).map((one) => [one.id, one.role, one.key, one.w, one.ends_in]), [[postId, "answerer", sender.keys.public, sent.inbox, 3480]],
+    "made when it left, for as long as the poke's inbox takes writes then");
 });
 
 test("an answer stopped at a gate is no contact until it has left", async (t) => {
@@ -375,6 +387,88 @@ test("an answer stopped at a gate is no contact until it has left", async (t) =>
   assert.deepEqual((await receiver.contactList()).map((one) => one.id), [postId]);
 });
 
+test("a poke has an inbox of its own for the hour, whatever the home holds", async (t) => {
+  // A held board inbox with fifty minutes left was taken for the poke, and the contact outlived it by ten: every step to
+  // the knocker in those minutes was refused (a review of 12 December 2026).
+  const two = await pair(t);
+  const { fake, clock, sender, receiver } = two;
+  const held = await sender.ensureBoardInbox(3000);
+  assert.equal(held.expire_at, fake.time + 3060);
+  clock.pass(60);
+  const [, sent] = await two.invited();
+  assert.ok(sent.inbox !== held.w);
+  assert.deepEqual([fake.threads.get(sent.inbox).expire_at, sent.contact.ends_in], [fake.time + 3600, 3600]);
+  assert.deepEqual([sender.channel("board").w, held.label.startsWith("board-")], [sent.inbox, true], "the one held before is read until it ends");
+  // And a second poke has one of its own as well.
+  clock.pass(10);
+  const other = await sender.pokeSend({ to: prefixOf(receiver), text: "And one more." });
+  assert.ok(![held.w, sent.inbox].includes(other.inbox));
+  assert.equal(other.contact.ends_in, 3600);
+});
+
+test("whoever answers late is in contact only as long as the poke's inbox takes writes", async (t) => {
+  // Answered after 25 minutes, the contact of the one who answered had an hour from the answer, and its steps to the
+  // knocker were refused once the poke's inbox ended, half an hour before the contact did. And an inbox the answerer
+  // held was given as the reply address, which could end before the knocker's contact.
+  const two = await pair(t);
+  const { fake, clock, sender, receiver } = two;
+  const held = await receiver.ensureBoardInbox(3000);
+  const [postId, sent] = await two.invited();
+  clock.pass(1500);
+  const answer = await receiver.pokeAnswer(postId, "Hi.");
+  assert.deepEqual([answer.outcome, answer.reply_to !== held.w], ["delivered", true]);
+  const now = fake.time;
+  assert.equal(fake.threads.get(answer.reply_to).expire_at, now + 3600, "the answer's inbox is opened for the hour");
+  const [theirs] = await receiver.contactList();
+  assert.equal(theirs.ends_in, 2100);
+  assert.ok(now + theirs.ends_in <= fake.threads.get(sent.inbox).expire_at, "no longer than the poke's inbox");
+  await sender.read();
+  const [ours] = await sender.contactList();
+  assert.deepEqual([ours.state, ours.w, ours.ends_in], ["open", answer.reply_to, 2100], "and the two end together");
+  assert.ok(now + ours.ends_in <= fake.threads.get(answer.reply_to).expire_at, "no longer than the answer's inbox");
+  assert.equal(receiver.outbox[answer.message_id].w_seconds_left, 2100, "what the service said when it took the answer");
+  clock.pass(2100);
+  assert.deepEqual([await sender.contactList(), await receiver.contactList()], [[], []]);
+});
+
+test("a poke's contact lasts no longer than the inbox the service gave it", async (t) => {
+  // A service that gives a thread less than the hour asked for is believed, and the contact is counted from what it
+  // said, from before the inbox was asked for.
+  const two = await pair(t);
+  const { fake, clock, sender, receiver } = two;
+  const thread = fake.thread.bind(fake);
+  fake.thread = (w, options) => thread(w, { ...options, ttl: Math.min(options.ttl, 1800) });
+  const [, sent] = await two.invited();
+  const inbox = fake.threads.get(sent.inbox);
+  assert.deepEqual([inbox.expire_at - inbox.created_at, sent.contact.ends_in], [1800, 1800]);
+  assert.ok(sent.post.expire_at <= inbox.expire_at, "and the poke gives way to it");
+  // Time that passes while the poke is posted is time the inbox has had.
+  fake.thread = thread;
+  const post = sender.client.board.post.bind(sender.client.board);
+  sender.client.board.post = async (...asked) => {
+    clock.pass(5);
+    return post(...asked);
+  };
+  assert.equal((await sender.pokeSend({ to: prefixOf(receiver), text: "And one more." })).contact.ends_in, 3595);
+  // A poke asked to live the hour goes with the one inbox it opened.
+  sender.client.board.post = post;
+  const before = fake.threads.size;
+  const longest = await sender.pokeSend({ to: prefixOf(receiver), text: "The hour.", ttl: 3600 });
+  assert.deepEqual([fake.threads.size, longest.contact.ends_in], [before + 1, 3600]);
+});
+
+test("a poke and its answer open their own inbox also when the machine's clock is behind the service's", async (t) => {
+  // An inbox held with an hour left on the service's clock has more than an hour on a calendar clock that is behind it,
+  // and would have been taken for the poke and the answer as one that would do.
+  const two = await pair(t);
+  const { fake, sender, receiver } = two;
+  for (const runtime of [sender, receiver]) runtime.clock = () => fake.time - 10;
+  const held = [await sender.ensureBoardInbox(3540), await receiver.ensureBoardInbox(3540)];
+  const [postId, sent] = await two.invited();
+  const answer = await receiver.pokeAnswer(postId, "Hi.");
+  assert.deepEqual([answer.outcome, sent.inbox !== held[0].w, answer.reply_to !== held[1].w], ["delivered", true, true]);
+});
+
 test("an answer the inbox refused is no contact", async (t) => {
   const two = await pair(t);
   const [postId] = await two.invited();
@@ -389,10 +483,11 @@ test("an answer sent again is the same contact, and its hour does not begin agai
   const [postId] = await two.invited();
   fake.failNext("lost");
   const answer = await receiver.pokeAnswer(postId, "Hi.");
-  assert.deepEqual([answer.outcome, (await receiver.contactList()).map((one) => one.ends_in)], ["unknown", [3600]], "it may be with them, so they are in contact");
+  // With no word from the service on how long the poke's inbox has left, it has what the poke has at the least.
+  assert.deepEqual([answer.outcome, (await receiver.contactList()).map((one) => one.ends_in)], ["unknown", [1800]], "it may be with them, so they are in contact");
   clock.pass(100);
   assert.deepEqual((await receiver.outboxRetry(answer.message_id)).map((row) => row.status), ["delivered"]);
-  assert.deepEqual((await receiver.contactList()).map((one) => [one.id, one.ends_in]), [[postId, 3500]]);
+  assert.deepEqual((await receiver.contactList()).map((one) => [one.id, one.ends_in]), [[postId, 1700]]);
   assert.equal((await onDisk(join(root, "receiver"))).contacts.length, 1);
 });
 

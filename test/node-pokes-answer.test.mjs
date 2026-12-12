@@ -153,7 +153,8 @@ test("only the one that sent the invitation can open its answer, and the words a
   const [second, sentAgain] = await two.invited({ title: "Another" });
   const huge = await refusal(() => receiver.pokeAnswer(second, "x".repeat(65536)));
   assert.equal(huge.code, "too_large");
-  assert.deepEqual(bodies(fake, sentAgain.inbox).length, 1, "what an inbox takes, as every message: nothing more was sent");
+  // Each poke has an inbox of its own: the first answer is in the first one's, and the second one's has nothing.
+  assert.deepEqual([bodies(fake, sent.inbox).length, bodies(fake, sentAgain.inbox).length], [1, 0], "what an inbox takes, as every message: nothing more was sent");
   assert.equal((await receiver.pokeAnswer(second, "Shorter.")).outcome, "delivered", "a refused size sends nothing and leaves the poke open");
 });
 
@@ -295,9 +296,9 @@ test("a first answer goes again under the turn it is made under, and one forgott
   let_go();
   await held;
   assert.deepEqual([await retry, forgotten.forgotten, forgotten.outcome], [[], true, "unknown"]);
-  // Both pokes name the sender's one board inbox, which holds the answer to the first and nothing else.
-  assert.equal(sentOther.inbox, sent.inbox);
-  assert.equal(bodies(fake, sent.inbox).length, 1, "nothing was sent for an entry that was forgotten");
+  // Each poke has an inbox of its own: the first one's holds the answer to it, and the other one's nothing.
+  assert.notEqual(sentOther.inbox, sent.inbox);
+  assert.deepEqual([bodies(fake, sent.inbox).length, bodies(fake, sentOther.inbox).length], [1, 0], "nothing was sent for an entry that was forgotten");
 });
 
 test("forgetting the entry of a first answer leaves a mark, so the same answer is found and no new one is sealed", async (t) => {
@@ -648,7 +649,7 @@ test("a delivery whose record, or whose archive, could not be written is deliver
   const two = await pair(t);
   const { fake } = two;
   const [postId, sent] = await two.invited();
-  const [other] = await two.invited({ title: "Another" });
+  const [other, sentOther] = await two.invited({ title: "Another" });
   // The outbox cannot be written once the answer of the service has come.
   const real = two.receiver.saveOutbox.bind(two.receiver);
   let saves = 0;
@@ -672,7 +673,7 @@ test("a delivery whose record, or whose archive, could not be written is deliver
   const unarchived = await two.open(two.homeReceiver);
   const second = await unarchived.pokeAnswer(other, "Hi.");
   assert.deepEqual([second.outcome, second.reused, typeof second.archive_error], ["delivered", false, "string"]);
-  assert.equal(bodies(fake, sent.inbox).length, 2);
+  assert.deepEqual([bodies(fake, sent.inbox).length, bodies(fake, sentOther.inbox).length], [1, 1], "each answer in the inbox of its own poke");
 });
 
 test("a record an application keeps under the key of the action is not a first answer", async (t) => {

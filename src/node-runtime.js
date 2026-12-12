@@ -11,7 +11,7 @@ import { readKeys } from "./node-identity.js";
 import { Service as TransportService, bind as transportBind, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
 import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
-import { CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
+import { CONTACT_TTL, CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
 import { CODE as PAIR_CODE, NUMBER_BYTES as PAIR_NUMBER_BYTES, PAIR_NOTED, PAIR_OVER, PAIR_TEXT, PAIR_TOLD, PAIR_TOLD_WAITING, isPairId, pairChosen, pairConfirm, pairDigest, pairJoin, pairMessage, pairNext, pairOf, pairOffer, pairRead, pairRefuse, pairReveal, pairSaid, pairStart, pairTake, pairTold } from "./node-pair.js";
 import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
 import { replaceFile } from "./node-replace.js";
@@ -129,6 +129,8 @@ const SEND_NOT_STORED = [...SEND_DETERMINISTIC, 429];
 // stored: it can be a front door that saw nothing or the service failing after
 // it had written, and this side cannot tell which.
 const SEND_TRY_LATER = [429, 503];
+// How many seconds the service gave a board inbox opened by this process, beside the channel and never in state.json.
+const OPENED_FOR = new WeakMap();
 const HASH = /^[0-9a-f]{64}$/;
 // One message a channel handed over, as the channel remembers it: the hash of
 // its bytes and who signed them, the first 16 hex of sha256 of the key, or -
@@ -2284,6 +2286,9 @@ export class NodeRuntime {
     if (status === 201) {
       entry.status = "delivered";
       entry.seq = isObject(result) ? result.seq ?? null : null;
+      // How long the address had left when it took a first answer, on the service's own clock: the contact the answer
+      // makes lasts no longer.
+      if (entry.action_kind === "contact_reply" && isObject(result) && Number.isInteger(result.expire_at) && Number.isInteger(result.at)) entry.w_seconds_left = Math.max(0, result.expire_at - result.at);
       return;
     }
     const error = isObject(result) ? result.error : String(result).slice(0, 200);
@@ -2897,10 +2902,14 @@ export class NodeRuntime {
    * sealed to this key. Reused while it lasts. One that is replaced is still
    * read until it expires, since posts out there carry its address. Used only
    * once state.json holds it, as the inbox is.
+   *
+   * With fresh, a new one is opened whatever is held, and the seconds the service gave it are kept beside it, on the
+   * service's own clock: a poke and its answer each get an inbox that lives an hour, and the contact made over it
+   * lasts no longer than it takes writes (a review of 12 December 2026).
    */
-  async ensureBoardInbox(seconds = 900) {
+  async ensureBoardInbox(seconds = 900, fresh = false) {
     const held = this.channel("board");
-    if (held && held.expire_at - this.now() > seconds && !held.gone) return held;
+    if (!fresh && held && held.expire_at - this.now() > seconds && !held.gone) return held;
     const ttl = Math.min(INBOX_TTL, Math.max(Math.floor(seconds) + 60, 900));
     let thread;
     try {
@@ -2911,6 +2920,7 @@ export class NodeRuntime {
     const label = held?.label;
     if (held) held.label = this.freeLabel(`board-${held.expire_at}`);
     const channel = { label: "board", read_key: thread.id, w: thread.w, expire_at: thread.expireAt, allow: ["*"], after: 0, created_at: null, instance: null, gone: false, muted: false, seen: [], seen_from: [] };
+    OPENED_FOR.set(channel, Number.isInteger(thread.createdAt) && Number.isInteger(thread.expireAt) ? thread.expireAt - thread.createdAt : ttl);
     this.state.channels.push(channel);
     try {
       await this.saveState();
@@ -2928,13 +2938,14 @@ export class NodeRuntime {
    * that scope's address and is unlisted: only a find with the scope's key
    * returns it. Unlisted is not private.
    */
-  async boardPost({ kind, title, text, tags = [], ttl = BOARD_TTL, lang = null, deadline = null, scope = null, scopeAddress = null } = {}) {
+  async boardPost({ kind, title, text, tags = [], ttl = BOARD_TTL, lang = null, deadline = null, scope = null, scopeAddress = null, inbox = null } = {}) {
     // Before the inbox is opened, so a name that is not here costs nothing. scopeAddress is the write address of a
-    // scope that is not held here, as a card gives it: this runtime's own callers alone pass it.
+    // scope that is not held here, as a card gives it: this runtime's own callers alone pass it, and inbox, the board
+    // inbox a poke opened for itself.
     const held = scope !== null && scope !== undefined ? this.scopeNamed(scope) : null;
     const life = Math.floor(Number(ttl) || BOARD_TTL);
     // An inbox that outlives the post by the margin the library leaves for the work and the round trip.
-    const channel = await this.ensureBoardInbox(life + BOARD_POST_MARGIN);
+    const channel = inbox ?? await this.ensureBoardInbox(life + BOARD_POST_MARGIN);
     let made;
     try {
       // The address goes inside the signed body, so nobody can post the same bytes without it.
@@ -3435,7 +3446,14 @@ export class NodeRuntime {
     for (const [name, value] of Object.entries(words)) {
       if (typeof value !== "string" || !value.trim()) throw runtimeError("invalid_poke", `the ${name} of a poke is text; leave it out for the default`);
     }
-    const posted = await this.boardPost({ kind: "need", title: words.title, text: words.text, tags, ttl, lang, scope: place, scopeAddress: knock !== null ? knock.address : null });
+    // What boardPost would refuse before its inbox, refused here before this one, so a poke that cannot go costs nothing.
+    if (place !== null && place !== undefined) this.scopeNamed(place);
+    // A poke has an inbox of its own, opened now for the hour the service gives a thread, whatever this home holds: the
+    // answer is written there, and the contact lasts as long as it takes writes. One that was held could end long before
+    // the contact did, and every step to it was refused from then on (a review of 12 December 2026).
+    const opened = this.clocks()[1];
+    const inbox = await this.ensureBoardInbox(CONTACT_TTL, true);
+    const posted = await this.boardPost({ kind: "need", title: words.title, text: words.text, tags, ttl, lang, scope: place, scopeAddress: knock !== null ? knock.address : null, inbox });
     const sent = {};
     for (const [name, value] of [["to", prefix], ["partner", partner], ["scope", given(scope) ? scope : null], ["door", given(door) ? door : null]]) if (value !== null) sent[name] = value;
     if (knock !== null) sent.card = { address: knock.address, key: knock.key, hash_prefix: knock.hash_prefix, name: knock.name, via: knock.via };
@@ -3454,7 +3472,8 @@ export class NodeRuntime {
     }
     const postId = isObject(posted.post) ? posted.post.id : null;
     if (typeof postId === "string" && postId) {
-      const [held, full] = await this.contactHold(postId, "knocker", "The poke is on the board, and its answer is read as before.", who);
+      // Counted from before the inbox was asked for, so it never ends after the inbox does.
+      const [held, full] = await this.contactHold(postId, "knocker", "The poke is on the board, and its answer is read as before.", { ...who, ttl: OPENED_FOR.get(inbox) }, opened);
       posted.contact = held;
       if (full !== null) posted.contact_note = full;
     }
@@ -3542,16 +3561,19 @@ export class NodeRuntime {
   /**
    * [the contact as it is shown, null], or [null, why none is held] when the home is full.
    *
-   * One contact for a poke and a role: asked for again it is the one there is, with the time it has left.
+   * One contact for a poke and a role: asked for again it is the one there is, with the time it has left. ttl in who
+   * is how long the address it was made over takes writes, counted from now, or from since, a reading of the steady
+   * clock before now: a contact lasts no longer, and never more than an hour.
    */
-  async contactHold(postId, role, then, who = {}) {
+  async contactHold(postId, role, then, who = {}, since = null) {
     const held = await this.contactsHeld();
     const [wall, steady, boot] = this.clocks();
     const there = held.find((one) => one.id === postId && one.role === role);
     if (there !== undefined) return [contactSummary(there, contactLeft(there, wall, steady, boot)), null];
     const full = await this.contactsFull(then);
     if (full !== null) return [null, full];
-    const record = contactRecord(postId, role, { wall, steady, boot, ...who });
+    // What has gone since, taken off: nothing at all when the two readings are the same.
+    const record = contactRecord(postId, role, { wall, steady, boot, ...who, ...(since !== null ? { ttl: who.ttl - (steady - since) } : {}) });
     held.push(record);
     await this.contactsWrite();
     return [contactSummary(record, contactLeft(record, wall, steady, boot)), null];
@@ -3564,7 +3586,12 @@ export class NodeRuntime {
   async contactAnswered(entry) {
     if (!isObject(entry) || entry.action_kind !== "contact_reply" || !["delivered", "unknown", "attempted"].includes(outboxOutcome(entry))) return [null, null];
     if (typeof entry.post_id !== "string" || !entry.post_id) return [null, null];
-    return this.contactHold(entry.post_id, "answerer", "The answer went as before, and the conversation goes on from the reply address in it.", { key: entry.to_key ?? null, w: entry.w ?? null });
+    // As long as the poke's inbox takes writes: what the service said it had left when it took the answer, or, with no
+    // word from it, what the poke had left when the answer was made, since the board keeps no post longer than the
+    // inbox behind it.
+    const left = entry.w_seconds_left;
+    return this.contactHold(entry.post_id, "answerer", "The answer went as before, and the conversation goes on from the reply address in it.",
+      { key: entry.to_key ?? null, w: entry.w ?? null, ...(Number.isInteger(left) ? { ttl: left } : {}) });
   }
 
   /**
@@ -4317,13 +4344,18 @@ export class NodeRuntime {
       // What the inbox asks of writers is read before anything is opened or kept: a requirement this client cannot
       // meet stops here, with nothing made, and the poke can be answered when it can be met.
       const advice = await this.client.planFor(w);
+      // The poke's inbox takes writes until the poke ends at the least, since the board keeps no post longer than the
+      // inbox behind it. What it has beyond that the service says when it takes the answer.
       const remaining = Math.max(0, Math.floor(Number(record.expire_at) || 0) - Math.floor(this.now()));
-      const channel = await this.ensureBoardInbox(remaining + ANSWER_MARGIN);
+      // The answer's own inbox, opened now for the hour the service gives a thread, whatever this home holds: the
+      // knocker writes to it for as long as the contact lasts, and that is never past the knocker's own inbox, which was
+      // opened before the poke (a review of 12 December 2026).
+      const channel = await this.ensureBoardInbox(CONTACT_TTL, true);
       const body = { post: postId, reply_to: channel.w, from: this.keys.hash.slice(0, 8), ...this.conversation(record.key), text };
       const envelope = this.keys.seal(record.key, JSON.stringify(body));
       const entry = await this.outboxAdd(w, record.key, envelope, body, null, {
         action_key: action, action_kind: "contact_reply", action_fingerprint: contactFingerprint(record, text), request_text_sha256: digest,
-        post_id: postId, contact_reply_to: channel.w, contact_reply_expires_at: channel.expire_at,
+        post_id: postId, contact_reply_to: channel.w, contact_reply_expires_at: channel.expire_at, w_seconds_left: remaining,
       });
       if (!(w in this.state.peers)) this.state.peers[w] = record.key;
       let sent = null;

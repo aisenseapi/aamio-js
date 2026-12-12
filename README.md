@@ -412,7 +412,11 @@ conversation goes on with ordinary messages to the reply address it gives,
 
 Whoever sends a poke holds a contact for it from then on, and whoever answers
 one holds a contact from the moment the answer has left: the other one's key
-and reply address, for at most an hour. `poke list` shows them under
+and reply address, for at most an hour. A poke opens an inbox of its own for
+the hour a thread can have, and so does an answer to one, and a contact lasts
+as long as both reply addresses take writes: the knocker's as long as the
+poke's inbox, and the contact of whoever answered as long as that inbox had
+left when the answer was taken, so the two end together. `poke list` shows them under
 `contacts`, as `aamio_pokes` does over MCP, each with `ends_in`, the seconds it
 has left, and `poke send` says the one it made in `contact`. A contact is no
 partner: it is not in the address book, and when its hour is over nothing is

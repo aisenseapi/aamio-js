@@ -147,7 +147,7 @@ export class FakeAamio {
         thread.gate = asked.gate;
       }
       if (opening === "lost") throw new TypeError("fetch failed");
-      return this.reply(201, { w, expire_at: thread.expire_at, allow: thread.allow, instance: thread.instance, ...(thread.gate ? { gate: thread.gate } : {}) });
+      return this.reply(201, { w, created_at: thread.created_at, expire_at: thread.expire_at, ttl: thread.expire_at - thread.created_at, allow: thread.allow, instance: thread.instance, ...(thread.gate ? { gate: thread.gate } : {}) });
     }
     // The gate of the thread that is there, or of a test's choosing for an address, as the service serves it.
     if (method === "GET" && parts[1] === "gate") return this.reply(200, this.gates.get(w) ?? this.threads.get(w)?.gate ?? {}, this.hosted.has(w) ? { "X-Opened-Via": "hosted" } : {});

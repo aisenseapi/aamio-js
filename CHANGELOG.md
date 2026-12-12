@@ -50,6 +50,16 @@ not what moved in the source.
   `contact`. A ninth poke or answer goes with no contact and says so. A contact is counted on the machine's steady
   clock and held to the start of the machine it was made in, it is never a partner, and when it is over it is taken
   out of `contacts.json`, the file of the home it is kept in, which the three runtimes read alike.
+- A contact lasts as long as both reply addresses take writes, and at most an hour. A poke opens an inbox of its own,
+  for the hour the service gives a thread, whatever inbox the home holds, and so does an answer to a poke. The contact
+  of whoever knocked lasts as long as the poke's inbox, and the contact of whoever answered as long as that inbox had
+  left when the service took the answer, so the two end together. An answer whose outcome is open holds a contact for
+  what the poke has left, since the board keeps no post longer than the inbox behind it. Before this, an inbox the home
+  held could go with a poke or an answer and end before the contact did, and a pairing step to it was refused from
+  then on (`unreachable`). Each poke and each answer to a poke opens one inbox more. Nothing changes on the wire.
+  As aamio-python has it.
+- `open()` gives `createdAt` beside `expireAt` when the service says when it opened the thread, on its own clock: the
+  difference is the life the thread was given.
 - `poke send --card CARD --proof PROOF`, and `card` and `proof` in `aamio_poke_send`: a poke through the door on a
   signed card, where only the key that made the card is the contact. A card without its proof, one that does not fit
   it and one that has ended post nothing. The runtime reads and checks a card by the rules aamio-earshot and

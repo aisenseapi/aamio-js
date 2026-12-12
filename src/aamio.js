@@ -1258,6 +1258,8 @@ export class Aamio {
     const body = gate ? JSON.stringify({ gate }) : undefined;
     const data = await this.request("PUT", "/" + w, { headers, body });
     const thread = { id, w, expireAt: data.expire_at, allow };
+    // When the service opened it, on its own clock: expireAt less createdAt is the life it was given.
+    if (Number.isInteger(data.created_at)) thread.createdAt = data.created_at;
     // The service names each thread by an instance of its own, and listen()
     // knows the thread by it.
     if (typeof data.instance === "string") thread.instance = data.instance;

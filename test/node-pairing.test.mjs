@@ -28,8 +28,8 @@ const NEW_NAME = "a new partner's name is 1 to 32 letters, digits, dots, dashes 
 
 /** The three clocks a contact is held to, in the test's hands: the calendar clock, the steady clock and the name of this start of the machine. */
 class Clock {
-  constructor(boot = "boot-1") {
-    Object.assign(this, { wall: 1797000000, steady: 5000, boot });
+  constructor(boot = "boot-1", fake = null) {
+    Object.assign(this, { wall: 1797000000, steady: 5000, boot, fake, passed: 0 });
   }
 
   hold(runtime) {
@@ -40,6 +40,13 @@ class Clock {
   pass(seconds) {
     this.wall += seconds;
     this.steady += seconds;
+    // And the fake service's clock with them, which the runtime reads its calendar from, in whole seconds as the service
+    // counts them: what the service says an address has left moves as the test's time does.
+    if (this.fake !== null) {
+      const before = Math.floor(this.passed);
+      this.passed += seconds;
+      this.fake.time += Math.floor(this.passed) - before;
+    }
   }
 }
 
@@ -63,7 +70,7 @@ const code = async (act) => (await refusal(act)).code;
 /** Two homes, a sender and a receiver, with the clocks in the test's hands. */
 async function pair(t) {
   const fake = new FakeAamio();
-  const clock = new Clock();
+  const clock = new Clock("boot-1", fake);
   const root = await mkdtemp(join(tmpdir(), "aamio-node-pairing-"));
   const opened = [];
   t.after(async () => {
@@ -89,12 +96,13 @@ async function pair(t) {
 }
 
 /** Two homes in contact: the sender knocked, the receiver answered, and the sender has read the answer. */
-async function inContact(t, knock = null) {
+async function inContact(t, knock = null, { answerAfter = 0 } = {}) {
   const two = await pair(t);
   const sent = await two.sender.pokeSend(knock === null ? { to: prefixOf(two.receiver) } : await knock(two));
   await two.receive();
   two.postId = sent.post.id;
   two.sent = sent;
+  if (answerAfter) two.clock.pass(answerAfter);
   two.answer = await two.receiver.pokeAnswer(two.postId, "Hi.");
   await two.sender.read();
   await two.sender.attentionTaken();
@@ -102,8 +110,8 @@ async function inContact(t, knock = null) {
 }
 
 /** Two in contact with the six digits known on both sides. */
-async function toTheCode(t, starter = "knocker") {
-  const two = await inContact(t);
+async function toTheCode(t, starter = "knocker", answerAfter = 0) {
+  const two = await inContact(t, null, { answerAfter });
   const [first, second] = starter === "knocker" ? [two.sender, two.receiver] : [two.receiver, two.sender];
   assert.equal((await first.pokePair(two.postId)).did, "asked");
   assert.deepEqual(await taken(second), ["asked"]);
@@ -473,10 +481,12 @@ test("only a sealed step from the contact's key for a live contact is taken", as
 });
 
 test("when the contact ends its pairing ends with it, and nobody is added", async (t) => {
-  const two = await toTheCode(t);
+  // Answered ten minutes after the poke: both contacts end with the poke's inbox, and the answer's inbox is read ten
+  // minutes longer, so a step can come to a home whose contact is over.
+  const two = await toTheCode(t, "knocker", 600);
   const { sender, receiver, postId, code: digits, clock } = two;
   assert.equal((await sender.pokePair(postId, { code: digits, name: "kari" })).did, "said_yes");
-  clock.pass(3600);
+  clock.pass(3000);
   assert.deepEqual(await taken(receiver), ["no_contact"], "the yes comes to a home whose contact is over");
   assert.equal(await code(() => receiver.pokePair(postId, { code: digits, name: "ola" })), "contact_not_found");
   assert.equal(await code(() => sender.pokePair(postId)), "contact_not_found");
