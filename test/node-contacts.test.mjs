@@ -415,7 +415,9 @@ test("contacts.json that cannot be read is no contacts, and stops nothing", asyn
   const two = await pair(t);
   await two.invited();
   const path = join(two.root, "sender", "contacts.json");
-  for (const broken of [Buffer.from("{not json"), Buffer.from("[1, 2]"), Buffer.from('{"version": 1, "contacts": {"a": 1}}'), Buffer.from('{"version": 1, "contacts": [7, "x", null, {"id": 5}]}'), Buffer.from([0xff, 0xfe])]) {
+  // The first is the record that is live, under a name where the list goes: the contacts are a list, or there are none.
+  const named = Buffer.from(JSON.stringify({ version: 1, contacts: { x: (await onDisk(join(two.root, "sender"))).contacts[0] } }));
+  for (const broken of [named, Buffer.from("{not json"), Buffer.from("[1, 2]"), Buffer.from('{"version": 1, "contacts": {"a": 1}}'), Buffer.from('{"version": 1, "contacts": [7, "x", null, {"id": 5}]}'), Buffer.from([0xff, 0xfe])]) {
     await two.sender.close();
     await writeFile(path, broken);
     const again = await two.restarted("sender");
