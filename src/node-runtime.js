@@ -4107,17 +4107,25 @@ export class NodeRuntime {
   }
 
   /**
-   * The outbox entry that carries the step this side sent last: by its id, or, when the id was never written back, by
-   * what it is, the same contact, the same key, the same step and the same bytes of the step. null when there is none.
+   * The outbox entry that carries the step this side sent last: a try of it that reached them, or else one whose outcome
+   * is open, the same contact, the same key, the same step and the same bytes of the step, the latest of them; else the
+   * one its id names, or, when the id was never written back, the first by what it is. null when there is none. The id
+   * is written after the send, so a stop between the two left it on an earlier try, and the step went again as new bytes
+   * after one that had reached them (a review of 12 December 2026).
    */
   pairSent(record, postId, pair) {
     const out = pair.out;
-    if ((out.id ?? null) !== null) return typeof out.id === "string" && Object.hasOwn(this.outbox, out.id) && isObject(this.outbox[out.id]) ? this.outbox[out.id] : null;
     const message = pairMessage(pair, postId);
-    if (message === null) return null;
-    const digest = pairDigest(message);
-    return Object.values(this.outbox).find((one) => isObject(one) && one.pair_id === postId && one.to_key === record.key
-      && one.pair_step === out.step && one.pair_digest === digest) ?? null;
+    const digest = message === null ? null : pairDigest(message);
+    const same = digest === null ? [] : Object.values(this.outbox).filter((one) => isObject(one) && one.pair_id === postId && one.to_key === record.key
+      && one.pair_step === out.step && one.pair_digest === digest);
+    const at = (one) => (typeof one.created_at === "number" ? one.created_at : 0);
+    const later = (one, best) => at(one) > at(best) || (at(one) === at(best) && one.id === out.id && best.id !== out.id);
+    for (const chosen of [same.filter((one) => outboxOutcome(one) === "delivered"), same.filter((one) => outboxOpen(one) || one.status === "working")]) {
+      if (chosen.length > 0) return chosen.reduce((best, one) => (later(one, best) ? one : best));
+    }
+    if ((out.id ?? null) !== null) return typeof out.id === "string" && Object.hasOwn(this.outbox, out.id) && isObject(this.outbox[out.id]) ? this.outbox[out.id] : null;
+    return same[0] ?? null;
   }
 
   /**

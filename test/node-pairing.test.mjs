@@ -1238,6 +1238,35 @@ test("the send a step was given last is the one looked at, when an earlier one n
   assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["agreed", "replay"], ["kari"], ["ola"]]);
 });
 
+test("a yes that reached them after one that never left is found when its id was not written back", async (t) => {
+  // Two stops around the yes: the first send never left, and the second reached them and the process ended before its id
+  // was written into the pairing. The pairing still named the first, and the next poke pair sent the yes a third time as
+  // a new message, which the other side took as the same yes again (a review of 12 December 2026).
+  const two = await toTheCode(t);
+  const { sender: a, receiver: b, postId, code: digits } = two;
+  await a.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual(await taken(b), ["heard_yes"]);
+  b.deliver = async () => {
+    throw new Error("the process ended here");
+  };
+  await assert.rejects(() => b.pokePair(postId, { code: digits, name: "ola" }), /the process ended here/);
+  delete b.deliver;
+  const [never] = yesOf(b);
+  const real = b.sendTo;
+  b.sendTo = async function (...given) {
+    await real.apply(this, given);
+    throw new Error("the process ended here");
+  };
+  await assert.rejects(() => b.pokePair(postId), /the process ended here/);
+  delete b.sendTo;
+  const went = yesOf(b);
+  assert.deepEqual([went.length, went[0], (await kept(b, postId)).out.id, outboxOutcome(b.outbox[went[1]])], [2, never, never, "delivered"]);
+  const c = await two.restarted("receiver");
+  const again = await c.pokePair(postId);
+  assert.deepEqual([yesOf(c), (await kept(c, postId)).out.id, again.contact.pair.state], [went, went[1], "done"]);
+  assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), c.partnerList().map((p) => p.name)], [["agreed"], ["kari"], ["ola"]]);
+});
+
 test("a step before the yes that their inbox refuses for good ends the pairing at the next poke pair", async (t) => {
   // Only a yes is finished by a read: a number their inbox will not take is found by the next poke pair, which ends the
   // pairing and sends nothing.
