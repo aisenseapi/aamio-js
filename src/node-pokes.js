@@ -236,10 +236,15 @@ export class Pokes {
     return stateOf(await this.rt.loadJson(FILE, {}, isObject));
   }
 
-  /** What has expired goes, and what is left is written whole, in one step. Nothing is written once the home is let go of. */
+  /**
+   * What has expired goes, and what is left is written whole, in one step. Nothing is written once the home is let go
+   * of. A poke a contact of this home was made over is kept, past its end, while that contact lives: its door is found
+   * from it when a pairing is done, and a contact outlives the poke it came from (a review of 12 December 2026).
+   */
   async save(state, now) {
     if (this.rt.closed) return;
-    for (const id of Object.keys(state.pokes)) if (!(state.pokes[id].expire_at > now)) delete state.pokes[id];
+    const held = typeof this.rt.contactIds === "function" ? await this.rt.contactIds() : new Set();
+    for (const id of Object.keys(state.pokes)) if (!(state.pokes[id].expire_at > now) && !held.has(id)) delete state.pokes[id];
     state.told = state.told.filter((id) => Object.hasOwn(state.pokes, id));
     await this.rt.saveJson(FILE, state);
   }
@@ -303,10 +308,16 @@ export class Pokes {
     return { bodies, where, leftOut, signature: placesSignature(where) };
   }
 
-  /** The places, and the cursor that belongs to them: 0 when they are not the ones it was kept for. */
-  async begin() {
+  /**
+   * The places, and the cursor that belongs to them: 0 when they are not the ones it was kept for. listening is the
+   * listener's read, which runs beside the calls a server answers: its tidy of the doors takes its turn with them, as
+   * every change to the scopes does, or two writes of scopes.json could each undo the other (a review of 12 December
+   * 2026). Any other read runs inside a turn already.
+   */
+  async begin(listening = false) {
     // Before the places are counted: a door made for one invitation goes when no poke sent with its card can be left.
-    if (typeof this.rt.doorsOnceTidy === "function") await this.rt.doorsOnceTidy();
+    const due = typeof this.rt.doorsOnceTidy === "function" && (this.rt.scopes ?? []).some((one) => one?.made_here === true && Number.isInteger(one.once));
+    if (due) await (listening && typeof this.rt.serial === "function" ? this.rt.serial(() => this.rt.doorsOnceTidy()) : this.rt.doorsOnceTidy());
     return this.alone(async () => {
       const state = await this.state();
       const { bodies, where, leftOut, signature } = this.places(state);
@@ -370,11 +381,14 @@ export class Pokes {
     return view(record, { ownPrefix: this.rt.keys.hash.slice(0, 8), partner: partner ? partner.name : null, full });
   }
 
-  /** The kept poke itself, live, or null: what an answer is built from, never a view of it. */
-  async record(postId) {
+  /**
+   * The kept poke itself, live, or null: what an answer is built from, never a view of it. With live false, one kept
+   * past its end as well, for what it came through.
+   */
+  async record(postId, live = true) {
     const state = await this.alone(() => this.state());
     const record = Object.hasOwn(state.pokes, postId) ? state.pokes[postId] : null;
-    return record === null || record.expire_at <= this.now() ? null : { ...record };
+    return record === null || (live && record.expire_at <= this.now()) ? null : { ...record };
   }
 
   async live() {
@@ -439,8 +453,8 @@ export class Pokes {
   // ------------------------------------------------------------- reading --
 
   /** One watch of the places from the kept cursor, as JSON. [status, answer]. signal ends a watch that waits. */
-  async readOnce(wait = 0, onPoke = null, signal = null) {
-    const { bodies, where, cursor } = await this.begin();
+  async readOnce(wait = 0, onPoke = null, signal = null, listening = false) {
+    const { bodies, where, cursor } = await this.begin(listening);
     const request = { places: bodies, after: cursor };
     if (wait) request.wait = Math.min(Math.floor(wait), WAIT);
     const [status, data] = await this.rt.boardWatch(request, Math.floor(wait || 0), signal);
@@ -494,7 +508,8 @@ export class Pokes {
    * through and holds the rest, was taken for one that worked and opened again for ever, with nothing said.
    */
   async streamOnce(stop, onPoke = null) {
-    const { bodies, where, cursor: kept } = await this.begin();
+    // Only the listener streams.
+    const { bodies, where, cursor: kept } = await this.begin(true);
     let cursor = kept;
     const opened = performance.now();
     const [status, got, headers] = await this.rt.boardWatchStream({ places: bodies, after: cursor }, SILENT, stop.signal ?? null);
@@ -578,7 +593,7 @@ export class Pokes {
             end = await this.streamOnce(stop, onPoke);
           } else {
             const asked = performance.now();
-            const [status, data] = await this.readOnce(WAIT, onPoke, stop.signal ?? null);
+            const [status, data] = await this.readOnce(WAIT, onPoke, stop.signal ?? null, true);
             // A board that cannot hold a wait answers at once with nothing. Asking again at once would ask it in a
             // ring, so it is asked again after a pause, unless it said more is waiting.
             end = status === 200 ? ["page", (performance.now() - asked) / 1000 < 1 && !(isObject(data) && data.more)] : ["refused", status, data, {}];

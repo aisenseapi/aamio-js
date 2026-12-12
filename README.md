@@ -443,8 +443,17 @@ ID --code DIGITS --name NAME` says them: when they are the digits this side
 shows too, that is your yes, and NAME is what the partner is called here. Over
 MCP the user gives the digits in a form their app shows, and the tool takes
 none from the model. `poke pair ID --no` is your no. The partner is written
-only when you have said yes and the other one's yes has come, and a contact has
-one pairing: however it ends, a new one needs a new poke.
+only when you have said yes, your yes has reached them, and the other one's yes
+has come, and a contact has one pairing: however it ends, a new one needs a new
+poke. A step of yours that has not reached them goes again at the next `poke
+pair ID`, and one their address refuses ends the pairing with nobody added.
+`outbox forget` on that step writes into the pairing first how it went, and one
+whose outcome is open is not forgotten while the pairing goes on
+(`pair_step_open`): `poke pair ID` sends the same bytes again. A
+no is said before a yes: once you have said yes, `--no` is refused
+(`pair_already_confirmed`), since your yes may be with them already.
+`data.aamio_pair` is the pairing's own, so `send` and `board answer` refuse it
+(`reserved_data`).
 
 The six digits are made so that neither side can steer them. Whoever starts
 locks a random number in a commitment before the other side shows its own, and

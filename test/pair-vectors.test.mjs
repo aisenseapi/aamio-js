@@ -49,6 +49,17 @@ test("the words and the numbers are the ones the file names", () => {
   same(pair.PAIR_NOTED, VECTORS.noted, "the steps the owner is told of");
   same(pair.PAIR_OVER, VECTORS.over, "why a pairing is over, in words");
   assert.deepEqual([pair.PAIR_OVER_OTHER, NEW_PARTNER_NAME], [VECTORS.over_other, VECTORS.new_name]);
+  assert.equal(pair.PAIR_TOLD_WAITING, VECTORS.told_waiting);
+  assert.deepEqual([[...pair.PAIR_YES], VECTORS.yes], [["left", "waiting", "sending"], ["left", "waiting", "sending"]]);
+});
+
+test("a step as one value, for finding its send again", () => {
+  assert.ok(VECTORS.digest.length >= 7);
+  for (const vector of VECTORS.digest) {
+    assert.ok(vector.message !== null && typeof vector.message === "object" && pair.PAIR_STEPS.includes(vector.message.step), vector.about);
+    assert.equal(pair.pairDigest(copy(vector.message)), vector.digest, vector.about);
+    assert.equal(vector.digest, createHash("sha256").update(JSON.stringify(vector.message), "utf8").digest("hex"), `${vector.about}: sha256 over the step as it is sent`);
+  }
 });
 
 test("the commitment, as every runtime and a device by hand make it", () => {
@@ -220,7 +231,7 @@ test("a pairing as its owner is shown it, and what is said of where it stands", 
     }
     assert.deepEqual(held, vector.pair, `${vector.about}: what was given is as it was`);
   }
-  for (const vector of VECTORS.said) assert.equal(pair.pairSaid(vector.id, copy(vector.view)), vector.said, vector.about);
+  for (const vector of VECTORS.said) assert.equal(pair.pairSaid(vector.id, copy(vector.view), vector.yes ?? "left"), vector.said, vector.about);
   for (const [taken, words] of Object.entries(VECTORS.told)) {
     assert.equal(pair.pairTold(taken, "abc"), words.replaceAll("%(id)s", "abc"), taken);
     assert.ok(!pair.pairTold(taken, "abc").includes("%("), taken);

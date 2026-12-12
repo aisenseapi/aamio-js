@@ -344,27 +344,55 @@ export const PAIR_OVER = {
   reveal_mismatch: "The number they showed is not the one they locked at the start, so the pairing is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.",
   changed: "They sent a step again with other content than the first time, so the pairing is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.",
   unreadable: "What this home kept of the pairing cannot be read, so it is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.",
+  unreachable: "A step from this side could not be delivered: the other side's reply address refused it, so the pairing is over and nobody was added. "
+    + "This contact takes no new one: a new pairing needs a new poke.",
 };
 export const PAIR_OVER_OTHER = "The pairing is over, and nobody was added. This contact takes no new one: a new pairing needs a new poke.";
+// What a read says of their yes when this side's own yes has not reached them yet: nothing is written until it has.
+export const PAIR_TOLD_WAITING = "Both of you have said yes, and yours has not reached them yet: aamio poke pair %(id)s sends it again, and the partner is written when it has.";
+// How this side's own yes stands, for pairSaid: gone, not gone yet, or still being sent with the proof of work its inbox asks for.
+export const PAIR_YES = Object.freeze(["left", "waiting", "sending"]);
+
+/** What a step is, as one value: sha256 over the step as it is sent, for finding the send of the same step again. */
+export function pairDigest(message) {
+  return sha256hex(utf8(JSON.stringify(message)));
+}
 
 /** What a step from the other side was, in words, for the contact it was a step of. */
 export function pairTold(taken, contactId) {
   return PAIR_TOLD[taken].replaceAll("%(id)s", contactId);
 }
 
-/** Where a pairing stands and what comes next, in words for its owner. view is what pairView gave, or null. */
-export function pairSaid(contactId, view) {
+/**
+ * Where a pairing stands and what comes next, in words for its owner. view is what pairView gave, or null.
+ *
+ * yes is how this side's own yes stands, once it has said it: left (or not said), waiting when it has not reached them,
+ * and sending while the proof of work their inbox asks for is still being done here.
+ */
+export function pairSaid(contactId, view, yes = "left") {
   if (view === null) return `No pairing has begun with this contact. aamio poke pair ${contactId} asks them.`;
   const { state, name } = view;
   if (state === "invited") return `You asked to become partners. Nothing more happens until they join: a read brings their number in, and aamio poke pair ${contactId} then shows the six digits.`;
   if (state === "asked") return `They ask to become partners, and nothing is sent before you join: aamio poke pair ${contactId}.`;
   if (state === "joined") return `You joined. A read brings their number in, and aamio poke pair ${contactId} then shows the six digits.`;
   if (state === "answered") return `Their number has come: aamio poke pair ${contactId} shows the six digits.`;
+  if (state === "code" && view.you === "yes" && yes === "waiting") {
+    return `You have said yes, and it has not reached them yet: aamio poke pair ${contactId} sends it again. When it has, and their yes has come, ${name} is written as your partner.`;
+  }
+  if (state === "code" && view.you === "yes" && yes === "sending") {
+    return `You have said yes, and it is still being sent, with the proof of work their inbox asks for. When it has gone and their yes has come, ${name} is written as your partner.`;
+  }
   if (state === "code" && view.you === "yes") return `You have said yes. When their yes has come, which a read brings in, ${name} is written as your partner.`;
   if (state === "code") {
     return `This side shows ${view.code}. Get the six digits the other side shows by a way you trust, side by side or read aloud, and never in a message through this contact. `
       + `When they are the same: aamio poke pair ${contactId} --code DIGITS --name NAME, with their digits and the name you want them under. `
       + `When they differ, somebody may stand between you: aamio poke pair ${contactId} --no ends it, and nobody is added.`;
+  }
+  if (state === "agreed" && yes === "waiting") {
+    return `Both of you have said yes, and yours has not reached them yet: aamio poke pair ${contactId} sends it again, and ${name} is written as your partner when it has.`;
+  }
+  if (state === "agreed" && yes === "sending") {
+    return `Both of you have said yes, and yours is still being sent, with the proof of work their inbox asks for: ${name} is written as your partner when it has gone.`;
   }
   if (state === "agreed") return `Both of you have said yes, and ${name} is written as your partner at the next read, or at aamio poke pair ${contactId}.`;
   if (state === "done") {

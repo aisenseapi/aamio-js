@@ -696,7 +696,8 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
   "transport_address_invalid", "transport_unbound", "transport_unknown", "transport_down", "carry_not_sent", "carry_too_large", "carry_storage_full", "carry_storage_failed",
   "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found", "invalid_poke", "invalid_answer", "contact_conflict", "contact_not_available",
   "invalid_card", "card_unverified", "card_invalid_proof", "card_expired", "contacts_full",
-  "invalid_pair", "contact_not_found", "pair_not_open", "pair_not_possible", "pair_not_begun", "pair_no_code", "pair_code_differs", "pair_name_needed", "pair_name_taken", "invalid_once"];
+  "invalid_pair", "contact_not_found", "pair_not_open", "pair_not_possible", "pair_not_begun", "pair_no_code", "pair_code_differs", "pair_name_needed", "pair_name_taken", "invalid_once",
+  "scope_is_a_door", "pair_already_confirmed", "reserved_data", "pair_step_open"];
 
 // What a command gives back when it has said everything itself, a line at a time, as poke watch does.
 const SAID = Symbol("said");

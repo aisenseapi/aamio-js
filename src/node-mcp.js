@@ -650,7 +650,22 @@ function pairWords(said, postId) {
     .replace(`aamio poke pair ${postId} --code DIGITS --name NAME, with their digits and the name you want them under`, "the user gives their digits in the dialog aamio_poke_pair shows")
     .replace(`aamio poke pair ${postId} --no ends it`, "declining that dialog ends it")
     .replaceAll(`aamio poke pair ${postId}`, `aamio_poke_pair with id ${postId}`);
-  return { ...said, note };
+  const answer = { ...said, note };
+  if (object(said.outbox) && typeof said.outbox.note === "string") {
+    answer.outbox = { ...said.outbox, note: said.outbox.note.replaceAll(`aamio poke pair ${postId}`, `aamio_poke_pair with id ${postId}`) };
+  }
+  return answer;
+}
+
+/**
+ * The command the user says the other side's digits with, instead of the dialog. A name the address book has for the
+ * key already is left out, since the command takes it from the book: a name an earlier version took can hold what a
+ * shell splits or reads (a review of 12 December 2026). Any other name was held to the one-word rule.
+ */
+function pairByHand(runtime, postId, name, key = null) {
+  const known = typeof key === "string" ? runtime.partnerByKey(key) : null;
+  if (known && known.name === name) return commandByHand(runtime.home, `poke pair ${postId} --code DIGITS`);
+  return commandByHand(runtime.home, `poke pair ${postId} --code DIGITS --name ${name}`);
 }
 
 /** aamio_poke_pair: the steps from the model's call, and the yes or the no from the user alone, in a form. */
@@ -674,18 +689,34 @@ async function pairContact(runtime, args, ask) {
   if (pairing.state !== "code" || (pairing.you ?? null) !== null) return [pairWords(said, postId), false];
   // Both sides know the six digits, and this user's word is to be said. What the partner will be called is settled
   // before the user is asked, so the question names it.
-  name = await runtime.serial(() => runtime.pokePairName(postId, name));
-  const manual = commandByHand(runtime.home, `poke pair ${postId} --code DIGITS --name ${name}`);
+  try {
+    name = await runtime.serial(() => runtime.pokePairName(postId, name));
+  } catch (failure) {
+    if (failure?.code !== "pair_name_needed") throw failure;
+    // Said for this tool: the command line's way, with digits, is not the model's to give.
+    return [{
+      ...pairWords(said, postId), error: "there is no name for this partner yet, in the address book or on a card, so the user was not asked", error_code: "pair_name_needed",
+      fix: "Ask the user what this partner is to be called, and call aamio_poke_pair again with it as name: 1 to 32 letters, digits, dots, dashes and underscores.",
+    }, true];
+  }
+  const manual = pairByHand(runtime, postId, name, contact.key ?? null);
   const instead = `stop this server, run the command in by_hand in ${manual.shell} with the six digits the other side shows in place of DIGITS, and start the server again`;
   if (!ask) {
     return [{ ...pairWords(said, postId), error: "this app did not say it can show the user a form (the elicitation capability of MCP), so the user was not asked and nothing was said for them", error_code: "no_dialog", fix: `The user says it on the command line: ${instead}.`, by_hand: manual }, true];
   }
   let answer;
-  try {
-    ({ answer } = await ask(pairQuestion(contact, name), postId, null, { tool: "aamio_poke_pair", key: PAIR_QUESTION }));
-  } catch (why) {
-    if (!(why instanceof NoDialog)) throw why;
-    return [{ ...pairWords(said, postId), error: `${why.message}, so nothing was said for the user`, error_code: "no_dialog", fix: `Call aamio_poke_pair again to ask the user again, or the user says it on the command line: ${instead}.`, by_hand: manual }, true];
+  // The name the form showed is sealed into it, and the answer counts for that name alone: over 2026-07-28 the call that
+  // brings the answer is made again, and its name, or the address book, may say otherwise by then. The user is then
+  // asked again, under the name this call has (a review of 12 December 2026).
+  for (let round = 0; round < 2; round++) {
+    let shown;
+    try {
+      ({ answer, held: shown } = await ask(pairQuestion(contact, name), postId, name, { again: round > 0, tool: "aamio_poke_pair", key: PAIR_QUESTION }));
+    } catch (why) {
+      if (!(why instanceof NoDialog)) throw why;
+      return [{ ...pairWords(said, postId), error: `${why.message}, so nothing was said for the user`, error_code: "no_dialog", fix: `Call aamio_poke_pair again to ask the user again, or the user says it on the command line: ${instead}.`, by_hand: manual }, true];
+    }
+    if (shown === name) break;
   }
   if (answer.action === "decline") return [{ ...pairWords(await runtime.serial(() => runtime.pokePair(postId, { refuse: true })), postId), action: "decline" }, false];
   if (answer.action !== "accept") {
