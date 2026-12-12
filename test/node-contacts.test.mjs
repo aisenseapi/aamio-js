@@ -439,6 +439,23 @@ test("contacts.json that cannot be written costs no poke and no answer", async (
   assert.ok(said.channel === "contacts" && said.what.startsWith("contacts.json could not be written ("), said.what);
 });
 
+test("an answer that opens a contact is not taken while contacts.json cannot be written", async (t) => {
+  // Opened in memory alone, the contact was lost to the next process, which took the answer's bytes for a replay and
+  // never opened it (a review of 12 December 2026). The read stops before the answer, and the next read takes it.
+  const two = await pair(t);
+  const [postId] = await two.invited();
+  assert.equal((await two.receiver.pokeAnswer(postId, "Hi.")).outcome, "delivered");
+  two.sender.contactsKeep = async () => {
+    throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+  };
+  const held = [await texts(two.sender), (await two.sender.contactList()).map((one) => one.state), (await notes(two.sender, "contact_unsaved")).length];
+  delete two.sender.contactsKeep;
+  const sender = await two.restarted("sender");
+  const came = (await sender.read()).map((entry) => entry.body.post);
+  assert.deepEqual(held, [[], ["waiting"], 1]);
+  assert.deepEqual([came, (await sender.contactList())[0].state], [[postId], "open"]);
+});
+
 test("a contact just made has its whole hour, whatever the steady clock reads", async (t) => {
   // A machine's steady clock reads no whole thousandths of a second. Kept rounded, the record was ahead of the clock
   // half of the time, and the contact that had just been made had no time left.

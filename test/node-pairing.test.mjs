@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -798,6 +798,9 @@ test("a door for one invitation goes when the pairing is done after its poke has
   const state = JSON.parse(await readFile(file, "utf8"));
   state.pokes[two.postId].expire_at = two.fake.time - 1;
   await writeFile(file, JSON.stringify(state));
+  // A read of the board writes pokes.json again, and an ended poke goes from it unless a contact lives over it.
+  assert.equal((await receiver.pokes.readOnce(0))[0], 200);
+  assert.ok(two.postId in JSON.parse(await readFile(file, "utf8")).pokes, "kept while its contact lives");
   await through(two);
   assert.deepEqual([receiver.scopeList(), (await receiver.pokeList()).doors, receiver.partnerList().map((p) => p.name)], [[], [], ["ola"]]);
 });
@@ -1201,6 +1204,61 @@ test("what a send settles while the mark is written is the mark's to say", async
   assert.equal(await code(() => b.outboxForget(sent)), "pair_step_open");
   delete b.contactsKeep;
   assert.equal(b.outbox[sent], held);
+});
+
+test("the send a step was given last is the one looked at, when an earlier one never left", async (t) => {
+  // The first send of the yes never left, and the second one's answer was lost: the step's state is the second one's.
+  // Looked for by what it is, the first was found, and every poke pair sent the yes again as a new message.
+  const two = await toTheCode(t);
+  const { sender: a, receiver: b, postId, code: digits, fake } = two;
+  await a.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual(await taken(b), ["heard_yes"]);
+  b.deliver = async () => {
+    throw new Error("the process ended here");
+  };
+  await assert.rejects(() => b.pokePair(postId, { code: digits, name: "ola" }), /the process ended here/);
+  delete b.deliver;
+  const [never] = yesOf(b);
+  fake.failNext("lost");
+  const failed = await refusal(() => b.pokePair(postId));
+  assert.equal(failed.code, "send_failed");
+  assert.deepEqual([yesOf(b), (await kept(b, postId)).out], [[never, failed.message_id], { step: "yes", id: failed.message_id }]);
+  const again = await b.pokePair(postId);
+  assert.deepEqual([again.did, again.contact.pair.state, yesOf(b)], ["sent_again", "done", [never, failed.message_id]]);
+  assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["agreed", "replay"], ["kari"], ["ola"]]);
+});
+
+test("a step before the yes that their inbox refuses for good ends the pairing at the next poke pair", async (t) => {
+  // Only a yes is finished by a read: a number their inbox will not take is found by the next poke pair, which ends the
+  // pairing and sends nothing.
+  const two = await inContact(t);
+  const { sender: a, receiver: b, postId, fake } = two;
+  assert.equal((await a.pokePair(postId)).did, "asked");
+  assert.deepEqual(await taken(b), ["asked"]);
+  fake.failNext(410);
+  assert.equal(await code(() => b.pokePair(postId)), "send_failed");
+  let delivered = 0;
+  const deliver = b.deliver.bind(b);
+  b.deliver = async (...given) => {
+    delivered += 1;
+    return deliver(...given);
+  };
+  const shown = (await b.pokePair(postId)).contact.pair;
+  assert.deepEqual([shown.state, shown.why, delivered, await taken(a)], ["over", "unreachable", 0, []]);
+});
+
+test("a step that reached them is known to have when the outbox is moved away", async (t) => {
+  // What a runtime says to do with an outbox it cannot read: move it away, and start without what was in it. A step that
+  // had reached them is known by the pairing as such, and is not sent again.
+  const two = await inContact(t);
+  const { receiver: b, postId } = two;
+  assert.equal((await two.sender.pokePair(postId)).did, "asked");
+  assert.deepEqual(await taken(b), ["asked"]);
+  assert.equal((await kept(two.sender, postId)).out.delivered, true);
+  await two.sender.close();
+  await rename(join(two.sender.home, "outbox.json"), join(two.sender.home, "outbox.json.moved"));
+  const a = await two.restarted("sender");
+  assert.deepEqual([Object.keys(a.outbox), (await a.pokePair(postId)).did, await taken(b)], [[], "nothing", []]);
 });
 
 test("an entry of the same step to another key is not taken for the one this side sent", async (t) => {
