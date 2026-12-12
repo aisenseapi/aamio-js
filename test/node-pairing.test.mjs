@@ -1099,6 +1099,27 @@ test("forgetting a step delivered before its id was written back keeps that it r
   assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["agreed"], ["kari"], ["ola"]]);
 });
 
+test("a door for one invitation goes when a forgotten yes had reached them", async (t) => {
+  const two = await carded(t, { once: true });
+  const digits = await toCodeOf(two);
+  const { sender: a, postId } = two;
+  await a.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual(await taken(two.receiver), ["heard_yes"]);
+  const real = two.receiver.sendTo;
+  two.receiver.sendTo = async function (...given) {
+    await real.apply(this, given);
+    throw new Error("the process ended here");
+  };
+  await assert.rejects(() => two.receiver.pokePair(postId, { code: digits, name: "ola" }), /the process ended here/);
+  let b = await two.restarted("receiver");
+  const [sent] = yesOf(b);
+  assert.deepEqual((await kept(b, postId)).out, { step: "yes", id: null });
+  assert.equal((await b.outboxForget(sent)).forgotten, true);
+  b = await two.restarted("receiver");
+  assert.deepEqual([(await b.pokePair(postId)).contact.pair.state, yesOf(b), await taken(a)], ["done", [], ["agreed"]]);
+  assert.deepEqual([b.scopeList(), (await b.pokeList()).doors, b.partnerList().map((p) => p.name)], [[], [], ["ola"]]);
+});
+
 test("forgetting a step its inbox refused for good ends the pairing, and sends nothing new", async (t) => {
   const two = await toTheCode(t);
   const { sender: a, postId, code: digits, fake } = two;
