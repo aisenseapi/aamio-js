@@ -27,6 +27,7 @@
  */
 
 import { isKey, keyHash, sha256hex, utf8 } from "./aamio.js";
+import * as cards from "./node-cards.js";
 
 export const CONTACT_VERSION = 1;
 const W = /^[A-Za-z0-9_-]{8,128}$/;
@@ -191,4 +192,112 @@ export function fingerprint(record, text) {
   const origins = (Array.isArray(record.origins) ? record.origins : []).filter(isObject);
   const scopes = [...new Set(origins.map((one) => one.address).filter((address) => typeof address === "string" && address))].sort(byCodePoint);
   return sha256hex(utf8(canonical({ post_id: record.id ?? null, sender_key: record.key ?? null, reply_w: record.w ?? null, scope_addresses: scopes, text })));
+}
+
+// ------------------------------------------------------------------------------------------------------ the contact
+//
+// Two keys that have knocked and answered, and how they reach each other, for at most an hour. It is held by the one
+// who knocks from the moment the poke is sent, and by the one who is knocked on from the moment its owner's first
+// answer has left. Receiving a poke, or listening for them, holds nothing. A contact is never a partner: it is not in
+// the address book, and when its time is over nothing is left of it.
+//
+// The time is counted on the machine's steady clock, which no one sets, so a contact does not need the right date. It
+// is written down in the home, since on the command line every command is a process of its own, and a record is held
+// to the start of the machine it was made in: another start, or clocks that do not fit each other, and it is over.
+// The same as aamio-python's aamio.contact, and held to test/contact_vectors.json with it.
+export const CONTACT_TTL = 3600;
+export const CONTACTS_MOST = 8;
+// How far the calendar clock and the steady clock may have gone apart since the record was made, in seconds, before
+// the record is taken to be from another start of the machine or from before the clock was set.
+export const CONTACT_SLACK = 60;
+export const CONTACT_ROLES = ["knocker", "answerer"];
+export const CONTACT_FIELDS = ["id", "role", "key", "expect", "w", "via", "name", "card", "made_at", "steady", "boot", "ttl"];
+
+const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
+
+/**
+ * The record of a contact as it is written down, its fields in the order every runtime writes them.
+ *
+ * postId is the poke the two met over, and the contact's name in both homes. key is the other one's public key, or
+ * null while the one who knocked does not know it yet; expect is who may answer then: {key} when a card or the address
+ * book named the key, {prefix} when the poke was for a prefix, null through a door without a card. w is the other
+ * one's reply address at the service. via is what a card said of how its owner is reached.
+ */
+export function contactRecord(postId, role, { wall, steady, boot, key = null, expect = null, w = null, via = null, name = null, card = false, ttl = CONTACT_TTL }) {
+  return {
+    id: postId, role, key, expect, w, via: [...(via ?? [])], name, card: Boolean(card),
+    made_at: Math.trunc(wall), steady: Math.round(steady * 1000) / 1000, boot: typeof boot === "string" && boot ? boot : null,
+    ttl: Math.max(1, Math.min(Math.trunc(ttl), CONTACT_TTL)),
+  };
+}
+
+/**
+ * The seconds a contact has left, or 0 when it is over or cannot be told: in doubt it is over.
+ *
+ * wall, steady and boot are the calendar clock, the steady clock and the name of this start of the machine as the
+ * reader has them now; boot is null where the machine gives none.
+ */
+export function contactLeft(record, wall, steady, boot) {
+  if (!isObject(record) || typeof record.id !== "string" || !record.id || !CONTACT_ROLES.includes(record.role)) return 0;
+  const { made_at: made, steady: then, ttl } = record;
+  if (!Number.isInteger(made) || !isNumber(then) || !Number.isInteger(ttl) || ttl < 1 || ttl > CONTACT_TTL || !isNumber(wall) || !isNumber(steady)) return 0;
+  if (typeof record.boot === "string" && typeof boot === "string" && record.boot !== boot) return 0;
+  const age = steady - then;
+  if (!(age >= 0 && age < ttl)) return 0;
+  if (Math.abs((wall - made) - age) > CONTACT_SLACK) return 0;
+  return ttl - age;
+}
+
+/** null when an answer signed by key is the answer this knocker's contact waits for or has, else why it is not. */
+export function contactFits(record, key) {
+  if (!isObject(record) || record.role !== "knocker") return "no contact of a poke sent from here";
+  const held = record.key;
+  const expect = isObject(record.expect) ? record.expect : null;
+  if (typeof held === "string" && held) return key === held ? null : "it is signed by another key than the one this contact is with";
+  if (expect === null) return null;
+  if (typeof expect.key === "string") return key === expect.key ? null : "it is signed by another key than the one the poke was for";
+  if (typeof expect.prefix === "string") return prefixOf(key) === expect.prefix ? null : "it is signed by a key with another prefix than the one the poke was for";
+  return "what the poke was for was not kept";
+}
+
+/** A contact as its owner is shown it: who, how they are reached, and how many seconds are left. */
+export function contactSummary(record, left) {
+  const key = typeof record.key === "string" && record.key ? record.key : null;
+  const expect = isObject(record.expect) ? record.expect : {};
+  let prefix = key !== null ? prefixOf(key) : null;
+  if (prefix === null && typeof expect.prefix === "string") prefix = expect.prefix;
+  const w = replyAddress(record.w);
+  return {
+    id: record.id ?? null, role: record.role ?? null, state: key !== null && w !== null ? "open" : "waiting", hash_prefix: prefix, key, w,
+    via: (Array.isArray(record.via) ? record.via : []).filter((one) => typeof one === "string"), card: record.card === true, ends_in: Math.ceil(left),
+  };
+}
+
+export const CARD_REFUSALS = {
+  invalid_card: ["invalid_card", "that is no card this version reads, so nothing was posted. A card is the line that starts aamio:scope/, as aamio scope card makes it "
+    + "and aamio-earshot and aamio-qrcast give it"],
+  unverified: ["card_unverified", "a card is knocked on with its proof beside it, the line that starts aamio:card-proof/1/, which says that the key on the card made "
+    + "the card; without it nothing was posted. With a write address alone: aamio scope add NAME --address ADDRESS, then aamio poke send --door NAME"],
+  invalid_proof: ["card_invalid_proof", "the proof does not fit the card, so nothing was posted: the card was changed on the way, or the proof is another card's"],
+  expired: ["card_expired", "the card is no longer good, so nothing was posted: a card has an end, since anyone can show a copy of it until then. Ask for a new one"],
+};
+
+/**
+ * What a poke sent with a card goes by: the door's write address, the key that made the card, the tag the poke carries
+ * for that key, and how the card says its owner is reached.
+ *
+ * Only a signed card that fits its proof and has not ended is knocked on, so the key the answer must come from is
+ * known before anything is posted. An Error with a code says why not: invalid_card, card_unverified,
+ * card_invalid_proof, card_expired, or invalid_poke for this home's own card.
+ */
+export function cardKnock(card, proof, now, ownKey) {
+  const status = cards.check(card, proof ?? null, now);
+  if (status !== "verified") {
+    const [code, message] = CARD_REFUSALS[status];
+    throw Object.assign(new Error(message), { code });
+  }
+  const held = cards.read(card);
+  if (held.key === ownKey) throw Object.assign(new Error("that is this home's own card, so nothing was posted"), { code: "invalid_poke" });
+  const prefix = keyHash(held.key).slice(0, 8);
+  return { address: held.address, key: held.key, hash_prefix: prefix, tag: "poke." + prefix, via: [...(held.via ?? [])], name: held.name, expires_at: held.expires_at };
 }

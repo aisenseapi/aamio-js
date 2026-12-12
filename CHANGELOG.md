@@ -6,6 +6,16 @@ not what moved in the source.
 
 ## Unreleased
 
+- The contact, as aamio-python has it. Whoever sends a poke holds a contact for it, and whoever answers one holds a
+  contact from the moment the answer has left: the other one's key and reply address, for at most an hour, at most
+  eight in a home. `poke list` and `aamio_pokes` show them under `contacts`, and `poke send` says the one it made in
+  `contact`. A ninth poke or answer goes with no contact and says so. A contact is counted on the machine's steady
+  clock and held to the start of the machine it was made in, it is never a partner, and when it is over it is taken
+  out of `contacts.json`, the file of the home it is kept in, which the three runtimes read alike.
+- `poke send --card CARD --proof PROOF`, and `card` and `proof` in `aamio_poke_send`: a poke through the door on a
+  signed card, where only the key that made the card is the contact. A card without its proof, one that does not fit
+  it and one that has ended post nothing. The runtime reads and checks a card by the rules aamio-earshot and
+  aamio-qrcast read one by, held to the same vectors.
 - Pokes, in the local runtime, as aamio-python has them: a contact invitation on the board, a need tagged
   `poke.<the recipient's hash prefix>` or any need in a scope marked as a door. On the command line `poke send`,
   `poke list`, `poke show`, `poke answer`, `poke watch`, `poke door` and `poke listen`, and over MCP `aamio_pokes`,

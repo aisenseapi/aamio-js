@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { open, readFile, stat as fsStat, unlink } from "node:fs/promises";
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Aamio, AamioError, BOARD_POST_MARGIN, BOARD_TTL, DEFAULT_BASE, DEFAULT_BOARD, GateStop, refusedOnce, withinBudget, VERIFYUM_MCP, checkMessage, gatePlan, isEnvelope, isKey, keyHash, newScopeKey, scopeAddress, sha256hex, threadSigningInput } from "./aamio.js";
@@ -11,6 +11,7 @@ import { readKeys } from "./node-identity.js";
 import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
 import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
+import { CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
 import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
 import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
@@ -475,6 +476,28 @@ export function checkRe(re) {
   if (re !== null && re !== undefined && !HASH.test(String(re))) throw runtimeError("invalid_re", "re is the sha256 of the message this answers: 64 lowercase hex characters, as read shows it");
 }
 
+let BOOT;
+
+/**
+ * The name the machine gives this start of itself, where it gives one, as Linux does, and null elsewhere.
+ *
+ * A contact is held to the start of the machine it was made in. The steady clock begins again at a start, and on a
+ * machine with no clock of its own the calendar clock goes on from where it was saved, so the two alone could take an
+ * old contact for a live one.
+ */
+export function bootId() {
+  if (BOOT === undefined) {
+    BOOT = null;
+    try {
+      const said = readFileSync("/proc/sys/kernel/random/boot_id", "latin1").slice(0, 128).trim();
+      if (/^[0-9a-f-]{8,64}$/.test(said)) BOOT = said;
+    } catch {
+      BOOT = null;
+    }
+  }
+  return BOOT;
+}
+
 function runtimeError(code, message, extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
 }
@@ -631,6 +654,10 @@ export class NodeRuntime {
     this.client = new Aamio({ base: this.host, board, keys, fetch });
     this.attention = [];
     this.presenceAt = 0;
+    // The contacts of this home, read from contacts.json when they are first asked for, and the three clocks a test
+    // puts in the place of the machine's.
+    this.contacts = null;
+    this.contactClock = null;
     this.presenceFailed = false;
     this.presenceRetryAt = 0;
     this.closed = false;
@@ -2250,6 +2277,9 @@ export class NodeRuntime {
           : "The outbox on this machine could not record this answer, so the entry may say sending until the next start, which calls it unknown.";
       }
       if (answer.traceError) row.trace_error = answer.traceError;
+      // A first answer that left with this retry makes the contact its answer would have made.
+      const [, full] = await this.contactAnswered(entry);
+      if (full !== null) row.contact_note = full;
       out.push(row);
     }
     return out;
@@ -2804,8 +2834,9 @@ export class NodeRuntime {
    * that scope's address and is unlisted: only a find with the scope's key
    * returns it. Unlisted is not private.
    */
-  async boardPost({ kind, title, text, tags = [], ttl = BOARD_TTL, lang = null, deadline = null, scope = null } = {}) {
-    // Before the inbox is opened, so a name that is not here costs nothing.
+  async boardPost({ kind, title, text, tags = [], ttl = BOARD_TTL, lang = null, deadline = null, scope = null, scopeAddress = null } = {}) {
+    // Before the inbox is opened, so a name that is not here costs nothing. scopeAddress is the write address of a
+    // scope that is not held here, as a card gives it: this runtime's own callers alone pass it.
     const held = scope !== null && scope !== undefined ? this.scopeNamed(scope) : null;
     const life = Math.floor(Number(ttl) || BOARD_TTL);
     // An inbox that outlives the post by the margin the library leaves for the work and the round trip.
@@ -2813,7 +2844,7 @@ export class NodeRuntime {
     let made;
     try {
       // The address goes inside the signed body, so nobody can post the same bytes without it.
-      made = await this.client.board.post({ kind, title, text, tags: (tags || []).slice(0, 8), ttl: life, ...(lang ? { lang } : {}), ...(deadline ? { deadline } : {}), ...(held ? { scope: held.address } : {}) }, { inbox: { w: channel.w, expireAt: channel.expire_at } });
+      made = await this.client.board.post({ kind, title, text, tags: (tags || []).slice(0, 8), ttl: life, ...(lang ? { lang } : {}), ...(deadline ? { deadline } : {}), ...(held ? { scope: held.address } : scopeAddress ? { scope: scopeAddress } : {}) }, { inbox: { w: channel.w, expireAt: channel.expire_at } });
     } catch (error) {
       throw boardError("board post", error);
     }
@@ -3224,7 +3255,7 @@ export class NodeRuntime {
     const state = await this.pokes.alone(() => this.pokes.state());
     const { where, leftOut } = this.pokes.places(state);
     const found = await this.pokes.live();
-    const answer = { pokes: found, count: found.length, listening: state.listen, places: where.map((one) => one.place), doors: state.doors };
+    const answer = { pokes: found, count: found.length, listening: state.listen, places: where.map((one) => one.place), doors: state.doors, contacts: await this.contactList() };
     if (leftOut.length) {
       answer.left_out = leftOut;
       answer.left_out_note = `a stream takes at most ${where.length} places, so these scopes are not listened to for pokes`;
@@ -3262,13 +3293,26 @@ export class NodeRuntime {
    * short default, since the board asks for a title and a text. Words given are kept as they are, a question or a
    * task included, and nothing is read out of them.
    */
-  async pokeSend({ to = null, scope = null, door = null, title = null, text = null, ttl = BOARD_TTL, lang = null } = {}) {
+  async pokeSend({ to = null, scope = null, door = null, title = null, text = null, ttl = BOARD_TTL, lang = null, card = null, proof = null } = {}) {
     const given = (value) => value !== null && value !== undefined;
     let partner = null;
     let prefix = null;
     let tags;
     let place;
-    if (given(door)) {
+    // card is a signed card and proof the proof beside it, as scope card makes them and aamio-earshot and aamio-qrcast
+    // give them: the poke goes through the door on the card, with the tag of the key that made the card, and only an
+    // answer signed by that key is the contact's. A card that does not fit its proof, or has ended, posts nothing.
+    let knock = null;
+    if (given(card)) {
+      if (given(to) || given(scope) || given(door)) throw runtimeError("invalid_poke", "a poke sent with a card goes through the door on the card: give card and proof alone, with no to, scope or door");
+      knock = cardKnock(card, given(proof) ? proof : null, this.now(), this.keys.public);
+      const full = await this.contactsFull("Nothing was posted: a poke sent with a card is sent to be in contact.");
+      if (full !== null) throw runtimeError("contacts_full", full);
+      tags = [knock.tag];
+      place = null;
+    } else if (given(proof)) {
+      throw runtimeError("invalid_poke", "a proof goes beside the card it is the proof of: give card as well");
+    } else if (given(door)) {
       if (given(to) || given(scope)) throw runtimeError("invalid_poke", "a poke goes through a door, or to a recipient on the open board or in a scope: give door alone, or to with an optional scope");
       tags = [];
       place = door;
@@ -3281,12 +3325,145 @@ export class NodeRuntime {
     for (const [name, value] of Object.entries(words)) {
       if (typeof value !== "string" || !value.trim()) throw runtimeError("invalid_poke", `the ${name} of a poke is text; leave it out for the default`);
     }
-    const posted = await this.boardPost({ kind: "need", title: words.title, text: words.text, tags, ttl, lang, scope: place });
+    const posted = await this.boardPost({ kind: "need", title: words.title, text: words.text, tags, ttl, lang, scope: place, scopeAddress: knock !== null ? knock.address : null });
     const sent = {};
     for (const [name, value] of [["to", prefix], ["partner", partner], ["scope", given(scope) ? scope : null], ["door", given(door) ? door : null]]) if (value !== null) sent[name] = value;
+    if (knock !== null) sent.card = { address: knock.address, key: knock.key, hash_prefix: knock.hash_prefix, name: knock.name, via: knock.via };
     sent.note = "A contact invitation. An answer comes to your board inbox, which read shows, and the conversation goes on from the reply address it gives.";
     posted.poke = sent;
+    // The contact of the one who knocks, from the moment the poke is on the board. Who may answer it is what the poke
+    // was for: the key on the card or in the address book, a key with the prefix, or whoever reads the door.
+    let who;
+    if (knock !== null) {
+      who = { key: knock.key, expect: { key: knock.key }, via: knock.via, name: knock.name, card: true };
+    } else if (given(door)) {
+      who = { expect: null };
+    } else {
+      const named = partner !== null ? this.partnerByName(partner) : null;
+      who = named !== null && named !== undefined ? { key: named.key, expect: { key: named.key } } : { expect: { prefix } };
+    }
+    const postId = isObject(posted.post) ? posted.post.id : null;
+    if (typeof postId === "string" && postId) {
+      const [held, full] = await this.contactHold(postId, "knocker", "The poke is on the board, and its answer is read as before.", who);
+      posted.contact = held;
+      if (full !== null) posted.contact_note = full;
+    }
     return posted;
+  }
+
+  // ------------------------------------------------------------------------------------------------ contacts --
+  //
+  // Two keys that have knocked and answered, and how they reach each other, for at most an hour: node-contact.js says
+  // what one is. Here they are held: in contacts.json in the home, since on the command line every command is a
+  // process of its own, at most CONTACTS_MOST at a time, and each for as long as the machine's steady clock says.
+
+  /** The calendar clock, the steady clock and the name of this start of the machine, as a contact is held to them. */
+  clocks() {
+    return this.contactClock !== null ? this.contactClock() : [this.now(), Number(process.hrtime.bigint()) / 1e9, bootId()];
+  }
+
+  /**
+   * The live contacts, oldest first, read from the home once. One that is over is taken out, and out of the file with
+   * it. What is no record in the file has no time left, and goes out with the ones that are over.
+   */
+  async contactsHeld() {
+    if (this.contacts === null) {
+      let kept = null;
+      try {
+        kept = await this.loadJson("contacts.json", null, () => true);
+      } catch {
+        kept = null;
+      }
+      this.contacts = isObject(kept) && Array.isArray(kept.contacts) ? [...kept.contacts] : [];
+    }
+    const [wall, steady, boot] = this.clocks();
+    const live = this.contacts.filter((one) => contactLeft(one, wall, steady, boot) > 0);
+    if (live.length !== this.contacts.length) {
+      this.contacts = live;
+      await this.contactsWrite();
+    }
+    return this.contacts;
+  }
+
+  /**
+   * contacts.json, written whole. One that cannot be written costs the contacts their life past this process, and
+   * never the poke or the answer that made them.
+   */
+  async contactsWrite() {
+    try {
+      await this.saveJson("contacts.json", { version: 1, contacts: this.contacts });
+    } catch (error) {
+      this.note("contacts", "not_saved", `contacts.json could not be written (${error?.code || error?.message || error}), so the contacts of this home are held by this process alone.`);
+    }
+  }
+
+  /** The live contacts of this home, oldest first: who, how they are reached, and the seconds each has left. */
+  async contactList() {
+    const held = await this.contactsHeld();
+    const [wall, steady, boot] = this.clocks();
+    return held.map((one) => contactSummary(one, contactLeft(one, wall, steady, boot)));
+  }
+
+  /** null while this home has room for one more contact, else the words that say it has none. */
+  async contactsFull(then) {
+    const held = await this.contactsHeld();
+    if (held.length < CONTACTS_MOST) return null;
+    const [wall, steady, boot] = this.clocks();
+    const soonest = Math.ceil(Math.min(...held.map((one) => contactLeft(one, wall, steady, boot))));
+    return `${CONTACTS_MOST} contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in ${soonest} seconds. ${then}`;
+  }
+
+  /**
+   * [the contact as it is shown, null], or [null, why none is held] when the home is full.
+   *
+   * One contact for a poke and a role: asked for again it is the one there is, with the time it has left.
+   */
+  async contactHold(postId, role, then, who = {}) {
+    const held = await this.contactsHeld();
+    const [wall, steady, boot] = this.clocks();
+    const there = held.find((one) => one.id === postId && one.role === role);
+    if (there !== undefined) return [contactSummary(there, contactLeft(there, wall, steady, boot)), null];
+    const full = await this.contactsFull(then);
+    if (full !== null) return [null, full];
+    const record = contactRecord(postId, role, { wall, steady, boot, ...who });
+    held.push(record);
+    await this.contactsWrite();
+    return [contactSummary(record, contactLeft(record, wall, steady, boot)), null];
+  }
+
+  /**
+   * The contact of the one who is knocked on, from the moment its first answer has left this machine: made from the
+   * outbox entry alone, so a retry that sends the answer makes it as the answer itself does.
+   */
+  async contactAnswered(entry) {
+    if (!isObject(entry) || entry.action_kind !== "contact_reply" || !["delivered", "unknown", "attempted"].includes(outboxOutcome(entry))) return [null, null];
+    if (typeof entry.post_id !== "string" || !entry.post_id) return [null, null];
+    return this.contactHold(entry.post_id, "answerer", "The answer went as before, and the conversation goes on from the reply address in it.", { key: entry.to_key ?? null, w: entry.w ?? null });
+  }
+
+  /**
+   * A verified, sealed message that names a poke sent from here. The first one from a key the poke was for opens the
+   * contact: its key and its reply address are held from then on. One from another key is handed over as any message
+   * is, and is said not to be the contact's.
+   */
+  async contactAnswerCame(channel, entry) {
+    const postId = entry.body.post;
+    if (typeof postId !== "string" || entry.encrypted !== true) return;
+    const record = (await this.contactsHeld()).find((one) => one.id === postId && one.role === "knocker");
+    if (record === undefined) return;
+    const why = contactFits(record, entry.from_key);
+    if (why !== null) {
+      this.note("contact " + postId, "contact_mismatch", `A message on ${channel.label} names poke ${postId}, and ${why}. It is handed over as any message from that key is, and it is not the answer the contact waits for.`, channel.w);
+      return;
+    }
+    const w = contactReplyAddress(entry.body.reply_to);
+    if (record.key === entry.from_key && (record.w !== null || w === null)) return;
+    record.key = entry.from_key;
+    if (record.w === null && w !== null) record.w = w;
+    await this.contactsWrite();
+    const [wall, steady, boot] = this.clocks();
+    const shown = contactSummary(record, contactLeft(record, wall, steady, boot));
+    this.note("contact " + postId, "contact_open", `Poke ${postId} was answered by the key with prefix ${shown.hash_prefix}${record.card === true ? ", the key its card named" : ""}. You are in contact for ${shown.ends_in} more seconds${shown.w ? `, at the reply address ${shown.w}` : ""}.`, channel.w);
   }
 
   /**
@@ -3403,6 +3580,10 @@ export class NodeRuntime {
     const archiveError = await this.archiveSafely("board", { kind: "answered", at: this.now(), post: postId, w, status: sent?.status ?? 0, message_id: entry.id, outcome: entry.status, body, contact: action }, `the answer ${entry.id}`);
     const answer = this.contactOutcome(entry, false);
     if (stopped !== null) answer.stopped = stopped;
+    // From the moment the answer has left, the two are in contact. A home that holds eight says so beside the outcome,
+    // and the answer stands as it went.
+    const [, full] = await this.contactAnswered(entry);
+    if (full !== null) answer.contact_note = full;
     // Beside the outcome, never instead of it: a delivery whose record, trace or archive could not be written is delivered.
     if (sent?.outboxError) answer.outbox_error = sent.outboxError;
     if (sent?.traceError) answer.trace_error = sent.traceError;
@@ -3843,6 +4024,7 @@ export class NodeRuntime {
       }
       if (entry.sha256 !== null) remember(channel, entry.sha256, entry.from_key);
       if (share !== null) await this.scopeShareTake(entry, share, said);
+      if (isObject(entry.body) && entry.verified && entry.from_key) await this.contactAnswerCame(channel, entry);
       for (const planned of bindings) {
         if (planned.conflict === null) {
           this.state.peers[planned.address] = entry.from_key;

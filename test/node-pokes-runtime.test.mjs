@@ -55,7 +55,8 @@ test("a poke from a key not met is listed by prefix and id, shown in full when a
   await b.boardPost({ kind: "offer", title: "An offer", text: "With the tag, and no need", tags: [pokeTag(prefixOf(a))], ttl: 1200 });
 
   const list = await a.pokeList();
-  assert.deepEqual(Object.keys(list), ["pokes", "count", "listening", "places", "doors"]);
+  assert.deepEqual(Object.keys(list), ["pokes", "count", "listening", "places", "doors", "contacts"]);
+  assert.deepEqual(list.contacts, [], "and being poked makes no contact");
   assert.deepEqual([list.count, list.listening, list.places, list.doors], [1, true, ["open"], []]);
   assert.deepEqual(list.pokes[0], {
     id: posted.post.id, from: "stranger", hash_prefix: prefixOf(b), places: ["open"], expire_at: posted.post.expire_at,
@@ -231,7 +232,8 @@ test("a poke is sent to a prefix or a partner's name, on the open board or in a 
   const prefix = prefixOf(a);
 
   const plain = await b.pokeSend({ to: prefix });
-  assert.deepEqual(Object.keys(plain), ["post", "inbox", "inbox_expires_at", "answers_arrive_on", "read_them_with", "poke"]);
+  assert.deepEqual(Object.keys(plain), ["post", "inbox", "inbox_expires_at", "answers_arrive_on", "read_them_with", "poke", "contact"]);
+  assert.deepEqual([plain.contact.id, plain.contact.role, plain.contact.state, plain.contact.hash_prefix], [plain.post.id, "knocker", "waiting", prefix], "whoever sends a poke holds a contact for it");
   assert.deepEqual([plain.post.kind, plain.post.tags, plain.post.title, plain.post.text], ["need", [pokeTag(prefix)], "Contact request", "I would like to get in touch."]);
   assert.deepEqual(plain.poke, { to: prefix, note: NOTE });
   assert.equal(plain.post.w, b.channel("board").w, "the post carries the sender's reply inbox");

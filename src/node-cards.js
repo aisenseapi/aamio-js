@@ -24,6 +24,8 @@
  * aamio-python's aamio.cards.
  */
 
+import { createPublicKey, verify } from "node:crypto";
+
 export const PREFIX = "aamio:scope/";
 export const PROOF_PREFIX = "aamio:card-proof/1/";
 export const SIGNING_INPUT = "aamio:card-proof/1\u0000";
@@ -106,4 +108,163 @@ export function routes(asked, mediaHere, here) {
     entries.push(address ?? medium);
   }
   return entries;
+}
+
+// What follows reads a card somebody else made, for poke send --card. The rules are the ones aamio-earshot and
+// aamio-qrcast read a card by, and the shared vectors in test/card_vectors.json hold this module to them as well.
+export const ADDRESS = /^[a-z2-7]{20}$/;
+// A scope key or a thread's read key, as aamio makes them: never taken for a public key.
+export const KEY_SHAPED = /^[a-z0-9]{26,64}$/;
+// Unix seconds, as a card carries them: nine to eleven digits.
+export const EXPIRY = /^[0-9]{9,11}$/;
+// A public key as aamio prints it: 32 bytes of Ed25519 in base64url without padding.
+export const PUBLIC_KEY = /^[A-Za-z0-9_-]{43}$/;
+export const PROOF_KIND = "aamio:card-proof/";
+export const PROOF_BYTES = 105;
+export const SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
+export const PRINTABLE = /^[ -~]+$/;
+
+// The order of the group, L, and the prime of the field, p, little endian, and the Ed25519 encodings of points of small
+// order, compared with bit 255 cleared: the checks libsodium makes before it verifies, as the core's carry.js makes them.
+const L_LE = Buffer.from("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010", "hex");
+const P_LE = Buffer.from("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "hex");
+const SMALL_ORDER = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+/** A text that is not a card this version reads. */
+export class NotUnderstood extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+/**
+ * The entries in a v, each a medium or medium:address, or null when the text is not one: at most VIA_MOST, each medium
+ * once, and internet never with an address.
+ */
+function mediaOf(via) {
+  const entries = via.split(",");
+  if (entries.length > VIA_MOST || entries.some((entry) => !ENTRY.test(entry))) return null;
+  const media = entries.map(mediumOf);
+  if (new Set(media).size !== media.length || entries.some((entry) => entry !== INTERNET && mediumOf(entry) === INTERNET)) return null;
+  return entries;
+}
+
+/** Whether key is a public key as aamio prints it, and not a secret of the shape a card refuses. */
+function isPublic(key) {
+  if (typeof key !== "string" || !PUBLIC_KEY.test(key) || KEY_SHAPED.test(key)) return false;
+  const raw = Buffer.from(key, "base64url");
+  return raw.length === 32 && raw.toString("base64url") === key;
+}
+
+/**
+ * The card in a text, as {kind: "scope", address, name, expires_at}, with via and key when it carries them, or
+ * NotUnderstood. via is the entries as the card has them: a medium, or medium:address.
+ */
+export function read(text) {
+  if (typeof text !== "string" || !text.startsWith(PREFIX)) throw new NotUnderstood("not_an_aamio_card");
+  const rest = text.slice(PREFIX.length);
+  const mark = rest.indexOf("?");
+  const address = mark < 0 ? rest : rest.slice(0, mark);
+  if (!ADDRESS.test(address)) throw new NotUnderstood("not_a_write_address");
+  const found = { n: null, t: null, v: null, k: null };
+  const seen = new Set();
+  if (mark >= 0) {
+    for (const part of rest.slice(mark + 1).split("&")) {
+      const equals = part.indexOf("=");
+      const key = equals < 0 ? part : part.slice(0, equals);
+      if (!Object.hasOwn(found, key) || equals < 0 || seen.has(key)) throw new NotUnderstood("not_this_version");
+      seen.add(key);
+      const value = part.slice(equals + 1);
+      if (key === "n" && !NAME.test(value)) throw new NotUnderstood("invalid_name");
+      if (key === "t" && !EXPIRY.test(value)) throw new NotUnderstood("invalid_expiry");
+      if (key === "v" && mediaOf(value) === null) throw new NotUnderstood("invalid_via");
+      if (key === "k" && !isPublic(value)) throw new NotUnderstood("invalid_key");
+      found[key] = value;
+    }
+  }
+  const heard = { kind: "scope", address, name: found.n, expires_at: found.t !== null ? Number(found.t) : null };
+  // A card without v and k reads as it always did, and one with them says them.
+  if (found.v !== null) heard.via = found.v.split(",");
+  if (found.k !== null) heard.key = found.k;
+  return heard;
+}
+
+/** Whether a text is the proof of a card, as its start says, rather than a card or anything else. */
+export function isProof(text) {
+  return typeof text === "string" && text.startsWith(PROOF_KIND);
+}
+
+/** Whether a, 32 bytes little endian, is below b. */
+function below(a, b) {
+  for (let i = 31; i >= 0; i--) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
+}
+
+function smallOrder(encoded) {
+  const masked = Buffer.from(encoded);
+  masked[31] &= 0x7f;
+  return SMALL_ORDER.includes(masked.toString("hex"));
+}
+
+/**
+ * Whether signature is the Ed25519 signature over data by the key, by libsodium's rules: the key canonical and not of
+ * small order, S below L, and R not of small order, and only then the verification itself, by node:crypto. Anything that
+ * goes wrong in it is a signature that does not fit.
+ */
+function strictVerify(key, data, signature) {
+  const raw = Buffer.from(key, "base64url");
+  if (raw.length !== 32 || signature.length !== 64) return false;
+  const masked = Buffer.from(raw);
+  masked[31] &= 0x7f;
+  if (!below(masked, P_LE) || smallOrder(raw)) return false;
+  if (!below(signature.subarray(32), L_LE) || smallOrder(signature.subarray(0, 32))) return false;
+  try {
+    return verify(null, data, createPublicKey({ format: "jwk", key: { kty: "OKP", crv: "Ed25519", x: key } }), signature) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * verified when proof is the signature over the card text by the key it carries, and invalid_proof otherwise.
+ *
+ * text is a card read takes. The rules are libsodium's, as aamio-python and aamio-php verify: the key canonical and not
+ * of small order, S below L, and R not of small order. Encodings that other libraries let through are in the vectors.
+ */
+export function signature(text, proof) {
+  const key = read(text).key;
+  if (key === undefined || typeof proof !== "string" || proof.length !== PROOF_BYTES || !proof.startsWith(PROOF_PREFIX)) return "invalid_proof";
+  const encoded = proof.slice(PROOF_PREFIX.length);
+  if (!SIGNATURE.test(encoded)) return "invalid_proof";
+  const raw = Buffer.from(encoded, "base64url");
+  if (raw.toString("base64url") !== encoded) return "invalid_proof";
+  return strictVerify(key, Buffer.from(SIGNING_INPUT + text, "latin1"), raw) ? "verified" : "invalid_proof";
+}
+
+/**
+ * What a card and the proof beside it are in format 1, the first that applies: invalid_card, unverified when proof is
+ * null, invalid_proof, expired when now is at or past t, or verified. The shared vectors hold every edition to it.
+ */
+export function check(text, proof, now) {
+  if (typeof text !== "string" || text.length > MAX_BYTES || !PRINTABLE.test(text)) return "invalid_card";
+  let found;
+  try {
+    found = read(text);
+  } catch (error) {
+    if (!(error instanceof NotUnderstood)) throw error;
+    return "invalid_card";
+  }
+  if (proof === null || proof === undefined) return "unverified";
+  if (signature(text, proof) !== "verified") return "invalid_proof";
+  if (found.expires_at !== null && now >= found.expires_at) return "expired";
+  return "verified";
 }

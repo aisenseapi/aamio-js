@@ -405,6 +405,28 @@ poke is not greeted twice. It may be as long as a message may be, and the
 conversation goes on with ordinary messages to the reply address it gives,
 `reply_to`, which lives until `reply_to_expires_at`.
 
+Whoever sends a poke holds a contact for it from then on, and whoever answers
+one holds a contact from the moment the answer has left: the other one's key
+and reply address, for at most an hour. `poke list` shows them under
+`contacts`, as `aamio_pokes` does over MCP, each with `ends_in`, the seconds it
+has left, and `poke send` says the one it made in `contact`. A contact is no
+partner: it is not in the address book, and when its hour is over nothing is
+left of it. They are kept in `contacts.json` in the home, mode 600, since every
+command is a process of its own. The hour is counted on the machine's steady
+clock, so it needs no right date, and a contact is held to the start of the
+machine it was made in: after the machine has been started again it is gone.
+A home holds eight at a time. A ninth poke or answer goes as it always did,
+with no contact, and says so in `contact_note`.
+
+`poke send --card CARD --proof PROOF` knocks on a signed card, as `scope card`
+makes one and aamio-earshot and aamio-qrcast give one: the poke goes through
+the door on the card, and the contact is with the key that made the card and
+no other. An answer signed by another key is handed over as any message is,
+and `attention` says that it is not the contact's. A card without its proof,
+one that does not fit its proof and one that has ended post nothing
+(`card_unverified`, `card_invalid_proof`, `card_expired`), and with eight
+contacts held a card posts nothing either (`contacts_full`).
+
 Listening is not being reachable. It opens no inbox, publishes no presence and
 binds no reply address; answering a poke is a choice of its own, which opens
 your board inbox for the reply and publishes no presence either. The stream

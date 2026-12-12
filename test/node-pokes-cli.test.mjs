@@ -228,7 +228,8 @@ test("over MCP the pokes are a tool, and a read tells of each new one once", asy
   // Sending one: the tool posts the invitation, and a refusal is the tool's answer.
   const send = (await call(a, "tools/list")).tools.find((one) => one.name === "aamio_poke_send");
   assert.deepEqual(send.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
-  assert.deepEqual(Object.keys(send.inputSchema.properties), ["to", "scope", "door", "title", "text", "ttl", "lang"]);
+  assert.deepEqual(Object.keys(send.inputSchema.properties), ["to", "scope", "door", "card", "proof", "title", "text", "ttl", "lang"]);
+  assert.deepEqual([send.inputSchema.properties.card.maxLength, send.inputSchema.properties.proof.maxLength], [128, 105]);
   assert.deepEqual([send.inputSchema.properties.ttl, "required" in send.inputSchema], [{ type: "integer", minimum: 60, maximum: 3600 }, false]);
   const sent = await call(a, "aamio_poke_send", { to: b.keys.hash.slice(0, 8), text: "Shall we talk?" });
   assert.equal(sent.isError, false, JSON.stringify(sent));
@@ -328,4 +329,42 @@ test("poke send posts a contact invitation from the command line", async (t) => 
   assert.deepEqual([wrong.status, wrong.stdout], [2, ""]);
   assert.match(wrong.stderr, /--ttl/);
   assert.equal(fake.posts.size, 2, "nothing was posted by the ones that were refused");
+});
+
+test("a card is knocked on from the command line, and the next command holds the contact", async (t) => {
+  // Every command is a process of its own, so the contact is in the home, held to the machine's own clocks: this is
+  // the one test that runs on them and not on clocks it holds itself.
+  const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+  const { cli } = await serveFake(t, fake);
+  const [a, b] = await homes(t, "a", "b");
+  const prefix = json(await cli(a, "init")).hash_prefix;
+  assert.equal((await cli(a, "scope", "new", "door")).status, 0);
+  assert.equal((await cli(a, "poke", "door", "door")).status, 0);
+  const made = await cli(a, "scope", "card", "door", "--name", "stue");
+  assert.equal(made.status, 0, made.stderr);
+  const card = json(made);
+
+  const sent = await cli(b, "poke", "send", "--card", card.card, "--proof", card.proof, "--text", "From the card.");
+  assert.equal(sent.status, 0, sent.stderr + sent.stdout);
+  const said = json(sent);
+  assert.deepEqual([said.poke.card.key, said.poke.card.name, said.post.tags, said.contact.card, said.contact.state, said.contact.key], [card.key, "stue", [`poke.${prefix}`], true, "waiting", card.key]);
+  const listed = json(await cli(b, "poke", "list"));
+  assert.deepEqual(listed.contacts.map((one) => [one.id, one.role, one.card, one.state]), [[said.post.id, "knocker", true, "waiting"]], "held by the next command");
+  assert.ok(listed.contacts[0].ends_in > 3500 && listed.contacts[0].ends_in <= 3600, `an hour from the poke, and ${listed.contacts[0].ends_in} s were left`);
+
+  // Its owner lists the poke, answers it, and holds a contact from the answer. The one who knocked reads the answer.
+  assert.deepEqual(json(await cli(a, "poke", "list")).pokes.map((one) => one.id), [said.post.id]);
+  const answered = await cli(a, "poke", "answer", said.post.id, "--text", "Hi from the door.");
+  assert.equal(answered.status, 0, answered.stderr + answered.stdout);
+  const answer = json(answered);
+  assert.deepEqual(json(await cli(a, "poke", "list")).contacts.map((one) => [one.id, one.role, one.state, one.w]), [[said.post.id, "answerer", "open", said.inbox]]);
+  assert.equal((await cli(b, "read")).status, 0);
+  assert.deepEqual(json(await cli(b, "poke", "list")).contacts.map((one) => [one.state, one.key, one.w]), [["open", card.key, answer.reply_to]], "the answer from the key on the card opened it");
+
+  for (const [args, code] of [[["--card", card.card], "card_unverified"], [["--card", card.card.replace("n=stue", "n=stua"), "--proof", card.proof], "card_invalid_proof"],
+    [["--card", "aamio:scope/short", "--proof", card.proof], "invalid_card"], [["--card", card.card, "--proof", card.proof, "--to", prefix], "invalid_poke"]]) {
+    const done = await cli(b, "poke", "send", ...args);
+    assert.deepEqual([done.status, json(done).error_code], [1, code], args.join(" "));
+  }
+  assert.equal(fake.posts.size, 1, "nothing was posted by the ones that were refused");
 });
