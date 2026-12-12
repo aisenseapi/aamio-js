@@ -8,10 +8,11 @@ import { CarryRefused } from "./carry.js";
 import { DEFAULT_POLICY, appendRecord, archiveName, archiveNames, archiveStatus, archivedRecords, isSafeLabel, pruneArchive, readPolicy } from "./node-archive.js";
 import * as cards from "./node-cards.js";
 import { readKeys } from "./node-identity.js";
-import { Service as TransportService, timing as transportTiming } from "./node-transports.js";
+import { Service as TransportService, bind as transportBind, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
 import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
 import { CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
+import { CODE as PAIR_CODE, NUMBER_BYTES as PAIR_NUMBER_BYTES, PAIR_NOTED, PAIR_TEXT, isPairId, pairChosen, pairConfirm, pairJoin, pairMessage, pairNext, pairOf, pairOffer, pairRead, pairRefuse, pairReveal, pairSaid, pairStart, pairTake, pairTold } from "./node-pair.js";
 import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
 import { replaceFile } from "./node-replace.js";
 import { SCOPE_NOT_SAVED, checkAccess, checkScopeName, longerForm, removedShares, scopeAddPlan, scopeCalled, scopeRemovePlan, scopeView, sharedScopeName, takenFrom, usableScopes, withoutScopeKey } from "./node-scopes.js";
@@ -463,6 +464,25 @@ export function checkLabel(label) {
 export function checkChannelTtl(ttl) {
   if (!Number.isInteger(ttl) || ttl < CHANNEL_TTL_MIN || ttl > CHANNEL_TTL_MAX) throw runtimeError("invalid_ttl", `a channel lives a whole number of seconds from ${CHANNEL_TTL_MIN} to ${CHANNEL_TTL_MAX}`);
   return ttl;
+}
+
+// A new partner's name, the same on the command line, over MCP and in a pairing, in all three runtimes: at most 32
+// letters, digits, dots, dashes and underscores, with a letter or a digit first. A card's name is one too. A name
+// that is in an address book already is left as it is, and can be given again to replace its key.
+const NEW_NAME = /^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,31}$/u;
+export const NEW_PARTNER_NAME = "a new partner's name is 1 to 32 letters, digits, dots, dashes and underscores, starting with a letter or a digit. "
+  + "A name that is in the address book already stays as it is, and is given exactly to replace its key";
+// A door made for one invitation is held for this long after its card has ended: a poke sent with the card just
+// before that lives for up to an hour on the board, and the door is read until none can be left.
+export const DOOR_ONCE_GRACE = 3600;
+
+export function isNewPartnerName(name) {
+  return typeof name === "string" && NEW_NAME.test(name);
+}
+
+/** A partner's name as any partner's may be, in the address book already or not. Throws invalid_name. */
+function checkPartnerName(name) {
+  if (typeof name !== "string" || !NAME.test(name)) throw runtimeError("invalid_name", NEW_PARTNER_NAME);
 }
 
 /** A partner's name and key as partnerAdd takes them, checked where nothing has been opened yet. Throws invalid_name or invalid_key. */
@@ -1259,6 +1279,7 @@ export class NodeRuntime {
   /** A partner into the address book, and into the inbox at once: an inbox that does not name the key is replaced by one that does. */
   async partnerAdd(name, key) {
     checkPartner(name, key);
+    if (!this.partners.some((p) => p.name === name) && !isNewPartnerName(name)) throw runtimeError("invalid_name", NEW_PARTNER_NAME);
     const near = this.partners.find((p) => p.name !== name && p.name.toLowerCase() === name.toLowerCase() && p.key !== key);
     if (near) throw runtimeError("ambiguous_partner", `${near.name} is in the address book with another key, and ${name} differs from it only in upper and lower case, which would make a send by name a guess. Choose another name.`);
     // The new book counts only once partners.json holds it. Put in place
@@ -1382,11 +1403,18 @@ export class NodeRuntime {
    * medium asked for where this machine's transport for it says it is reached (node-cards.js). Nothing else is ever
    * signed, so a caller over MCP cannot have the key vouch for an address or a route of somebody else's.
    */
-  async scopeCard(scope, { name = null, validFor = null, via = null } = {}) {
+  async scopeCard(scope, { name = null, validFor = null, via = null, once = false } = {}) {
+    if (typeof once !== "boolean") throw runtimeError("invalid_once", "once is true or false: whether the scope is a door for this one invitation");
     const entry = this.scopeNamed(scope);
     if (!entry.key || entry.made_here !== true) {
       throw runtimeError("scope_not_made_here", `only a scope made in this home has its card signed, and ${entry.name} was added here, or made before scope new kept `
         + "that it was. Make one with aamio scope new NAME (aamio_scope_new) and sign that one's card");
+    }
+    // A door that stays is not made a door for one invitation: the first pairing through it would take it out of the
+    // home, with its key. A scope that is one already gets a card more, and the later end counts.
+    if (once && !Number.isInteger(entry.once) && (await this.pokes.alone(() => this.pokes.state())).doors.includes(entry.name)) {
+      throw runtimeError("scope_is_a_door", `${entry.name} is a door already, one that stays, and a door for one invitation is taken out of this home, with its key, when the invitation is over. `
+        + "Make a scope for the invitation with aamio scope new NAME (aamio_scope_new), and its card with aamio scope card NAME --once");
     }
     if (name !== null && name !== undefined && name !== "" && (typeof name !== "string" || !cards.NAME.test(name))) {
       throw runtimeError("invalid_name", "the card's name is a hint the readers may keep the scope under: 1 to 32 letters, digits, dots, underscores and "
@@ -1425,12 +1453,24 @@ export class NodeRuntime {
       throw runtimeError("card_too_long", `the card would be ${text.length} bytes, and a card is at most ${cards.MAX_BYTES}, as one sound carries: shorten the name or leave it out, `
         + "or name fewer media");
     }
+    const made = { scope: entry.name, card: text, proof: cards.proof(this.keys, text), key: this.keys.public, bytes: text.length, expires_at: expires };
+    if (once) {
+      const held = this.scopeNamed(scope);
+      // The latest end of the cards made for it: the door is read until no poke sent with any of them is left.
+      const until = Number.isInteger(held.once) ? Math.max(expires, held.once) : expires;
+      await this.keepScopes(this.scopes.map((one) => (one === held ? { ...one, once: until } : one)), this.scopesAside, `the scope ${held.name} was not made a door for one invitation, and no card was made`);
+      await this.pokes.setDoor(held.name, true);
+      made.once = true;
+      made.door_until = until + DOOR_ONCE_GRACE;
+    }
     return {
-      scope: entry.name, card: text, proof: cards.proof(this.keys, text), key: this.keys.public, bytes: text.length, expires_at: expires,
+      ...made,
       note: "Signed with this home's key. Show both with aamio addon qrcast show-signed CARD PROOF, or play them with aamio addon earshot "
         + "broadcast-signed CARD PROOF (aamio_addon_qrcast_show_signed and aamio_addon_earshot_broadcast_signed over MCP). "
         + "A reader that checks sees that whoever holds this key made this card, and not whose key it is: the partner list or Domain Keys says that. Anyone can show a copy until it ends, and the scope's address does "
-        + "not end, so use a new scope for the next room or occasion.",
+        + "not end, so use a new scope for the next room or occasion."
+        + (once ? " The scope is a door for this one invitation: every need in it is a poke for you, and it is taken out of this home, with its key, "
+          + "when a pairing has been done through it, or an hour after the card has ended." : ""),
     };
   }
 
@@ -1898,7 +1938,15 @@ export class NodeRuntime {
       if (readable) throw runtimeError("readable_with_key", `${bound.name} is a partner, and what goes to a partner is sealed to their key. Leave readable out: it is for an inbox whose owner holds no key, as one opened through the hosted endpoint at aamio.at`);
       return this.#sendCarried(bound, { text, data, re, archivedData });
     }
-    const { w, key, partner } = readable ? { w: this.#readableAddress(to), key: null, partner: null } : await this.recipient(to);
+    const target = readable ? { w: this.#readableAddress(to), key: null, partner: null } : await this.recipient(to);
+    return this.sendTo(target, { text, data, re, archivedData, allowSecret });
+  }
+
+  /**
+   * One message written to w: sealed to key, or readable when key is null. partner is the one presence is asked again
+   * for when that address has gone, and null for an address given as it is, as a contact's.
+   */
+  async sendTo({ w, key, partner }, { text = null, data = null, re = null, archivedData = null, allowSecret = false } = {}) {
     // What the inbox asks of writers is read before anything is stored: a
     // requirement this client cannot meet stops here, as a GateStop.
     let advice = await this.client.planFor(w);
@@ -2998,7 +3046,9 @@ export class NodeRuntime {
    * board inbox is waited on, and the others are asked once.
    */
   async boardPoll(wait = 0) {
-    return this.outerRead(() => this.boardPollHeld(wait));
+    const collected = await this.outerRead(() => this.boardPollHeld(wait));
+    await this.pairsFinish();
+    return collected;
   }
 
   /** boardPoll, as one read for the archive. */
@@ -3252,6 +3302,8 @@ export class NodeRuntime {
   /** The live pokes for this key, and where they are listened for. */
   async pokeList() {
     const note = await this.pokesFresh();
+    // After the board was read: a door made for one invitation goes when no poke sent with its card can be left.
+    await this.doorsOnceTidy();
     const state = await this.pokes.alone(() => this.pokes.state());
     const { where, leftOut } = this.pokes.places(state);
     const found = await this.pokes.live();
@@ -3464,6 +3516,359 @@ export class NodeRuntime {
     const [wall, steady, boot] = this.clocks();
     const shown = contactSummary(record, contactLeft(record, wall, steady, boot));
     this.note("contact " + postId, "contact_open", `Poke ${postId} was answered by the key with prefix ${shown.hash_prefix}${record.card === true ? ", the key its card named" : ""}. You are in contact for ${shown.ends_in} more seconds${shown.w ? `, at the reply address ${shown.w}` : ""}.`, channel.w);
+  }
+
+  // ------------------------------------------------------------------------------------------------- pairing --
+  //
+  // The last step of a first contact: two keys in contact become partners, when each owner has said the six digits the
+  // other side shows (node-pair.js). Here the pairing is kept with its contact, its steps are sent and read, and the
+  // partner is written. A read sends nothing: every step leaves in a pokePair the owner asked for.
+
+  /**
+   * work run when every step asked for before it, for the same contact, has finished: one turn for each contact's
+   * pairing, held while a step is decided and sent.
+   */
+  async pairTurn(postId, work) {
+    const turns = (this.pairTurns ??= new Map());
+    const before = turns.get(postId) ?? Promise.resolve();
+    let finished;
+    const turn = new Promise((resolve) => { finished = resolve; });
+    const mine = before.then(() => turn);
+    turns.set(postId, mine);
+    await before;
+    try {
+      return await work();
+    } finally {
+      finished();
+      if (turns.get(postId) === mine) turns.delete(postId);
+    }
+  }
+
+  /** The live contact with this id, the one of a poke sent from here before one answered here, or null. */
+  async contactRecordOf(postId) {
+    const held = (await this.contactsHeld()).filter((one) => isObject(one) && one.id === postId);
+    return held.find((one) => one.role === "knocker") ?? held[0] ?? null;
+  }
+
+  /**
+   * Write a pairing down with its contact before its step is sent. One that cannot be written is not begun: on the
+   * command line the next command is another process, which would know nothing of a number this one locked.
+   */
+  async pairKeep(record, pair) {
+    const absent = !Object.hasOwn(record, "pair");
+    const before = record.pair;
+    record.pair = pair;
+    try {
+      await this.saveJson("contacts.json", { version: 1, contacts: this.contacts });
+    } catch (error) {
+      if (absent) delete record.pair;
+      else record.pair = before;
+      if (error?.code === "runtime_closed") throw error;
+      throw runtimeError("not_saved", `contacts.json could not be written (${error?.code || error?.message || error}), so nothing was sent and the pairing is as it was. ${this.writeAdvice(error)}`);
+    }
+  }
+
+  /**
+   * Send one step to the contact, sealed, and keep which message carried it: a step that could not be delivered is in
+   * the outbox, and goes again as the same bytes with aamio outbox retry.
+   */
+  async pairSend(postId, key, w, message) {
+    let failed = null;
+    let messageId = null;
+    try {
+      messageId = (await this.sendTo({ w, key, partner: null }, { text: PAIR_TEXT, data: { aamio_pair: message } })).message_id ?? null;
+    } catch (error) {
+      if (error?.code !== "send_failed") throw error;
+      failed = error;
+      messageId = error.message_id ?? null;
+    }
+    const record = await this.contactRecordOf(postId);
+    const pair = pairOf(record);
+    if (pair !== null && isObject(pair.out) && pair.out.step === message.step) {
+      record.pair = { ...pair, out: { step: message.step, id: messageId } };
+      await this.contactsWrite();
+    }
+    if (failed !== null) throw failed;
+  }
+
+  /**
+   * What the partner is to be called here: the name given, else the one this key has in the address book, else the
+   * card's. A new name is held to what a new partner's name is, and never takes another partner's.
+   */
+  pairName(record, name) {
+    const known = this.partnerByKey(record.key);
+    let chosen = name;
+    if (chosen === null || chosen === undefined) {
+      chosen = known ? known.name : record.name ?? null;
+      if (typeof chosen !== "string" || !chosen) {
+        throw runtimeError("pair_name_needed", `say what this partner is to be called here, with the code: aamio poke pair ${record.id} --code DIGITS --name NAME`);
+      }
+    }
+    const named = this.partners.find((p) => p.name === chosen) ?? null;
+    if (named !== null && named.key !== record.key) {
+      throw runtimeError("pair_name_taken", `${chosen} is in the address book with another key, and a pairing never takes a name from a partner. Give another name`);
+    }
+    if (named === null && !isNewPartnerName(chosen)) throw runtimeError("invalid_name", NEW_PARTNER_NAME);
+    return chosen;
+  }
+
+  /** The media this machine has an enabled transport for, as [medium, transport], by transport name. None of them is started. */
+  async mediaHere() {
+    try {
+      return (await this.transportService().mediaForAddons()).map((one) => [one.medium, one.transport]);
+    } catch (error) {
+      // This runtime writes no log lines, so it is said where the owner reads what went wrong.
+      this.note("transports", "pair_failed", `The transports of this home could not be read (${error?.name ?? "Error"}), so the pairing offers the internet alone.`);
+      return [];
+    }
+  }
+
+  /**
+   * Become partners with a contact, when both owners want it: the next step of the pairing, or this owner's word.
+   *
+   * postId is the id of a contact, as poke list shows it: the poke the two met over. Called alone it does the step that
+   * is due: it asks, when no pairing has begun, joins, when the other side asked, or shows its number when theirs has
+   * come, and says where the pairing stands. From then both sides show six digits, and each owner gets the other
+   * side's by a way of their own, side by side or read aloud. code is those digits as the other side shows them: when
+   * they are the ones this side shows too, that is this owner's yes, and name is what the partner is called here. The
+   * partner is written only when this owner has said yes and the other one's yes has come, with the medium the card
+   * named bound when both machines have a transport for it. refuse is this owner's no. A contact has one pairing:
+   * however it ends, a new one needs a new poke.
+   */
+  async pokePair(postId, { code = null, name = null, refuse = false } = {}) {
+    const given = (value) => value !== null && value !== undefined;
+    if (typeof postId !== "string" || !postId || postId.length > 256 || !postId.isWellFormed()) {
+      throw runtimeError("invalid_pair", "id is the id of a contact, as poke list shows it under contacts");
+    }
+    if (typeof refuse !== "boolean" || (refuse && (given(code) || given(name)))) throw runtimeError("invalid_pair", "a no is said alone, with no code and no name beside it");
+    let digits = null;
+    if (given(code)) {
+      digits = typeof code === "string" ? code.replaceAll(" ", "") : "";
+      if (!PAIR_CODE.test(digits)) throw runtimeError("invalid_pair", "code is the six digits the other side shows");
+    }
+    if (given(name) && digits === null) throw runtimeError("invalid_pair", "a name is given with the code: it is what the partner is called here once both of you have said yes");
+    if (given(name)) checkPartnerName(name);
+    await this.pairsFinish();
+    const did = await this.pairTurn(postId, async () => {
+      const record = await this.contactRecordOf(postId);
+      if (record === null) {
+        throw runtimeError("contact_not_found", `no live contact with id ${postId} here, so there is nobody to pair with. aamio poke list shows the contacts there are, `
+          + "and one lives for at most an hour");
+      }
+      let pair = pairOf(record);
+      const todo = pairNext(pair);
+      const key = typeof record.key === "string" && record.key ? record.key : null;
+      const w = contactReplyAddress(record.w);
+      let message = null;
+      let done = "nothing";
+      if (todo !== "done" && todo !== "over") {
+        if (key === null || w === null) throw runtimeError("pair_not_open", `poke ${postId} has not been answered yet, so there is nobody to pair with. A read brings the answer in when it has come`);
+        if (!isPairId(postId)) {
+          throw runtimeError("pair_not_possible", "the id of this contact is not one a pairing can be made over, so nothing was sent. aamio partner add NAME KEY adds them by hand");
+        }
+      }
+      if (refuse) {
+        if (pair === null) throw runtimeError("pair_not_begun", "no pairing has begun with this contact, so there is nothing to say no to");
+        if (todo !== "done" && todo !== "over") {
+          [pair, message] = pairRefuse(pair, postId);
+          done = "said_no";
+        }
+      } else if (digits !== null) {
+        if (["start", "join", "reveal"].includes(todo) || (todo === "wait" && pair.said === null)) {
+          throw runtimeError("pair_no_code", `the six digits are not ready on this side yet, so there is nothing to compare. aamio poke pair ${postId} does the step that is due and says where the pairing stands`);
+        }
+        if (todo === "show") {
+          if (digits !== pair.code) {
+            throw runtimeError("pair_code_differs", "those are not the six digits this side shows, so nothing was said. If they were typed wrong, give them again. If the other side "
+              + `really shows other digits than this side, somebody may stand between you: aamio poke pair ${postId} --no ends it, and nobody is added`);
+          }
+          const chosen = this.pairName(record, name);
+          const offer = pairOffer(record.role, record.via, (await this.mediaHere()).map(([medium]) => medium));
+          [pair, message] = pairConfirm(pair, postId, chosen, offer);
+          done = "said_yes";
+        }
+      } else if (todo === "start") {
+        [pair, message] = pairStart(postId, this.keys.public, key, randomBytes(PAIR_NUMBER_BYTES).toString("hex"));
+        done = "asked";
+      } else if (todo === "join") {
+        [pair, message] = pairJoin(pair, postId, randomBytes(PAIR_NUMBER_BYTES).toString("hex"));
+        done = "joined";
+      } else if (todo === "reveal") {
+        [pair, message] = pairReveal(pair, postId, this.keys.public, key);
+        done = "showed";
+      }
+      if (message !== null) {
+        await this.pairKeep(record, { ...pair, out: { step: message.step, id: null } });
+      } else if (pair !== null && isObject(pair.out) && (pair.out.id ?? null) === null && todo !== "done") {
+        // A step written down that never left, as when the process ended between the two: it goes now.
+        message = pairMessage(pair, postId);
+        if (message !== null) done = "sent_again";
+      }
+      if (message !== null) await this.pairSend(postId, key, w, message);
+      return done;
+    });
+    await this.pairsFinish();
+    return this.pairSaid(postId, did);
+  }
+
+  /**
+   * What the partner of a pairing would be called here: the name given, else the one the key has in the address book,
+   * else the card's, held to what a new partner's name is. For a surface that names it to the user before the user's
+   * word is said.
+   */
+  async pokePairName(postId, name = null) {
+    const record = await this.contactRecordOf(postId);
+    if (record === null) throw runtimeError("contact_not_found", `no live contact with id ${postId} here, so there is nobody to pair with`);
+    return this.pairName(record, name);
+  }
+
+  /** What a pokePair answers: the contact as it stands, what this call did, and what comes next. */
+  async pairSaid(postId, did) {
+    const record = await this.contactRecordOf(postId);
+    if (record === null) return { contact: null, did, note: "The contact's time ran out, and its pairing with it. Nobody was added: a new pairing needs a new poke." };
+    const [wall, steady, boot] = this.clocks();
+    const shown = contactSummary(record, contactLeft(record, wall, steady, boot));
+    const out = pairOf(record)?.out ?? null;
+    const entry = isObject(out) && typeof out.id === "string" && Object.hasOwn(this.outbox, out.id) ? this.outbox[out.id] : null;
+    const answer = { contact: shown, did, note: pairSaid(postId, shown.pair ?? null) };
+    if (isObject(entry) && outboxOutcome(entry) !== "delivered") {
+      // The step this side sent last is still in the outbox: nothing goes on until it has left.
+      answer.outbox = {
+        message_id: entry.id, outcome: outboxOutcome(entry),
+        note: `The last step from this side has not been delivered. aamio outbox retry --id ${entry.id} sends the same bytes again.`,
+      };
+    }
+    return answer;
+  }
+
+  /**
+   * A verified message that carries a step of a pairing: what it was is put in its place for whoever reads the
+   * message, and a sealed step from the key its contact is with moves the pairing on. Nothing is sent from here.
+   */
+  async pairCame(channel, entry) {
+    const data = entry.body.data;
+    if (!isObject(data) || !Object.hasOwn(data, "aamio_pair")) return;
+    const raw = data.aamio_pair;
+    const named = isObject(raw) && typeof raw.id === "string" ? raw.id : null;
+    const step = isObject(raw) && typeof raw.step === "string" ? raw.step : null;
+    const put = (taken, note) => {
+      data.aamio_pair = { id: named, step, taken, note };
+    };
+    const [message, why] = pairRead(raw);
+    if (message === null) return put("not_read", `Not a step of a pairing this version reads (${why}), so it changes nothing.`);
+    if (entry.encrypted !== true) return put("not_sealed", "A step of a pairing is taken only sealed, and this one was not, so it changes nothing.");
+    if (entry.replay || entry.replay_unknown) return put("replay", "These bytes came before, so they change nothing.");
+    const record = await this.contactRecordOf(named);
+    if (record === null) return put("no_contact", "It names no live contact of this home, so it changes nothing.");
+    if (record.key !== entry.from_key) return put("not_the_contact", "It is not from the key the contact it names is with, so it changes nothing.");
+    const before = pairOf(record);
+    const [pair, taken] = pairTake(before, named, this.keys.public, entry.from_key, message);
+    if (pair !== before) {
+      record.pair = pair;
+      await this.contactsWrite();
+    }
+    put(taken, pairTold(taken, named));
+    if (Object.hasOwn(PAIR_NOTED, taken)) this.note("contact " + named, PAIR_NOTED[taken], `Pairing with the contact ${named}: ${pairTold(taken, named)}`, channel.w);
+  }
+
+  /**
+   * Write the partner of every pairing both owners have said yes to. Called where nothing is held: when a read has
+   * ended, and around a pokePair. What goes wrong costs that pairing its finish for now, and is said.
+   */
+  async pairsFinish() {
+    let due;
+    try {
+      due = (await this.contactsHeld()).filter((one) => pairOf(one)?.state === "agreed").map((one) => one.id);
+    } catch (error) {
+      this.note("contacts", "pair_failed", `The contacts of this home could not be looked at for pairings to finish (${error?.name ?? "Error"}).`);
+      return;
+    }
+    for (const postId of due) {
+      try {
+        await this.pairFinish(postId);
+      } catch (error) {
+        if (error?.code === "runtime_closed") throw error;
+        this.note("contact " + postId, "pair_not_finished", `Both of you have said yes in the pairing with the contact ${postId}, and the partner could not be written: ${String(error?.message ?? error).replace(/\.$/, "")}. `
+          + `aamio poke pair ${postId} tries again while the contact lives; aamio partner add NAME KEY adds them by hand.`);
+      }
+    }
+  }
+
+  /**
+   * The partner of one pairing both owners have said yes to: the key into the address book under the name its owner
+   * chose, the medium both have bound, and the door that was made for this one invitation taken out. Done again it
+   * changes nothing, so a finish that stopped halfway is finished by the next.
+   */
+  async pairFinish(postId) {
+    await this.pairTurn(postId, async () => {
+      const record = await this.contactRecordOf(postId);
+      const pair = pairOf(record);
+      if (pair === null || pair.state !== "agreed") return;
+      // This side's yes was written down and has not left the machine, as when the network was away or the process
+      // ended. The partner is written when it has, at the next aamio poke pair: otherwise this side would have a
+      // partner the other side never heard a yes from.
+      if (pair.out !== null && typeof pair.out === "object" && (pair.out.id ?? null) === null) return;
+      const key = record.key;
+      const role = record.role ?? null;
+      const cardVia = (Array.isArray(record.via) ? record.via : []).filter((one) => typeof one === "string");
+      const held = this.partnerByKey(key) ?? null;
+      const wanted = pair.name;
+      // Added by hand since, under a name of the owner's own, while the name said with the yes went to another
+      // partner: the book's name stands.
+      const name = held !== null && this.partners.some((p) => p.name === wanted && p.key !== key) ? held.name : this.pairName(record, wanted);
+      const medium = pairChosen(role, pair.via, pair.their_via);
+      if (held === null || held.name !== name) await this.partnerAdd(name, key);
+      let bound = null;
+      let unbound = null;
+      if (medium !== null) {
+        const transport = (await this.mediaHere()).find(([carried]) => carried === medium)?.[1] ?? null;
+        // Where the card said its owner is reached on that medium, for the one who knocked on it. The other side
+        // learns where the knocker is from the first envelope that comes over the transport.
+        const address = role === "knocker" ? cardVia.find((entry) => entry.split(":", 1)[0] === medium && entry.includes(":")) ?? null : null;
+        try {
+          if (transport !== null) {
+            const routes = this.transportService().config.routes(key);
+            if (address !== null || !routes.some((route) => route.transport === transport)) await transportBind(this, key, transport, null, address);
+            bound = transport;
+          }
+        } catch (error) {
+          unbound = `${name} could not be bound to ${transport} (${String(error?.message ?? error).replace(/\.$/, "")}), so messages to them go over the internet: `
+            + `aamio transport bind ${BARE_NAME.test(name) ? name : key} ${transport} binds it by hand.`;
+        }
+      }
+      const now = await this.contactRecordOf(postId);
+      if (now !== null) {
+        now.pair = { ...(pairOf(now) ?? pair), state: "done", name, bound };
+        await this.contactsWrite();
+      }
+      const said = `The contact ${postId} is your partner now, as ${name} in the address book${bound ? `, bound to ${bound}: messages to them go over it, and aamio transport unbind takes that back` : ""}.`;
+      this.note("contact " + postId, "pair_done", said + (unbound ? " " + unbound : ""));
+      if (role === "answerer") await this.doorsOnceTidy(postId);
+    });
+  }
+
+  /**
+   * Take out the doors that were made for one invitation and have served: the one a pairing was just done through,
+   * paired being the poke it began with, and every one whose card ended long enough ago that no poke sent with it is
+   * left on the board. Otherwise such doors would fill the places a listener follows.
+   */
+  async doorsOnceTidy(paired = null) {
+    try {
+      let through = [];
+      if (paired !== null) {
+        const kept = await this.pokes.record(paired);
+        through = (Array.isArray(kept?.origins) ? kept.origins : []).filter(isObject).map((one) => one.address).filter((address) => typeof address === "string" && address);
+      }
+      const now = this.now();
+      const due = this.scopes.filter((one) => one.made_here === true && Number.isInteger(one.once) && (through.includes(one.address) || now >= one.once + DOOR_ONCE_GRACE)).map((one) => one.name);
+      for (const name of due) {
+        await this.pokes.setDoor(name, false);
+        await this.scopeRemove(name);
+      }
+    } catch (error) {
+      if (error?.code === "runtime_closed") throw error;
+      this.note("pokes", "door_left", `A door made for one invitation could not be taken out (${error?.name ?? "Error"}: ${error?.message ?? error}). It is read as before; aamio scope remove NAME takes it out by hand.`);
+    }
   }
 
   /**
@@ -4032,6 +4437,11 @@ export class NodeRuntime {
         } catch (error) {
           this.note("contacts", "contact_failed", `The contacts of this home could not be looked at for message ${entry.seq} on ${channel.label} (${error?.name ?? "Error"}). The message is handed over as it is, and no contact was opened by it.`, channel.w);
         }
+        try {
+          await this.pairCame(channel, entry);
+        } catch (error) {
+          this.note("contacts", "pair_failed", `A step of a pairing in message ${entry.seq} on ${channel.label} could not be taken (${error?.name ?? "Error"}). The message is handed over as it is, and the pairing is as it was.`, channel.w);
+        }
       }
       for (const planned of bindings) {
         if (planned.conflict === null) {
@@ -4260,7 +4670,11 @@ export class NodeRuntime {
   async read({ wait = 0, limit = 50, maxBytes = null } = {}) {
     // The channels it reads one by one are one read for the archive: it is
     // tidied before the first, and not again until this returns.
-    return this.outerRead(() => this.readHeld({ wait, limit, maxBytes }));
+    const messages = await this.outerRead(() => this.readHeld({ wait, limit, maxBytes }));
+    // A pairing both owners have said yes to is written here, when the read holds nothing any more, so what it did is
+    // in the attention this read is followed by.
+    await this.pairsFinish();
+    return messages;
   }
 
   /** read, as one read for the archive. */

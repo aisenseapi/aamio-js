@@ -531,6 +531,53 @@ function signatureOf(texts, proofs, alone) {
   return proofs.length && alone ? "invalid_proof" : "unverified";
 }
 
+/** The card as it was signed and the proof that fits it, of the ways the card was seen written, or null. */
+function fitting(texts, proofs) {
+  for (const text of texts) {
+    for (const proof of proofs) {
+      if (card.signature(text, proof) === "verified") return { card: text, proof };
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether the core that asked knocks on a signed card and pairs a contact. It says so itself, as contact in what a
+ * request says of aamio, from the versions with aamio poke send --card and aamio poke pair. One that says nothing of it
+ * has neither, and is told of neither.
+ */
+function knocks(core) {
+  // A whole number of 1 or more, as JSON carries one: 1 and 1.0 are the same number in every runtime.
+  return typeof core === "object" && core !== null && !Array.isArray(core) && Number.isInteger(core.contact) && core.contact >= 1;
+}
+
+/**
+ * How whoever made a card with a key is knocked on, said and never done, to a core that knocks.
+ *
+ * A signed card is knocked on as it is, with its proof, and only the key on it can then be the contact. A card that
+ * came without a signature that fits it is not: anyone who can put a code in front of the camera could have shown it. Its write address alone is a door, as it always was.
+ */
+function knockOf(found, name, kind, signature, signed, core) {
+  if (found.key === undefined || !knocks(core)) return null;
+  if (signature !== "verified") {
+    const came = signature === "invalid_proof" ? "came with a signature that does not fit it" : "was seen without its signature";
+    return by(kind,
+      `aamio poke send --card knocks on a signed card only, and this one ${came}. With its write address alone: aamio scope add ${name} --address ${found.address}, then `
+      + `aamio poke send --door ${name}, which whoever reads the scope sees as a poke when they have marked it as a door.`,
+      `aamio_poke_send takes a signed card only, as card and proof, and this one ${came}. With its write address alone: aamio_scope_add with name ${name} and `
+      + `address ${found.address}, then aamio_poke_send with door ${name}, which whoever reads the scope sees as a poke when they have marked it as a door.`);
+  }
+  const media = (found.via ?? []).filter((entry) => entry !== card.INTERNET).map((entry) => card.mediumOf(entry));
+  const bound = media.length ? `, and binds ${media[0]} when both machines have a transport for it` : "";
+  return by(kind,
+    `aamio poke send --card "${signed.card}" --proof ${signed.proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key. From their `
+    + "answer the two of you are a contact for up to an hour, and no partner. aamio poke pair ID, with the id of your poke, then makes you partners when "
+    + `both owners find the same six digits on the two machines${bound}.`,
+    "aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key. "
+    + "From their answer the two of you are a contact for up to an hour, and no partner. aamio_poke_pair, with the id of your poke, then makes you "
+    + `partners when both users find the same six digits on the two machines, which each of them says in a form${bound}.`);
+}
+
 /**
  * What a card that names media or carries a key lets a reader do, said and never done: binding is the user's choice.
  *
@@ -595,7 +642,7 @@ export function seenText(text) {
  * from what is not understood, and says whether the card was signed: the card's own time still decides whether it is
  * good, with the same leeway for a clock as before.
  */
-function cardsSeen(texts, kind, now, media = null) {
+function cardsSeen(texts, kind, now, media = null, core = null) {
   const fresh = [];
   const old = [];
   const other = [];
@@ -636,8 +683,13 @@ function cardsSeen(texts, kind, now, media = null) {
       `aamio_scope_add with name ${name} and address ${found.address}, then aamio_board_post with scope ${name}. The post opens an inbox of its own, and an answer to it comes there: read it with aamio_read.`);
     const age = found.expires_at !== null ? ` It is good until ${when(found.expires_at)}.` : " It says no time it stops being good, so it may be a photo of any age.";
     const said = { status: "seen", card: found, signature, note: SEEN + age, next: steps };
-    if (signature === "verified") said.signed_by = found.key;
-    else if (signature === "invalid_proof") said.note += " A signature came with it that does not fit it.";
+    if (signature === "verified") {
+      said.signed_by = found.key;
+      // The card as it was signed and its proof, as text: what a knock takes, and what shows or plays them again.
+      said.signed = fitting(seenAs[0], proofs);
+    } else if (signature === "invalid_proof") said.note += " A signature came with it that does not fit it.";
+    const knock = knockOf(found, name, kind, signature, said.signed ?? null, core);
+    if (knock !== null) said.knock = knock;
     const bound = bindOf(found, name, media, signature);
     if (bound !== null) said.bind = bound;
     if (fresh.length > 1) said.also_seen = fresh.slice(1, SEEN_KEPT);
@@ -663,7 +715,7 @@ function cardsSeen(texts, kind, now, media = null) {
  * cannot be reached. A card is judged by the clock when it has been read, not
  * when the call began.
  */
-async function seenIn(data, pictureKind, kind, engine, decode, readLocal, clock, media = null) {
+async function seenIn(data, pictureKind, kind, engine, decode, readLocal, clock, media = null, core = null) {
   let used = engine;
   let reserve = null;
   let texts;
@@ -691,10 +743,10 @@ async function seenIn(data, pictureKind, kind, engine, decode, readLocal, clock,
     throw error;
   }
   if (!texts.length) return fallback({ status: "nothing_seen", reason: "nothing_seen", fix: NOTHING_HERE, engine: used }, reserve, "read");
-  return fallback({ ...cardsSeen(texts, kind, Math.floor(clock()), media), engine: used }, reserve, "read");
+  return fallback({ ...cardsSeen(texts, kind, Math.floor(clock()), media, core), engine: used }, reserve, "read");
 }
 
-export async function readFile(args, kind, decode, readLocal, clock, media = null) {
+export async function readFile(args, kind, decode, readLocal, clock, media = null, core = null) {
   let engine;
   try {
     engine = engineOf(args.engine);
@@ -737,7 +789,7 @@ export async function readFile(args, kind, decode, readLocal, clock, media = nul
   if (size > most || data.length > most) return refused("too_big", `${name} is over 10 MiB, more than is read. Send a smaller picture of the code.`);
   const pictureKind = reader.kindOf(data.subarray(0, 16));
   if (pictureKind === null) return refused("not_a_picture", `${name} is not a PNG, JPEG, GIF or WebP picture. Take the picture in one of those formats, or convert it.`);
-  return seenIn(data, pictureKind, kind, engine, decode, readLocal, clock, media);
+  return seenIn(data, pictureKind, kind, engine, decode, readLocal, clock, media, core);
 }
 
 /**
@@ -751,7 +803,7 @@ export async function readFile(args, kind, decode, readLocal, clock, media = nul
  * crooked is still read as signed, and a card without a key is said at once,
  * as before.
  */
-export async function scan(args, kind, frames, readFrame, clock, media = null) {
+export async function scan(args, kind, frames, readFrame, clock, media = null, core = null) {
   let seconds;
   let chosen;
   try {
@@ -778,7 +830,7 @@ export async function scan(args, kind, frames, readFrame, clock, media = null) {
       }
       for (const text of texts) if (card.isProof(text) && !proofs.includes(text)) proofs.push(text);
       if (texts.length) {
-        const said = cardsSeen([...texts.filter((text) => !card.isProof(text)), ...proofs], kind, Math.floor(clock()), media);
+        const said = cardsSeen([...texts.filter((text) => !card.isProof(text)), ...proofs], kind, Math.floor(clock()), media, core);
         if (said.status === "expired" || (said.status === "seen" && (said.signature === "verified" || said.card.key === undefined))) {
           return { ...said, engine: "local", frames: count, frame_size: [width, height] };
         }
@@ -831,8 +883,8 @@ export async function handle(request, seams = {}) {
   if ((kind === "command" && short === "show-signed") || (kind === "tool" && short === "show_signed")) {
     return answer(await showSigned(args, kind, display, now, write, request.own_key ?? null));
   }
-  if (short === "read") return answer(await readFile(args, kind, decode, readLocal, clock, request.media ?? null));
-  if (short === "scan") return answer(await scan(args, kind, frames, readFrame, clock, request.media ?? null));
+  if (short === "read") return answer(await readFile(args, kind, decode, readLocal, clock, request.media ?? null, request.aamio ?? null));
+  if (short === "scan") return answer(await scan(args, kind, frames, readFrame, clock, request.media ?? null, request.aamio ?? null));
   // A name is said as it is, and anything else as JSON, as Earshot says it: an object came out as [object Object].
   const said = (value) => (typeof value === "string" ? value : JSON.stringify(value ?? null));
   return answer(refused("unknown_call", `The add-on ${NAME} has no ${said(kind)} called ${said(name)}. aamio addon ${NAME} --help lists its commands, and aamio addon list its tools.`));

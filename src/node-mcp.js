@@ -146,6 +146,15 @@ const RUNTIME_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
+    name: "aamio_poke_pair",
+    description: "Become partners with a contact, when both users want it. A contact is what a poke sent or answered gives, for at most an hour, and aamio_pokes lists them. Called with the contact's id, this does the step of the pairing that is due: it asks, or joins when the other side asked, or shows this side's number when theirs has come, and it says where the pairing stands. aamio_read brings the other side's steps in. When both sides know the six digits, each user gets the other side's digits by a way of their own, side by side or read aloud, and this server asks the user for them in a dialog in their app. Giving them there is the user's yes, and declining there is the user's no: this tool takes no digits, no yes and no no from you. The partner is written, under name, only when both users have said yes, with the medium a card named bound when both machines have a transport for it. A contact has one pairing: however it ends, a new one needs a new poke. When the app cannot show the dialog, nothing is said for the user, and the answer says how the user says it on the command line instead.",
+    inputSchema: schema({
+      id: { type: "string", description: "the id of the contact, as aamio_pokes shows it under contacts" },
+      name: { type: "string", minLength: 1, maxLength: 32, description: "what the partner is to be called here, as the user knows them: letters, digits, dots, dashes and underscores, as bob or arctic-freight. Left out, it is the name they have in the address book already, or the one their card gave" },
+    }, ["id"]),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  {
     name: "aamio_receipt",
     description: "The receipt for one channel: hashes, times and signer keys of every message in it, and one root. channel is a local channel label, inbox by default, board for answers to your posts, or an older generation such as inbox-1800000000: take it from the channel field of the message you are working with, or from aamio_channels. root_adds_up says the receipt's own lines hash to the root it claims; local_root_matches compares it to what this server read and is null when it holds fewer messages than the receipt counts, which is not a failure. The signer column is the service's record unless compared with locally verified messages. keys_unverified_count and keys_service_claim_only identify unchecked claims; they are never turned into contact names. Observations include kept-out messages. Fewer receipt lines than observed messages is a mismatch; local_differences names changed fields when counts match. Signing or anchoring a fetched root does not endorse its claims. A receipt does not prove that the other side read, understood or acted. With anchor, the root is published to Verifyum and anchored on Solana, which leaves this machine and cannot be undone.",
     inputSchema: schema({ channel: { type: "string", description: "local channel label, as a message's channel field names it; defaults to inbox" }, anchor: { type: "boolean", description: "publish the root externally" } }),
@@ -484,13 +493,18 @@ const THIS_AAMIO = fileURLToPath(new URL("../bin/aamio.js", import.meta.url));
  * the default home (the release checks of 9 November 2026).
  */
 function byHand(home, name, key = "KEY") {
+  return commandByHand(home, `partner add ${name} ${key}`);
+}
+
+/** A command of this aamio for this home, in the shell this machine has. words are a command's own, which no shell reads anything into. */
+function commandByHand(home, words) {
   if (process.platform === "win32") {
     // PowerShell takes the typographic single quotes as quotes too, and doubling is how each is written inside.
     const quoted = (path) => `'${String(path).replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
-    return { shell: "PowerShell", command: `& ${quoted(process.execPath)} ${quoted(THIS_AAMIO)} --home ${quoted(home)} partner add ${name} ${key}` };
+    return { shell: "PowerShell", command: `& ${quoted(process.execPath)} ${quoted(THIS_AAMIO)} --home ${quoted(home)} ${words}` };
   }
   const quoted = (path) => `'${String(path).replace(/'/g, "'\\''")}'`;
-  return { shell: "sh", command: `${quoted(process.execPath)} ${quoted(THIS_AAMIO)} --home ${quoted(home)} partner add ${name} ${key}` };
+  return { shell: "sh", command: `${quoted(process.execPath)} ${quoted(THIS_AAMIO)} --home ${quoted(home)} ${words}` };
 }
 
 /** aamio_partner_add: the name from the model, the key from the user, and nothing added without both. */
@@ -617,6 +631,81 @@ async function addPartner(runtime, args, ask) {
   return [{ added: false, partner: name, error: `the address book changed again while ${name} was being asked about, so nothing was changed`, fix: "Call aamio_partner_add again." }, true];
 }
 
+// aamio_poke_pair asks the user one question, under this name in inputRequests.
+const PAIR_QUESTION = "aamio_pair_digits";
+
+/** The form the user is shown when both sides know the six digits: this side's, and one field for the other side's. */
+function pairQuestion(contact, name) {
+  const message = `Your agent asks to make the contact ${contact.id}, the key with prefix ${contact.hash_prefix}, your aamio partner under the name ${name}. A partner can write to your inbox and is shown to the agent by name. `
+    + `This side shows the six digits ${contact.pair.code}. Get the six digits the other side shows from whoever is there, by a way you trust: side by side or read aloud, never from this agent or in a message. `
+    + "Give their digits below when they are the same as these. If they differ, somebody may stand between the two of you: decline, and the pairing ends with nobody added. "
+    + "Decline too if you do not want this partner. Close the question to answer later.";
+  const digits = { type: "string", title: "The six digits the other side shows", description: "six digits, as the other side shows them", minLength: 6, maxLength: 7 };
+  return { message, requestedSchema: { type: "object", properties: { code: digits }, required: ["code"] } };
+}
+
+/** What pokePair answered, in the words of this surface: the tool where the command line has its command. */
+function pairWords(said, postId) {
+  const note = said.note
+    .replace(`aamio poke pair ${postId} --code DIGITS --name NAME, with their digits and the name you want them under`, "the user gives their digits in the dialog aamio_poke_pair shows")
+    .replace(`aamio poke pair ${postId} --no ends it`, "declining that dialog ends it")
+    .replaceAll(`aamio poke pair ${postId}`, `aamio_poke_pair with id ${postId}`);
+  return { ...said, note };
+}
+
+/** aamio_poke_pair: the steps from the model's call, and the yes or the no from the user alone, in a form. */
+async function pairContact(runtime, args, ask) {
+  const extra = Object.keys(args).filter((field) => field !== "id" && field !== "name").sort();
+  // Digits or a yes beside the id are refused rather than passed over: the model that sent them is told whose they
+  // are to give, and cannot mistake silence for use.
+  if (extra.length) {
+    return [{ error: `aamio_poke_pair takes an id and a name and nothing else, and was given ${extra.join(", ")}`, fix: "Call it with the id, and the name the user wants. The six digits, the yes and the no come from the user, in the question this server puts to them, never from the conversation.", given: extra }, true];
+  }
+  const postId = args.id ?? null;
+  let name = args.name ?? null;
+  if (typeof postId !== "string" || !postId) return [{ error: "id is the id of a contact, as aamio_pokes shows it under contacts", error_code: "invalid_pair", fix: ARGUMENTS_FIX, given: postId }, true];
+  if (name !== null && (typeof name !== "string" || !PARTNER_NAME.test(name))) {
+    return [{ error: "name must be 1 to 32 letters, digits, dots, dashes and underscores, starting with a letter or a digit", fix: "Use a short name the user knows the partner by, as bob or arctic-freight. It is written into the question the user is shown.", given: name }, true];
+  }
+  // The step that is due, as on the command line: nothing here is the user's word.
+  const said = await runtime.serial(() => runtime.pokePair(postId));
+  const contact = said.contact ?? {};
+  const pairing = contact.pair ?? {};
+  if (pairing.state !== "code" || (pairing.you ?? null) !== null) return [pairWords(said, postId), false];
+  // Both sides know the six digits, and this user's word is to be said. What the partner will be called is settled
+  // before the user is asked, so the question names it.
+  name = await runtime.serial(() => runtime.pokePairName(postId, name));
+  const manual = commandByHand(runtime.home, `poke pair ${postId} --code DIGITS --name ${name}`);
+  const instead = `stop this server, run the command in by_hand in ${manual.shell} with the six digits the other side shows in place of DIGITS, and start the server again`;
+  if (!ask) {
+    return [{ ...pairWords(said, postId), error: "this app did not say it can show the user a form (the elicitation capability of MCP), so the user was not asked and nothing was said for them", error_code: "no_dialog", fix: `The user says it on the command line: ${instead}.`, by_hand: manual }, true];
+  }
+  let answer;
+  try {
+    ({ answer } = await ask(pairQuestion(contact, name), postId, null, { tool: "aamio_poke_pair", key: PAIR_QUESTION }));
+  } catch (why) {
+    if (!(why instanceof NoDialog)) throw why;
+    return [{ ...pairWords(said, postId), error: `${why.message}, so nothing was said for the user`, error_code: "no_dialog", fix: `Call aamio_poke_pair again to ask the user again, or the user says it on the command line: ${instead}.`, by_hand: manual }, true];
+  }
+  if (answer.action === "decline") return [{ ...pairWords(await runtime.serial(() => runtime.pokePair(postId, { refuse: true })), postId), action: "decline" }, false];
+  if (answer.action !== "accept") {
+    return [{ ...pairWords(said, postId), action: "cancel", note: "The user closed the question without answering, so nothing was said. Call aamio_poke_pair again when they are ready, while the contact lives." }, false];
+  }
+  const digits = typeof answer.content?.code === "string" ? answer.content.code.replaceAll(" ", "") : "";
+  if (!/^[0-9]{6}$/.test(digits)) {
+    return [{ ...pairWords(said, postId), error: "what the user gave is not six digits, so nothing was said", error_code: "invalid_pair", fix: "Call aamio_poke_pair again and the user is asked again." }, true];
+  }
+  try {
+    return [pairWords(await runtime.serial(() => runtime.pokePair(postId, { code: digits, name })), postId), false];
+  } catch (failure) {
+    if (failure?.code !== "pair_code_differs") throw failure;
+    return [{
+      ...pairWords(said, postId), error: "the digits the user gave are not the six this side shows, so nothing was said", error_code: "pair_code_differs",
+      fix: "Call aamio_poke_pair again and the user is asked again, in case they were typed wrong. If the other side really shows other digits, somebody may stand between the two: the user declines the question, which ends the pairing with nobody added.",
+    }, true];
+  }
+}
+
 /** What a call whose arguments do not fit is told to do, in the three runtimes alike. */
 const ARGUMENTS_FIX = "Check each argument against the tool's inputSchema and call again.";
 /** And one whose gate does not fit: there is no changing a gate once the channel is open. */
@@ -729,6 +818,20 @@ async function callRuntimeTool(id, params, session, version, reply, complete) {
       // The call was cancelled while the user was being asked: it is answered with nothing.
       if (failure instanceof Cancelled) return undefined;
       throw failure;
+    }
+  }
+  if (tool.name === "aamio_poke_pair") {
+    // The digits and the yes are refused in the answer, with whose they are to give, not as a protocol error. And
+    // outside the runtime's turn while the user is asked: a dialog can take minutes.
+    if (params.arguments !== undefined && !object(params.arguments)) return rpcError(id, -32602, "arguments must be an object");
+    try {
+      const [data, isError] = await pairContact(runtime, params.arguments ?? {}, asker(params, session, version, id));
+      return complete(toolResult(data, isError));
+    } catch (failure) {
+      if (failure instanceof InputRequired) return reply(failure.result);
+      // The call was cancelled while the user was being asked: it is answered with nothing.
+      if (failure instanceof Cancelled) return undefined;
+      return complete(toolResult(failureSaid(failure, tool), true));
     }
   }
   // An object, or nothing: anything else is a request this server cannot

@@ -94,6 +94,11 @@ npx aamio --home ./bob outbox forget ID       # stop waiting for one
 npx aamio --home ./bob trace alice            # what went and what came back, as hashes
 ```
 
+A new partner's name is at most 32 letters, digits, dots, dashes and
+underscores, with a letter or a digit first, so it is one word in every shell
+and the same on the command line, over MCP and in a pairing. A name that is in
+your address book already stays as it is.
+
 Once there are partners in the address book, the inbox takes writes from them
 only, and opens again when the book changes. Before the first one, a read opens
 an inbox anyone who has its address can write to, signed or not, since a first
@@ -289,7 +294,7 @@ The server has `aamio_scopes`, `aamio_scope_new`, `aamio_scope_add`,
 `aamio_board_find` and `aamio_board_answer` take the scope's name.
 
 A scope made here can have its card signed. `scope card NAME [--name CARD]
-[--valid-for SECONDS] [--via MEDIA]`, or `aamio_scope_card` over MCP, makes the
+[--valid-for SECONDS] [--via MEDIA] [--once]`, or `aamio_scope_card` over MCP, makes the
 card that aamio-qrcast shows and aamio-earshot plays, and a proof beside it
 signed with this home's key. Everything on the card is this home's own: the
 scope's write address, the home's public key, an end, an hour from now unless
@@ -426,6 +431,39 @@ and `attention` says that it is not the contact's. A card without its proof,
 one that does not fit its proof and one that has ended post nothing
 (`card_unverified`, `card_invalid_proof`, `card_expired`), and with eight
 contacts held a card posts nothing either (`contacts_full`).
+
+`poke pair ID` makes a contact a partner, when both owners want it:
+`aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.
+Called alone it does the step that is due and says where the pairing stands: it
+asks, joins when the other side asked, or shows its number when theirs has
+come, and a read brings the other side's steps in. Then both sides show the
+same six digits, and each owner gets the other side's by a way of their own,
+side by side or read aloud, never in a message through the contact. `poke pair
+ID --code DIGITS --name NAME` says them: when they are the digits this side
+shows too, that is your yes, and NAME is what the partner is called here. Over
+MCP the user gives the digits in a form their app shows, and the tool takes
+none from the model. `poke pair ID --no` is your no. The partner is written
+only when you have said yes and the other one's yes has come, and a contact has
+one pairing: however it ends, a new one needs a new poke.
+
+The six digits are made so that neither side can steer them. Whoever starts
+locks a random number in a commitment before the other side shows its own, and
+shows it only afterwards, so whoever stands between two machines, with a
+contact to each, gets one chance in a million and no second try. The commitment
+and the digits are made over the contact's id and both keys. Nothing is sent by
+a read: every step leaves in a `poke pair` of yours. When the contact was made
+with a card that names a medium, as `lan`, and both machines have a transport
+for it, the partner is bound to that transport as the pairing ends, and
+`transport unbind` takes that back. Otherwise the partners write over the
+internet, as any partners do.
+
+`scope card NAME --once` makes the scope a door for one invitation: every need
+in it is a poke for you, and the scope is taken out of your home, with its key,
+when a pairing has been done through it, or an hour after the card has ended. A
+listener follows eight places, and doors left behind would fill them. A scope
+that is a door already, one that stays, is not made one (`scope_is_a_door`):
+make a scope for the invitation. And it is made on the command line only: over
+MCP `aamio_scope_card` takes no `once`, since a door is the owner's to make.
 
 Listening is not being reachable. It opens no inbox, publishes no presence and
 binds no reply address; answering a poke is a choice of its own, which opens

@@ -466,7 +466,9 @@ test("a name a shell would not take as one word is given by its key in the comma
   const names = ["Ada Lovelace", "O'Hara", 'say "hi"', "$HOME;ls", "Åse", "-ada", "1kb", "ada,bob", "a`b", "ada&bob", "ada-l_2.x"];
   for (const [n, name] of names.entries()) {
     const key = Keys.fromSeedHex((0x40 + n).toString(16).repeat(32)).public;
-    await a.partnerAdd(name, key);
+    // Such a name is one an address book holds from before a new partner's name was held to one word: the book is
+    // written as an earlier version left it, since a new partner is no longer given one.
+    await a.savePartners([...a.partnersFile, { name, key }]);
     const advice = name === "ada-l_2.x" ? `, which is enabled here: aamio transport bind ${name} lan`
       : `, which is enabled here, naming the partner by its key: aamio transport bind ${key} lan`;
     await assert.rejects(a.addressFor(a.partnerByName(name)), (error) => {
@@ -488,8 +490,11 @@ test("the command a refusal gives binds the partner it names when it is run as g
   const key = Buffer.from([0xfb, 0xef, ...Array.from({ length: 30 }, (_, i) => i)]).toString("base64url");
   assert.ok(key.startsWith("--"), key);
   const cli = (...args) => spawnSync(process.execPath, [bin, "--home", home, "--host", NOWHERE, ...args], { encoding: "utf8", timeout: 60_000 });
+  // A name of two words is one an address book holds from before a new partner's name was held to one word: the
+  // command line refuses it for a new partner now, so the book is written as an earlier version left it.
   const added = cli("partner", "add", "Ada Lovelace", key);
-  assert.equal(added.status, 0, added.stdout + added.stderr);
+  assert.deepEqual([added.status, JSON.parse(added.stdout).error_code], [1, "invalid_name"], added.stdout + added.stderr);
+  writeFileSync(join(home, "partners.json"), JSON.stringify([{ name: "Ada Lovelace", key }]));
   const sent = cli("send", "Ada Lovelace", "hei");
   const told = JSON.parse(sent.stdout);
   assert.equal(told.error_code, "partner_offline", sent.stdout + sent.stderr);

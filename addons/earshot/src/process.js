@@ -575,7 +575,7 @@ function signatureOf(text, proofs) {
   return proofs.length ? "invalid_proof" : "unverified";
 }
 
-function cardHeard(said, kind, now, media = null, proofs = []) {
+function cardHeard(said, kind, now, media = null, proofs = [], core = null) {
   const text = typeof said.text === "string" ? said.text : null;
   if (card.isProof(text)) {
     return {
@@ -610,8 +610,13 @@ function cardHeard(said, kind, now, media = null, proofs = []) {
     status: "heard", card: found, signature, protocol: said.protocol ?? null, corrected_bits: said.corrected_bits ?? null, mode: said.mode ?? null,
     note: HEARD + age, next: steps,
   };
-  if (signature === "verified") heardCard.signed_by = found.key;
-  else if (signature === "invalid_proof") heardCard.note += " A signature came with it that does not fit it.";
+  if (signature === "verified") {
+    heardCard.signed_by = found.key;
+    // The card and its proof as text, as they were heard: what a knock takes, and what plays or shows them again.
+    heardCard.signed = { card: text, proof: proofs.find((proof) => card.signature(text, proof) === "verified") ?? null };
+  } else if (signature === "invalid_proof") heardCard.note += " A signature came with it that does not fit it.";
+  const knock = knockOf(found, name, kind, signature, heardCard.signed ?? null, core);
+  if (knock !== null) heardCard.knock = knock;
   const bound = bindOf(found, name, media, signature);
   if (bound !== null) heardCard.bind = bound;
   return heardCard;
@@ -637,6 +642,43 @@ export const TRUST = {
     "speaker or microphone that loses that band, hears the card alone. Listen for 40 seconds from just before it starts to hear " +
     "both. If you trust whoever played it, ",
 };
+
+/**
+ * Whether the core that asked knocks on a signed card and pairs a contact. It says so itself, as contact in what a
+ * request says of aamio, from the versions with aamio poke send --card and aamio poke pair. One that says nothing of it
+ * has neither, and is told of neither.
+ */
+function knocks(core) {
+  // A whole number of 1 or more, as JSON carries one: 1 and 1.0 are the same number in every runtime.
+  return typeof core === "object" && core !== null && !Array.isArray(core) && Number.isInteger(core.contact) && core.contact >= 1;
+}
+
+/**
+ * How whoever made a card with a key is knocked on, said and never done, to a core that knocks.
+ *
+ * A signed card is knocked on as it is, with its proof, and only the key on it can then be the contact. A card that
+ * came without a signature that fits it is not: anyone within earshot could have played it. Its write address alone is a door, as it always was.
+ */
+function knockOf(found, name, kind, signature, signed, core) {
+  if (found.key === undefined || !knocks(core)) return null;
+  if (signature !== "verified") {
+    const came = signature === "invalid_proof" ? "came with a signature that does not fit it" : "was heard without its signature";
+    return by(kind,
+      `aamio poke send --card knocks on a signed card only, and this one ${came}. With its write address alone: aamio scope add ${name} --address ${found.address}, then `
+      + `aamio poke send --door ${name}, which whoever reads the scope sees as a poke when they have marked it as a door.`,
+      `aamio_poke_send takes a signed card only, as card and proof, and this one ${came}. With its write address alone: aamio_scope_add with name ${name} and `
+      + `address ${found.address}, then aamio_poke_send with door ${name}, which whoever reads the scope sees as a poke when they have marked it as a door.`);
+  }
+  const media = (found.via ?? []).filter((entry) => entry !== card.INTERNET).map((entry) => card.mediumOf(entry));
+  const bound = media.length ? `, and binds ${media[0]} when both machines have a transport for it` : "";
+  return by(kind,
+    `aamio poke send --card "${signed.card}" --proof ${signed.proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key. From their `
+    + "answer the two of you are a contact for up to an hour, and no partner. aamio poke pair ID, with the id of your poke, then makes you partners when "
+    + `both owners find the same six digits on the two machines${bound}.`,
+    "aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key. "
+    + "From their answer the two of you are a contact for up to an hour, and no partner. aamio_poke_pair, with the id of your poke, then makes you "
+    + `partners when both users find the same six digits on the two machines, which each of them says in a form${bound}.`);
+}
 
 /**
  * What a card that names media or carries a key lets a listener do, said and never done: binding is the user's choice.
@@ -689,7 +731,7 @@ function bindOf(found, name, media = null, signature = "unverified") {
 }
 
 /** What a recording carries, read by the engine asked for, or here when aisense cannot be reached. */
-async function heard(sound, mode, kind, decode, now, engine, media = null) {
+async function heard(sound, mode, kind, decode, now, engine, media = null, core = null) {
   let used = engine;
   let reserve = null;
   let said;
@@ -714,7 +756,7 @@ async function heard(sound, mode, kind, decode, now, engine, media = null) {
     throw error;
   }
   const [packet, proofs] = withProofs(sound, said);
-  return fallback({ ...cardHeard(packet, kind, now, media, proofs), engine: used }, reserve, "read");
+  return fallback({ ...cardHeard(packet, kind, now, media, proofs, core), engine: used }, reserve, "read");
 }
 
 /** At most so many bytes of a file, or null when it cannot be read. */
@@ -741,7 +783,7 @@ async function readSome(path, most) {
  * not when the call began: a card that runs out while the microphone is open
  * is turned down.
  */
-export async function listen(args, kind, decode, record, clock, media = null) {
+export async function listen(args, kind, decode, record, clock, media = null, core = null) {
   let seconds;
   let mode;
   let engine;
@@ -779,13 +821,13 @@ export async function listen(args, kind, decode, record, clock, media = null) {
   if (sound === null) {
     return unreachable("recorder_failed", "The recorder said it was done, and left no recording. Check the microphone, or record the sound another way and read the file with decode.");
   }
-  const result = await heard(sound, mode, kind, decode, heardAt, engine, media);
+  const result = await heard(sound, mode, kind, decode, heardAt, engine, media, core);
   result.recorded_seconds = seconds;
   result.recorder = recorder;
   return result;
 }
 
-export async function decodeFile(args, kind, decode, clock, media = null) {
+export async function decodeFile(args, kind, decode, clock, media = null, core = null) {
   let mode;
   let engine;
   try {
@@ -815,7 +857,7 @@ export async function decodeFile(args, kind, decode, clock, media = null) {
   if (!service.isWav(sound)) {
     return refused("not_a_wav", `${name} is not a WAV file. Record or convert it to uncompressed 16-bit PCM WAV at 44.1 or 48 kHz: MP3, AAC and WebM are not read.`);
   }
-  return heard(sound, mode, kind, decode, clock(), engine, media);
+  return heard(sound, mode, kind, decode, clock(), engine, media, core);
 }
 
 const said = (value) => (typeof value === "string" ? value : JSON.stringify(value ?? null));
@@ -846,8 +888,8 @@ export async function handle(request, seams = {}) {
   if ((kind === "command" && short === "broadcast-signed") || (kind === "tool" && short === "broadcast_signed")) {
     return answer(await broadcastSigned(args, kind, play, pause, now, write, request.own_key ?? null));
   }
-  if (short === "listen") return answer(await listen(args, kind, decode, record, clock, request.media ?? null));
-  if (short === "decode") return answer(await decodeFile(args, kind, decode, clock, request.media ?? null));
+  if (short === "listen") return answer(await listen(args, kind, decode, record, clock, request.media ?? null, request.aamio ?? null));
+  if (short === "decode") return answer(await decodeFile(args, kind, decode, clock, request.media ?? null, request.aamio ?? null));
   return answer(refused("unknown_call", `The add-on ${NAME} has no ${said(kind)} called ${said(name)}. aamio addon ${NAME} --help lists its commands, and aamio addon list its tools.`));
 }
 

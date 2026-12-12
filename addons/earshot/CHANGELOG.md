@@ -6,6 +6,15 @@ aisenseapi/aamio-earshot, whose changelogs say what each version changed.
 Dates are the day the version was committed. Every entry says what changed for
 somebody using it.
 
+## Unreleased
+
+- **Knocking on a signed card:** a signed card heard gives the card and its proof as text, in `signed`, and says in
+  `knock` how whoever made it is knocked on: `aamio poke send --card CARD --proof PROOF` (`aamio_poke_send` with
+  `card` and `proof` over MCP), after which `aamio poke pair` can make the two partners. A card that came without a
+  signature that fits it says the way by its write address instead. `knock` is said only to a core that has those
+  commands, which the core says of itself when it asks, so with an older core the answer is as it was. The way by
+  hand, `aamio partner add` and `aamio transport bind`, is still said in `bind`. The same in all three runtimes.
+
 ## 0.6.0 - 2026-11-30
 
 - **Signed cards:** `broadcast-signed CARD PROOF` (`aamio_addon_earshot_broadcast_signed` over MCP) plays a card from

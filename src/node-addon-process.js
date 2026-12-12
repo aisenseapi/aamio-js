@@ -193,6 +193,9 @@ export function childEnvironment(manifest, declared, from = process.env, windows
  * unreachable result with the reason, and the deadline kills it. It is
  * answered once, whichever of those comes first, and never throws.
  */
+/** What this core does with a signed card, as it says it to every add-on's process: see run. */
+export const CONTACT_MODEL = 1;
+
 export function run(manifest, kind, name, args, { subject = null, ownKey = null, here = null, media = null, stateDirectory = null, stderr = null, deadline = null, declared = true, limits = {} } = {}) {
   const seconds = deadline ?? manifest.deadline;
   const mostOut = limits.answer ?? MAX_ANSWER_BYTES;
@@ -200,7 +203,10 @@ export function run(manifest, kind, name, args, { subject = null, ownKey = null,
   const stopWait = limits.stop ?? STOP_WAIT;
   const request = JSON.stringify({
     aamio_addon: 2, kind, name, arguments: args, subject, own_key: ownKey, here, media, state_dir: stateDirectory, deadline_seconds: seconds,
-    aamio: { version: CORE_VERSION, runtime: "node" },
+    // contact says what this core does with a card: 1 from the version that knocks on a signed one (aamio poke send
+    // --card) and pairs a contact (aamio poke pair). An add-on that reads cards names those two only to a core that
+    // says it, so its advice never names a command the core beside it does not have.
+    aamio: { version: CORE_VERSION, runtime: "node", contact: CONTACT_MODEL },
   });
   const stop = `Reinstall it, or aamio addon disable ${manifest.NAME} to go on without it.`;
   return new Promise((resolve) => {

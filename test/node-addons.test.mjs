@@ -381,7 +381,7 @@ test("a command goes through the process with what the core resolved, and nothin
   assert.equal(pong.code, 0);
   assert.deepEqual(pong.out, {
     pong: true, kind: "command", name: "ping", arguments: { word: "hei" }, subject: null, own_key: null, here: null, media: null, state_dir: join(home, "addons", "demo2"), deadline_seconds: 30,
-    aamio: { version: CORE_VERSION, runtime: "node" }, home_env: null, addons_env: null, addon_env: "2", secret: null, passthru: null,
+    aamio: { version: CORE_VERSION, runtime: "node", contact: 1 }, home_env: null, addons_env: null, addon_env: "2", secret: null, passthru: null,
   });
   assert.equal(existsSync(join(home, "addons", "demo2")), true, "the add-on has a directory of its own");
   const file = (await call(["file"])).out;

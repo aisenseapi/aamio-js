@@ -304,7 +304,9 @@ export class Pokes {
   }
 
   /** The places, and the cursor that belongs to them: 0 when they are not the ones it was kept for. */
-  begin() {
+  async begin() {
+    // Before the places are counted: a door made for one invitation goes when no poke sent with its card can be left.
+    if (typeof this.rt.doorsOnceTidy === "function") await this.rt.doorsOnceTidy();
     return this.alone(async () => {
       const state = await this.state();
       const { bodies, where, leftOut, signature } = this.places(state);

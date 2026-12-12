@@ -27,6 +27,7 @@
     "src/node-carrier.js",
     "src/node-carry-state.js",
     "src/node-contact.js",
+    "src/node-pair.js",
     "src/node-doctor.js",
     "src/node-identity.js",
     "src/node-lock.js",

@@ -699,3 +699,67 @@ test("what a listener hears of a signed card, and of one without its proof", asy
   const plain = (await heard(codec.encode(Buffer.from(TIMED), "audible"))).result;
   assert.ok(plain.signature === "unverified" && !("bind" in plain), "a card without a key is heard as before");
 });
+
+/** The request as a core that knocks on a signed card sends it: it says so itself, in what it says of aamio. */
+const knocking = (asked, says = { contact: 1 }) => ({ ...asked, aamio: { ...asked.aamio, ...says } });
+
+test("a signed card heard says how to knock, to a core that knocks", async (t) => {
+  const place = await folder(t);
+  let made = 0;
+  const heard = async (sound, kind = "command", says = { contact: 1 }) => {
+    const path = join(place, `heard-${made++}.wav`);
+    await writeFile(path, sound);
+    const asked = request(kind, kind === "command" ? "decode" : "aamio_addon_earshot_decode", { file: path, engine: "local" });
+    return (await run(knocking(asked, says))).result;
+  };
+  const signed = await heard(signedSound());
+  assert.equal(signed.signature, "verified");
+  assert.deepEqual(signed.signed, { card: SIGNED.card, proof: SIGNED.proof });
+  assert.ok(signed.knock.startsWith(`aamio poke send --card "${SIGNED.card}" --proof ${SIGNED.proof} knocks on whoever made the card`), signed.knock);
+  assert.ok(signed.knock.includes("a contact for up to an hour, and no partner") && signed.knock.includes("aamio poke pair ID"), signed.knock);
+  assert.ok(signed.knock.endsWith("on the two machines, and binds lan when both machines have a transport for it."), signed.knock);
+  assert.ok(Object.keys(signed).indexOf("knock") < Object.keys(signed).indexOf("bind"), "the knock is said before the way by hand");
+  assert.ok(signed.bind.includes(`aamio partner add field ${SIGNER}`), "and by hand as before");
+  const overMcp = await heard(signedSound(), "tool");
+  assert.ok(overMcp.knock.startsWith("aamio_poke_send with the card and the proof in signed knocks on whoever made the card"), overMcp.knock);
+  assert.ok(overMcp.knock.includes("aamio_poke_pair") && !overMcp.knock.includes("--card"), overMcp.knock);
+  assert.ok(overMcp.knock.endsWith("which each of them says in a form, and binds lan when both machines have a transport for it."), overMcp.knock);
+  const older = await heard(signedSound(), "command", {});
+  assert.ok(!("knock" in older), "a core that says nothing of it is told of no knock");
+  assert.deepEqual([older.signed, older.bind], [signed.signed, signed.bind]);
+
+  const lone = codec.encode(Buffer.from(SIGNED.card), "audible");
+  for (const said of [0, -1, 1.5, true, "1", null, [1], Infinity]) {
+    assert.ok(!("knock" in await heard(lone, "command", { contact: said })), `contact ${JSON.stringify(said)} is no core that knocks`);
+  }
+  assert.ok("knock" in await heard(lone, "command", { contact: 2 }), "a later model of first contact knocks too");
+  const path = join(place, "said-as-text.wav");
+  await writeFile(path, lone);
+  const asText = await run({ ...request("command", "decode", { file: path, engine: "local" }), aamio: "0.7.10" });
+  assert.ok(!("knock" in asText.result), "what a core says of itself is an object, or it has said nothing");
+
+  const bare = PROOFS.cases.find((vector) => vector.id === "valid_without_expiry");
+  const plainSigned = await heard(codec.encodeAfter(Buffer.from(bare.card), Buffer.from(bare.proof), "audible", process_.PAUSE));
+  assert.deepEqual(plainSigned.signed, { card: bare.card, proof: bare.proof });
+  assert.ok(plainSigned.knock.endsWith("find the same six digits on the two machines."), "a card that names no medium has none to bind");
+
+  const alone = await heard(lone);
+  assert.ok(!("signed" in alone) && alone.knock.startsWith("aamio poke send --card knocks on a signed card only, and this one was heard without its signature."), alone.knock);
+  assert.ok(alone.knock.includes(`aamio scope add field --address ${ADDRESS}, then aamio poke send --door field`), alone.knock);
+  const bad = await heard(codec.encodeAfter(Buffer.from(SIGNED.card), Buffer.from(WRONG), "audible", process_.PAUSE));
+  assert.ok(!("signed" in bad) && bad.knock.includes("and this one came with a signature that does not fit it."), bad.knock);
+  const toolAlone = await heard(lone, "tool");
+  assert.ok(toolAlone.knock.startsWith("aamio_poke_send takes a signed card only, as card and proof, and this one was heard without its signature."), toolAlone.knock);
+  assert.ok(toolAlone.knock.includes(`aamio_scope_add with name field and address ${ADDRESS}, then aamio_poke_send with door field`), toolAlone.knock);
+  assert.ok(!("knock" in await heard(codec.encode(Buffer.from(TIMED), "audible"))), "a card without a key has nobody to knock on");
+});
+
+test("listen tells a core that knocks of the knock too", async () => {
+  const w = world();
+  w.recording = signedSound();
+  const asked = request("command", "listen", { engine: "local" });
+  let said = (await run(knocking(asked), w)).result;
+  assert.ok(said.status === "heard" && said.signature === "verified" && said.knock.startsWith("aamio poke send --card"), JSON.stringify(said));
+  said = (await run(asked, w)).result;
+  assert.ok(said.signature === "verified" && !("knock" in said));
+});

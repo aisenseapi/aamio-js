@@ -28,6 +28,7 @@
 
 import { isKey, keyHash, sha256hex, utf8 } from "./aamio.js";
 import * as cards from "./node-cards.js";
+import { pairOf, pairView } from "./node-pair.js";
 
 export const CONTACT_VERSION = 1;
 const W = /^[A-Za-z0-9_-]{8,128}$/;
@@ -270,10 +271,14 @@ export function contactSummary(record, left) {
   let prefix = key !== null ? prefixOf(key) : null;
   if (prefix === null && typeof expect.prefix === "string") prefix = expect.prefix;
   const w = replyAddress(record.w);
-  return {
+  const shown = {
     id: record.id ?? null, role: record.role ?? null, state: key !== null && w !== null ? "open" : "waiting", hash_prefix: prefix, key, w,
     via: (Array.isArray(record.via) ? record.via : []).filter((one) => typeof one === "string"), card: record.card === true, ends_in: Math.ceil(left),
   };
+  // A pairing begun with the contact, as node-pair.js shows one: there only when one was begun.
+  const pairing = pairView(pairOf(record));
+  if (pairing !== null) shown.pair = pairing;
+  return shown;
 }
 
 export const CARD_REFUSALS = {

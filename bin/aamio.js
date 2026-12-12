@@ -70,7 +70,7 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   scope share NAME PARTNER --access read|write
                                Hand a scope to a partner, sealed: read gives the key, write the address
   scope remove NAME            Forget a scope on this machine
-  scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA]
+  scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA] [--once]
                                The signed card of a scope made here, and its proof
   poke list                    The live pokes for you, with the board read first: needs that ask you to get in
                                touch, tagged poke.<your hash prefix> on the open board or in a scope you read, and
@@ -92,6 +92,12 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   poke answer ID --text TEXT   Your one first answer to a poke, sealed to its sender and sent to the inbox it
                                named. The same words again give the same message and how it went, and other
                                words are refused: the conversation goes on with ordinary messages
+  poke pair ID [--code DIGITS --name NAME] [--no]
+                               Become partners with a contact, when both of you want it. Alone it does the
+                               step that is due and says where the pairing stands. Both sides then show six
+                               digits, and each owner gets the other side's by a way of their own: --code is
+                               those digits, and your yes when they are this side's too, with --name, what
+                               the partner is called here. --no is your no. A contact has one pairing
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -166,7 +172,7 @@ const SPEC = {
   "scope key": { positional: ["name"] },
   "scope share": { positional: ["name", "partner"], options: ["--access"] },
   "scope remove": { positional: ["name"] },
-  "scope card": { positional: ["name"], options: ["--name", "--valid-for", "--via"] },
+  "scope card": { positional: ["name"], options: ["--name", "--valid-for", "--via"], switches: ["--once"] },
   "channel open": { positional: ["label"], options: ["--ttl", "--allow", "--gate"] },
   "channel list": { positional: [] },
   "channel close": { positional: ["label"] },
@@ -186,6 +192,7 @@ const SPEC = {
   "poke listen": { positional: ["state"] },
   "poke send": { positional: [], options: ["--to", "--scope", "--door", "--card", "--proof", "--title", "--text", "--ttl", "--lang"] },
   "poke answer": { positional: ["id"], options: ["--text"] },
+  "poke pair": { positional: ["id"], options: ["--code", "--name"], switches: ["--no"] },
 };
 const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke"];
 // Commands one word deeper, as aamio-python and aamio-php have them: transport profile add and transport profile remove.
@@ -422,6 +429,9 @@ function plan(command, positional, options) {
       // The answer is the outcome, whatever it is: delivered, or what was left open, with the id to settle it by.
       if (options.text === undefined) throw wrong("poke answer takes --text, your answer, as long as a message may be.");
       return (runtime) => runtime.pokeAnswer(first, options.text);
+    case "poke pair":
+      // Alone it is the step that is due. The digits are the ones the other side shows, and --no is the owner's no.
+      return (runtime) => runtime.pokePair(first, { code: options.code ?? null, name: options.name ?? null, refuse: options.no === true });
     case "receipt": {
       const label = options.channel ?? "inbox";
       if (!label) throw Object.assign(new Error("--channel names a channel, as a message's channel field does: inbox, board or an older generation."), { code: "usage" });
@@ -551,7 +561,7 @@ function plan(command, positional, options) {
       return (runtime) => runtime.scopeRemove(first);
     case "scope card": {
       usage(() => checkScopeName(first));
-      const asked = { name: options.name ?? null, validFor: integer(options["valid-for"], "--valid-for") ?? null, via: options.via ?? null };
+      const asked = { name: options.name ?? null, validFor: integer(options["valid-for"], "--valid-for") ?? null, via: options.via ?? null, once: options.once === true };
       return (runtime) => runtime.scopeCard(first, asked);
     }
     case "transport list":
@@ -685,7 +695,8 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
   "transport_config_unreadable", "transport_profile_unknown", "transport_profile_invalid", "transport_profile_incomplete", "transport_profile_in_use", "transport_already_bound",
   "transport_address_invalid", "transport_unbound", "transport_unknown", "transport_down", "carry_not_sent", "carry_too_large", "carry_storage_full", "carry_storage_failed",
   "carry_rate_limited", "invalid_arguments", "readable_with_key", "secret_in_readable", "poke_not_found", "invalid_poke", "invalid_answer", "contact_conflict", "contact_not_available",
-  "invalid_card", "card_unverified", "card_invalid_proof", "card_expired", "contacts_full"];
+  "invalid_card", "card_unverified", "card_invalid_proof", "card_expired", "contacts_full",
+  "invalid_pair", "contact_not_found", "pair_not_open", "pair_not_possible", "pair_not_begun", "pair_no_code", "pair_code_differs", "pair_name_needed", "pair_name_taken", "invalid_once"];
 
 // What a command gives back when it has said everything itself, a line at a time, as poke watch does.
 const SAID = Symbol("said");

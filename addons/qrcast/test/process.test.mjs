@@ -1241,3 +1241,68 @@ test("scan looks a moment longer for the proof of a card with a key", async () =
   [said] = await scanWith(["plain", "never"], { plain: [CARD] });
   assert.equal(said.result.frames, 1, "a card without a key is said at once, as before");
 });
+
+/** The request as a core that knocks on a signed card sends it: it says so itself, in what it says of aamio. */
+const knocking = (asked, says = { contact: 1 }) => ({ ...asked, aamio: { ...asked.aamio, ...says } });
+
+test("a signed card seen says how to knock, to a core that knocks", async (t) => {
+  const { picture } = place(t);
+  const file = picture("knock.png");
+  const read = async (texts, kind = "command", says = { contact: 1 }) => {
+    const asked = request(kind, kind === "command" ? "read" : "aamio_addon_qrcast_read", { file });
+    return (await handle(knocking(asked, says), world({ texts }).seams())).result;
+  };
+  const signed = await read([SIGNED.card, SIGNED.proof]);
+  assert.equal(signed.signature, "verified");
+  assert.deepEqual(signed.signed, { card: SIGNED.card, proof: SIGNED.proof });
+  assert.ok(signed.knock.startsWith(`aamio poke send --card "${SIGNED.card}" --proof ${SIGNED.proof} knocks on whoever made the card`), signed.knock);
+  assert.ok(signed.knock.includes("a contact for up to an hour, and no partner") && signed.knock.includes("aamio poke pair ID"), signed.knock);
+  assert.ok(signed.knock.endsWith("on the two machines, and binds lan when both machines have a transport for it."), signed.knock);
+  assert.ok(Object.keys(signed).indexOf("knock") < Object.keys(signed).indexOf("bind"), "the knock is said before the way by hand");
+  assert.ok(signed.bind.includes(`aamio partner add field ${SIGNER}`), "and by hand as before");
+  const overMcp = await read([SIGNED.card, SIGNED.proof], "tool");
+  assert.ok(overMcp.knock.startsWith("aamio_poke_send with the card and the proof in signed knocks on whoever made the card"), overMcp.knock);
+  assert.ok(overMcp.knock.includes("aamio_poke_pair") && !overMcp.knock.includes("--card"), overMcp.knock);
+  assert.ok(overMcp.knock.endsWith("which each of them says in a form, and binds lan when both machines have a transport for it."), overMcp.knock);
+  const older = await read([SIGNED.card, SIGNED.proof], "command", {});
+  assert.ok(!("knock" in older), "a core that says nothing of it is told of no knock");
+  assert.deepEqual([older.signed, older.bind], [signed.signed, signed.bind]);
+  for (const said of [0, -1, 1.5, true, "1", null, [1], Infinity]) {
+    assert.ok(!("knock" in await read([SIGNED.card, SIGNED.proof], "command", { contact: said })), `contact ${JSON.stringify(said)} is no core that knocks`);
+  }
+  assert.ok("knock" in await read([SIGNED.card, SIGNED.proof], "command", { contact: 2 }), "a later model of first contact knocks too");
+  const asText = await handle({ ...request("command", "read", { file }), aamio: "0.7.10" }, world({ texts: [SIGNED.card, SIGNED.proof] }).seams());
+  assert.ok(!("knock" in asText.result), "what a core says of itself is an object, or it has said nothing");
+
+  const turned = PROOFS.cases.find((vector) => vector.id === "signed_nonstandard_field_order");
+  const both = await read([SIGNED.card, turned.card, turned.proof]);
+  assert.deepEqual(both.signed, { card: turned.card, proof: turned.proof }, "of one card written two ways, the one the proof was made for is the one knocked on");
+  assert.ok(both.knock.startsWith(`aamio poke send --card "${turned.card}" --proof ${turned.proof} `), both.knock);
+
+  const bare = PROOFS.cases.find((vector) => vector.id === "valid_without_expiry");
+  const plainSigned = await read([bare.card, bare.proof]);
+  assert.deepEqual(plainSigned.signed, { card: bare.card, proof: bare.proof });
+  assert.ok(plainSigned.knock.endsWith("find the same six digits on the two machines."), "a card that names no medium has none to bind");
+
+  const alone = await read([SIGNED.card]);
+  assert.ok(!("signed" in alone) && alone.knock.startsWith("aamio poke send --card knocks on a signed card only, and this one was seen without its signature."), alone.knock);
+  assert.ok(alone.knock.includes(`aamio scope add field --address ${ADDRESS}, then aamio poke send --door field`), alone.knock);
+  const bad = await read([SIGNED.card, WRONG]);
+  assert.ok(!("signed" in bad) && bad.knock.includes("and this one came with a signature that does not fit it."), bad.knock);
+  const toolAlone = await read([SIGNED.card], "tool");
+  assert.ok(toolAlone.knock.startsWith("aamio_poke_send takes a signed card only, as card and proof, and this one was seen without its signature."), toolAlone.knock);
+  assert.ok(toolAlone.knock.includes(`aamio_scope_add with name field and address ${ADDRESS}, then aamio_poke_send with door field`), toolAlone.knock);
+  assert.ok(!("knock" in await read([CARD])), "a card without a key has nobody to knock on");
+});
+
+test("scan tells a core that knocks of the knock too", async () => {
+  const scanned = async (asked) => {
+    const seams = world({ frames: [frame(640, 480, "both")], seen: { both: [SIGNED.card, SIGNED.proof] } }).seams();
+    seams.clock = ticking(NOW, 0.25);
+    return (await handle(asked, seams)).result;
+  };
+  let said = await scanned(knocking(request("command", "scan", { seconds: "20" })));
+  assert.ok(said.status === "seen" && said.signature === "verified" && said.knock.startsWith("aamio poke send --card"), JSON.stringify(said));
+  said = await scanned(request("command", "scan", { seconds: "20" }));
+  assert.ok(said.signature === "verified" && !("knock" in said));
+});
