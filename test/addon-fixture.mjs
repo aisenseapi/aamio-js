@@ -3,6 +3,7 @@
 // here runs npm: the files are written as an install writes them.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DEADLINE_DEFAULT } from "../src/node-addons.js";
 
 /** The process of the test add-on: what it does is chosen by the last word of the command's or the tool's name. */
 export const PROCESS = `
@@ -90,8 +91,13 @@ await say({ result: {
 
 const TOOL = { type: "object", properties: {}, additionalProperties: false };
 
-/** The manifest of the test add-on: one command for each thing its process can do. */
-export function manifestFor(name, { deadline = 2, hosts = true, environment = null, version = "0.0.2" } = {}) {
+/**
+ * The manifest of the test add-on: one command for each thing its process can do. Its deadline is that of an add-on that
+ * names none: the probe and the calls that answer at once are never meant to reach it, and on a busy machine a process
+ * took longer than two seconds to start (12 December 2026). A test of the deadline itself gives a short one to the call
+ * that is meant to reach it.
+ */
+export function manifestFor(name, { deadline = DEADLINE_DEFAULT, hosts = true, environment = null, version = "0.0.2" } = {}) {
   const data = {
     aamio_addon: 2,
     name,

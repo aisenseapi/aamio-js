@@ -13,10 +13,10 @@ import { keyHash } from "../src/aamio.js";
 import { initIdentity } from "../src/node-identity.js";
 import { RUNTIME_TOOL_NAMES, serveMcp } from "../src/node-mcp.js";
 import { NodeRuntime } from "../src/node-runtime.js";
-import { enable, hostsFile, loaded } from "../src/node-addons.js";
+import { DEADLINE_DEFAULT, enable, hostsFile, loaded } from "../src/node-addons.js";
 import { probe } from "../src/node-addon-process.js";
 import { FakeAamio } from "./fake-aamio.mjs";
-import { install, manifestFor, ran } from "./addon-fixture.mjs";
+import { install, ran } from "./addon-fixture.mjs";
 
 const HOST = "https://fake.aamio";
 const MODERN = "2026-07-28";
@@ -119,12 +119,13 @@ test("the server offers the tools of the add-ons enabled in its home, and calls 
   const { home, open } = await world(t);
   const mine = await home("mine");
   const other = await home("other");
-  const { ran: marker } = await install(mine, { manifest: manifestFor("demo2", { deadline: 1 }) });
+  const { ran: marker } = await install(mine);
   // The same package in another home, where nobody enabled it.
-  await install(other, { manifest: manifestFor("demo2", { deadline: 1 }) });
+  await install(other);
   await enable(mine, "demo2", { ...core, probe });
   const runtime = await open(mine);
-  const client = connect(runtime, await loaded(mine, core));
+  const served = await loaded(mine, core);
+  const client = connect(runtime, served);
   await client.ask("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
 
   const tools = (await client.ask("tools/list")).result.tools;
@@ -151,9 +152,13 @@ test("the server offers the tools of the add-ons enabled in its home, and calls 
   assert.deepEqual([wrong.error.code, wrong.error.message], [-32602, "arguments must be an object"]);
 
   // The acceptance test of contract 2: a process that never answers is stopped at its deadline, the call says so,
-  // and the server answers the core's own tools straight after.
+  // and the server answers the core's own tools straight after. Only this call is meant to reach the deadline, so the
+  // manifest the server holds says 1 second while it runs, and the probe and the other calls have the default.
+  const demo = served.find((one) => one.NAME === "demo2");
+  demo.deadline = 1;
   const started = Date.now();
   const slept = await client.call("aamio_addon_demo2_sleep", {});
+  demo.deadline = DEADLINE_DEFAULT;
   assert.ok(Date.now() - started < 6000);
   assert.deepEqual([slept.isError, slept.structuredContent.status, slept.structuredContent.reason, slept.structuredContent.addon], [true, "unreachable", "addon_timeout", "demo2"]);
   const who = await client.call("aamio_whoami", {});

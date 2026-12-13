@@ -15,7 +15,8 @@ import { holdFile } from "../src/node-lock.js";
 import { RUNTIME_TOOL_NAMES } from "../src/node-mcp.js";
 import { NodeRuntime } from "../src/node-runtime.js";
 import {
-  AddonError, CORE_VERSION, Manifest, RESTART, Refused, addonRoot, allowHost, allowedHosts, describe, disable, enable, enabledNames, forgetHost, hostsFile, installed, loaded, normaliseHost, readManifest,
+  AddonError, CORE_VERSION, DEADLINE_DEFAULT, Manifest, RESTART, Refused, addonRoot, allowHost, allowedHosts, describe, disable, enable, enabledNames, forgetHost, hostsFile, installed, loaded,
+  normaliseHost, readManifest,
 } from "../src/node-addons.js";
 import { MAX_AT_ONCE, MAX_PER_WINDOW, callTool, childEnvironment, limitsOf, parseCommand, probe, run, runCommand, usageOf } from "../src/node-addon-process.js";
 import { FakeAamio } from "./fake-aamio.mjs";
@@ -505,7 +506,9 @@ test("a stopped process that left its pipes with another is given up on, and the
   const answer = await run(manifest, "command", "orphan", {}, { limits: { stop: 0.5 } });
   assert.ok(Date.now() - started < 4000, `answered after ${Date.now() - started} ms`);
   assert.deepEqual([answer.exit_code, answer.result.reason], [5, "addon_timeout"]);
-  assert.equal((await run(manifest, "command", "ping", {})).result.pong, true);
+  // Only the orphan is meant to reach the deadline: the ping answers at once, and gets the deadline of an add-on that names
+  // none, as the calls in the test of sleeping and dying do.
+  assert.equal((await run(manifest, "command", "ping", {}, { deadline: DEADLINE_DEFAULT })).result.pong, true);
 });
 
 test("only the environment the manifest declares is passed, and none of it to the probe", async (t) => {
