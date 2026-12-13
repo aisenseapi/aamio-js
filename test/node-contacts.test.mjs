@@ -506,7 +506,7 @@ test("a readable message that names the poke is not the contact's answer", async
   assert.deepEqual([(await sender.contactList())[0].state, (await notes(sender, "contact_open")).length], ["open", 1]);
 });
 
-test("contacts.json that cannot be read is no contacts, and stops nothing", async (t) => {
+test("damaged contacts.json stays unchanged when a board poke goes without a contact", async (t) => {
   const two = await pair(t);
   await two.invited();
   const path = join(two.root, "sender", "contacts.json");
@@ -519,14 +519,106 @@ test("contacts.json that cannot be read is no contacts, and stops nothing", asyn
     assert.deepEqual([await again.contactList(), (await again.pokeList()).contacts], [[], []]);
   }
   const again = await two.sender.pokeSend({ to: prefixOf(two.receiver), text: "once more" });
-  assert.deepEqual([again.contact.id, (await onDisk(join(two.root, "sender"))).contacts.map((one) => one.id)], [again.post.id, [again.post.id]]);
+  assert.equal(again.contact, null);
+  assert.match(again.contact_note, /contacts.json could not be read/);
+  assert.deepEqual(await readFile(path), Buffer.from([0xff, 0xfe]));
+  await two.receiver.scopeNew("door");
+  await two.receiver.pokeDoor("door");
+  const { card, proof } = await two.receiver.scopeCard("door");
+  const before = two.fake.posts.size;
+  for (const over of [null, "lan"]) {
+    await assert.rejects(two.sender.pokeSend({ card, proof, over }), { code: "state_unreadable" });
+  }
+  assert.equal(two.fake.posts.size, before);
+  assert.deepEqual(await readFile(path), Buffer.from([0xff, 0xfe]));
+});
+
+test("an unreadable contacts path leaves the board answer available without overwriting contacts", async (t) => {
+  const two = await pair(t);
+  await mkdir(join(two.root, "receiver", "contacts.json"));
+  const [postId] = await two.invited();
+  const answer = await two.receiver.pokeAnswer(postId, "Hi.");
+  assert.equal(answer.outcome, "delivered");
+  assert.match(answer.contact_note, /contacts.json could not be read/);
+  assert.deepEqual(await two.receiver.contactList(), []);
+  assert.equal((await two.receiver.pokeAnswer(postId, "Hi.")).reused, true);
+});
+
+test("a LAN knock expiring in save gives no callback and the next can still be taken", async (t) => {
+  const { sender, receiver, clock } = await pair(t);
+  receiver.clock = () => clock.wall;
+  const pokes = receiver.pokes;
+  const called = [];
+  const take = (id, age) => pokes.takeKnock({
+    id, key: sender.keys.public, reach: "lan:127.0.0.1:1234", title: "hi", text: "hello",
+    came: clock.wall - age, expire_at: clock.wall - age + 60, steady: clock.steady - age, boot: clock.boot,
+  }, "door", "hall", clock.wall, (one) => called.push(one.id));
+  const save = pokes.save.bind(pokes);
+  pokes.save = async (state, now) => {
+    clock.steady += 1.1;
+    return save(state, now);
+  };
+  assert.equal(await take("first", 59), false);
+  // Retained for the contact's door, but no longer a live invitation.
+  await receiver.contactHold("held", "answerer", "", { key: sender.keys.public, lan: "lan:127.0.0.1:1234" });
+  assert.equal(await take("held", 59), false);
+  assert.ok(await pokes.record("held", false));
+  assert.equal(await pokes.record("held"), null);
+  assert.equal(await take("next", 0), true);
+  assert.deepEqual(called, ["next"]);
+  assert.deepEqual((await pokes.taken()).map((one) => one.id), ["next"]);
+  assert.deepEqual(await pokes.taken(), []);
+});
+
+test("taken omits an invitation retained solely for a contact when it expires during save", async (t) => {
+  const { sender, receiver, clock } = await pair(t);
+  receiver.clock = () => clock.wall;
+  const pokes = receiver.pokes;
+  await receiver.contactHold("held", "answerer", "", { key: sender.keys.public, lan: "lan:127.0.0.1:1234" });
+  assert.ok(await pokes.takeKnock({
+    id: "held", key: sender.keys.public, reach: "lan:127.0.0.1:1234", title: "hi", text: "hello",
+    came: clock.wall - 59, expire_at: clock.wall + 1, steady: clock.steady - 59, boot: clock.boot,
+  }, "door", "hall", clock.wall));
+  const save = pokes.save.bind(pokes);
+  pokes.save = async (state, now) => {
+    clock.steady += 1.1;
+    return save(state, now);
+  };
+  assert.deepEqual(await pokes.taken(), []);
+  assert.ok(await pokes.record("held", false));
+  assert.equal(await pokes.record("held"), null);
+});
+
+test("two LAN listenings stay in arrival order when the calendar moves back", async (t) => {
+  const { sender, receiver, clock } = await pair(t);
+  receiver.clock = () => clock.wall;
+  const pokes = receiver.pokes;
+  const take = (id) => pokes.takeKnock({
+    id, key: sender.keys.public, reach: "lan:127.0.0.1:1234", title: "hi", text: "hello",
+    came: clock.wall, expire_at: clock.wall + 120, steady: clock.steady, boot: clock.boot,
+  }, "door", "hall", clock.wall);
+  assert.equal(await take("z"), true);
+  clock.pass(5);
+  clock.wall -= 600;
+  assert.equal(await take("b"), true);
+  assert.equal(await take("a"), true);
+  for (const list of [await pokes.live(), await pokes.taken()]) {
+    assert.deepEqual(list.map((one) => one.id), ["z", "a", "b"]);
+    assert.deepEqual(list.map((one) => one.expire_at - clock.wall), [115, 120, 120]);
+  }
+  assert.deepEqual(await pokes.taken(), []);
 });
 
 test("contacts.json that cannot be written costs no poke and no answer", async (t) => {
   const two = await pair(t);
-  // A folder where the file goes: nothing can be written over it, and nothing read from it.
-  await mkdir(join(two.root, "sender", "contacts.json"));
-  await mkdir(join(two.root, "receiver", "contacts.json"));
+  // The file was read successfully. A write failure alone may still leave a contact in memory.
+  for (const runtime of [two.sender, two.receiver]) {
+    const save = runtime.saveJson.bind(runtime);
+    runtime.saveJson = async (file, value) => {
+      if (file === "contacts.json") throw Object.assign(new Error("full"), { code: "ENOSPC" });
+      return save(file, value);
+    };
+  }
   const [postId, sent] = await two.invited();
   assert.deepEqual([sent.contact.id, two.fake.posts.size], [postId, 1], "held by this process, and the poke is on the board");
   assert.deepEqual([(await two.receiver.pokeAnswer(postId, "Hi.")).outcome, (await two.receiver.contactList()).length], ["delivered", 1]);

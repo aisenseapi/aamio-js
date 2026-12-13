@@ -3910,8 +3910,8 @@ export class NodeRuntime {
    */
   async contactsHeld() {
     if (this.contacts === null) {
-      // One that cannot be read is read as none, and written over. That it could not be read is kept, for what must not
-      // take that for no contacts.
+      // A damaged file may still hold a pairing tied to a message in the outbox. Show what can be read, but
+      // do not replace the file or start work that requires writing it until it is restored and the home reopened.
       const [listed, unread] = await this.contactsRead();
       this.contactsUnread = unread;
       this.contacts = listed;
@@ -3930,10 +3930,6 @@ export class NodeRuntime {
     return this.contacts;
   }
 
-  /**
-   * Whether contacts.json is there and cannot be read: one that is not there, or is empty, holds no contacts, and one that
-   * cannot be read or holds no list of them says nothing of them.
-   */
   /**
    * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there holds
    * none. One that is empty, which this home never writes, cannot be read, holds no list of them, or lists a row that is no
@@ -3961,8 +3957,16 @@ export class NodeRuntime {
     return [[...value.contacts], value.contacts.some((one) => !wellFormed(one))];
   }
 
+  /** Call after contactsHeld, before an operation that requires a contact or writes the file. */
+  contactsRequired() {
+    if (this.contactsUnread) {
+      throw runtimeError("state_unreadable", "contacts.json could not be read in full. Restore the file and reopen this home before working with its contacts.");
+    }
+  }
+
   /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
   async contactsKeep() {
+    this.contactsRequired();
     await this.saveJson("contacts.json", { version: 1, contacts: this.contacts });
     this.lanRoutesHeld();
   }
@@ -3981,6 +3985,7 @@ export class NodeRuntime {
    * never the poke or the answer that made them.
    */
   async contactsWrite() {
+    this.contactsRequired();
     this.lanRoutesHeld();
     try {
       await this.saveJson("contacts.json", { version: 1, contacts: this.contacts });
@@ -3999,6 +4004,7 @@ export class NodeRuntime {
   /** null while this home has room for one more contact, else the words that say it has none. */
   async contactsFull(then) {
     const held = await this.contactsHeld();
+    this.contactsRequired();
     if (held.length < CONTACTS_MOST) return null;
     const [wall, steady, boot] = this.clocks();
     const soonest = Math.ceil(Math.min(...held.map((one) => contactLeft(one, wall, steady, boot))));
@@ -4014,6 +4020,11 @@ export class NodeRuntime {
    */
   async contactHold(postId, role, then, who = {}, since = null) {
     const held = await this.contactsHeld();
+    if (this.contactsUnread) {
+      // A service poke without a card and an answer on the board may still go, just as when all slots are in use.
+      if (who.lan || who.pending_lan || who.card) this.contactsRequired();
+      return [null, `contacts.json could not be read in full, so no contact was held. Restore it and reopen this home. ${then}`];
+    }
     const [wall, steady, boot] = this.clocks();
     const there = held.find((one) => one.id === postId && one.role === role);
     if (there !== undefined) return [contactSummary(there, contactLeft(there, wall, steady, boot)), null];
@@ -4147,6 +4158,7 @@ export class NodeRuntime {
    * command line the next command is another process, which would know nothing of a number this one locked.
    */
   async pairKeep(record, pair) {
+    this.contactsRequired();
     const absent = !Object.hasOwn(record, "pair");
     const before = record.pair;
     record.pair = pair;
@@ -4577,6 +4589,8 @@ export class NodeRuntime {
     }
     if (given(name) && digits === null) throw runtimeError("invalid_pair", "a name is given with the code: it is what the partner is called here once both of you have said yes");
     if (given(name)) checkPartnerName(name);
+    await this.contactsHeld();
+    this.contactsRequired();
     await this.pairsFinish();
     const did = await this.pairTurn(postId, async () => {
       await this.lanAnswerRefresh(postId);
@@ -4762,6 +4776,7 @@ export class NodeRuntime {
     let due;
     try {
       due = (await this.contactsHeld()).filter((one) => pairOf(one)?.state === "agreed").map((one) => one.id);
+      if (this.contactsUnread) return;
     } catch (error) {
       this.note("contacts", "pair_failed", `The contacts of this home could not be looked at for pairings to finish (${error?.name ?? "Error"}).`);
       return;

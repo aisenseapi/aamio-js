@@ -1329,6 +1329,17 @@ for (const [about, damaged] of [["not JSON", "{not json"], ["no list", '{"versio
     for (let attempt = 0; attempt < 2; attempt += 1) {
       assert.equal(await code(() => b.outboxForget(failed.message_id)), "state_unreadable");
       assert.ok(Object.hasOwn(b.outbox, failed.message_id), "refused, again from what this process holds, and in the next process");
+      if (!process && !attempt) {
+        // A different poke must not replace the damaged file with a list that has lost the first pairing.
+        const other = await b.pokeSend({ to: prefixOf(a), text: "another knock" });
+        assert.equal(other.contact, null);
+        assert.match(other.contact_note, /contacts.json could not be read/);
+        assert.equal(await code(() => b.pokePair(postId)), "state_unreadable");
+        // Retrying these exact bytes is safe. The original id stays protected until the contacts can be read.
+        assert.deepEqual((await b.outboxRetry(failed.message_id)).map((one) => one.id), [failed.message_id]);
+        assert.deepEqual(yesOf(b), [failed.message_id]);
+        assert.equal(await readFile(path, "utf8"), damaged);
+      }
     }
     await b.close();
     assert.equal(await readFile(path, "utf8"), damaged, "the file is as it was: nothing cleaned it while it said nothing sure");

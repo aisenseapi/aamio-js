@@ -497,7 +497,14 @@ export class Pokes {
   async live() {
     const state = await this.alone(() => this.state());
     const now = this.now();
-    return Object.values(state.pokes).filter((one) => this.left(one, now) > 0).sort(byArrival).map((one) => this.view(one));
+    return this.byArrival(Object.values(state.pokes).filter((one) => this.left(one, now) > 0), now).map((one) => this.view(one));
+  }
+
+  /** Compare every arrival on one timeline, even when the calendar was set between two listenings. */
+  byArrival(records, now) {
+    const steady = typeof this.rt.clocks === "function" ? this.rt.clocks()[1] : Number(process.hrtime.bigint()) / 1e9;
+    const age = (one) => isFiniteNumber(one.steady) ? pokeAge(one, now, steady) : now - (one.came ?? 0);
+    return records.sort((a, b) => age(b) - age(a) || byCodePoint(a.id, b.id));
   }
 
   async show(postId) {
@@ -518,9 +525,10 @@ export class Pokes {
       if (!found.length) return [];
       state.told.push(...found.map((one) => one.id));
       await this.save(state, now);
-      return found;
+      const after = this.now();
+      return this.byArrival(found.filter((one) => Object.hasOwn(state.pokes, one.id) && this.left(one, after) > 0), after);
     });
-    return fresh.sort(byArrival).map((one) => this.view(one));
+    return fresh.map((one) => this.view(one));
   }
 
   /** Keep one post if it is a poke, with the cursor past it, in one write; tell of it once it is kept. */
@@ -556,7 +564,9 @@ export class Pokes {
       // and the name of the start, so it is measured as a contact is (step 4d of first contact, A).
       if (Object.hasOwn(read, "steady")) Object.assign(state.pokes[read.id], { steady: read.steady, boot: read.boot ?? null });
       await this.save(state, now);
-      return state.pokes[read.id];
+      // Saving can drop an expired knock. Even one retained for an open contact is no longer a live invitation.
+      const kept = state.pokes[read.id];
+      return kept && this.left(kept) > 0 ? kept : null;
     });
     if (record === null) return false;
     this.told(record, onPoke);
@@ -921,9 +931,4 @@ export class Lines {
   async close() {
     await this.reader.cancel();
   }
-}
-
-/** In the order they came, and by id among the ones that came together. */
-function byArrival(a, b) {
-  return (a.came ?? 0) - (b.came ?? 0) || byCodePoint(a.id, b.id);
 }
