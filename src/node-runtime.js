@@ -3611,21 +3611,24 @@ export class NodeRuntime {
         + `${lanKnock.MAX_BYTES} bytes, so nothing was sent (${error.reason})`);
     }
     const made = lanKnock.read(data);
-    const before = (await this.contactsHeld()).some((one) => isObject(one) && one.id === made.id && one.role === "knocker");
-    // Held before the poke goes: an answer comes over the transport only from a contact's key, and may come at once.
-    const [held, full] = await this.contactHold(made.id, "knocker", "A poke on the local network is answered over it, and only to a contact, so nothing was sent.",
-      { key: knock.key, expect: { key: knock.key }, pending_lan: target, via: knock.via, name: knock.name, card: true });
-    if (held === null) throw runtimeError("contacts_full", full);
-    let sent;
-    try {
-      // Three times, a second apart: a datagram goes without a receipt, and the one heard first is kept, the rest by id.
-      sent = await this.discoveryCall("knock", { knock: Buffer.from(data).toString("utf8"), to: target.split(":")[1], port: String(discoveryPort()), repeat: "3", interval: "1" });
-    } catch (error) {
-      // Only what surely went nowhere takes the contact out again, and only the one made here now: a knock that may have
-      // gone keeps the way its answer comes back for as long as the contact lives (a review of 12 December 2026).
-      if (error?.nothing_went === true && !before) await this.contactDrop(made.id, "knocker");
-      throw error;
-    }
+    // One knock at a time for the same id, from before its contact is looked for to after it is taken out again: one that
+    // failed must not take out the contact an identical one sent at the same moment holds (a review of 13 December 2026).
+    const [held, sent] = await this.contactTurn(`lan-knock:${made.id}`, async () => {
+      const before = (await this.contactsHeld()).some((one) => isObject(one) && one.id === made.id && one.role === "knocker");
+      // Held before the poke goes: an answer comes over the transport only from a contact's key, and may come at once.
+      const [mine, full] = await this.contactHold(made.id, "knocker", "A poke on the local network is answered over it, and only to a contact, so nothing was sent.",
+        { key: knock.key, expect: { key: knock.key }, pending_lan: target, via: knock.via, name: knock.name, card: true });
+      if (mine === null) throw runtimeError("contacts_full", full);
+      try {
+        // Three times, a second apart: a datagram goes without a receipt, and the one heard first is kept, the rest by id.
+        return [mine, await this.discoveryCall("knock", { knock: Buffer.from(data).toString("utf8"), to: target.split(":")[1], port: String(discoveryPort()), repeat: "3", interval: "1" })];
+      } catch (error) {
+        // Only what surely went nowhere takes the contact out again, and only the one made here now: a knock that may have
+        // gone keeps the way its answer comes back for as long as the contact lives (a review of 12 December 2026).
+        if (error?.nothing_went === true && !before) await this.contactDrop(made.id, "knocker");
+        throw error;
+      }
+    });
     return {
       post: { id: made.id, over: "lan", to: sent.to ?? null, made_at: made.made_at, expire_at: made.expire_at },
       poke: {
@@ -3674,9 +3677,12 @@ export class NodeRuntime {
     const args = { bind, port: String(port ?? discoveryPort()) };
     if (seconds !== null && seconds !== undefined) args.seconds = String(seconds);
     if (broadcast !== null && broadcast !== undefined) args.broadcast = String(broadcast);
-    const started = Math.floor(this.now());
+    const begun = this.clocks()[1];
     const result = await this.discoveryCall("listen", args);
     const now = Math.floor(this.now());
+    // How long the call took, by the steady clock and rounded up: a calendar clock set while it went on moves nothing here
+    // (a review of 13 December 2026).
+    const elapsed = Math.max(0, Math.ceil(this.clocks()[1] - begun));
     const trusted = await this.pokes.clockTrusted();
     const knocks = Array.isArray(result.knocks) ? result.knocks : [];
     const kept = [];
@@ -3696,15 +3702,16 @@ export class NodeRuntime {
       }
       if (!trusted) {
         // Its time from when it came: the time it carries is the sender's clock, judged by none here. When it came is what
-        // the add-on heard, counted from before the listening began, so a poke never lives longer than it asked; one the
-        // add-on gives no time for counts from then (a review of 13 December 2026).
+        // the add-on heard, counted back from the end of the call by the steady clock to before the listening began, so a
+        // poke never lives longer than it asked; one the add-on gives no time for counts from the start (a review of 13
+        // December 2026). It is kept with the poke as when it came.
         const after = one.heard_after_ms;
-        const came = started + (Number.isSafeInteger(after) && after >= 0 ? Math.max(0, Math.min(Math.floor(after / 1000), now - started)) : 0);
+        const came = now - elapsed + (Number.isSafeInteger(after) && after >= 0 ? Math.min(Math.floor(after / 1000), elapsed) : 0);
         if (came + made.ttl <= now) {
           refused.knock_expired = (refused.knock_expired ?? 0) + 1;
           continue;
         }
-        made = { ...made, expire_at: came + made.ttl };
+        made = { ...made, came, expire_at: came + made.ttl };
       }
       if (await this.pokes.takeKnock(made, door, address, now)) kept.push(made.id);
     }
@@ -3776,7 +3783,7 @@ export class NodeRuntime {
     }
     const now = Math.floor(this.now());
     // No longer than the one who knocked holds its contact: an hour from its knock, which is when the poke came here.
-    const left = Math.max(0, Math.floor(Number(record.came) || now) + CONTACT_TTL - now);
+    const left = Math.max(0, (Number.isInteger(record.came) ? record.came : now) + CONTACT_TTL - now);
     const [held, full] = await this.contactHold(postId, "answerer", "An answer on the local network goes to a contact, so nothing was sent.", { key, lan: reach, ttl: left });
     if (held === null) throw runtimeError("contacts_full", full);
     const mark = {
@@ -3910,9 +3917,11 @@ export class NodeRuntime {
     const live = this.contacts.filter((one) => contactLeft(one, wall, steady, boot) > 0);
     if (live.length !== this.contacts.length) {
       // The same list, made shorter: one a caller holds is the one written, and a contact added to it is kept (a review
-      // of 12 December 2026, where a list put in its place lost the contact added to the one held).
+      // of 12 December 2026, where a list put in its place lost the contact added to the one held). Not written back while
+      // the file says nothing sure: it stays as it was for the next process to find, and a step this process would not
+      // forget is not forgotten by the next one (a review of 13 December 2026).
       this.contacts.splice(0, this.contacts.length, ...live);
-      await this.contactsWrite();
+      if (!this.contactsUnread) await this.contactsWrite();
     }
     return this.contacts;
   }
@@ -3922,10 +3931,10 @@ export class NodeRuntime {
    * cannot be read or holds no list of them says nothing of them.
    */
   /**
-   * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there, or
-   * is empty, holds none. One that cannot be read, holds no list of them, or lists something that is no record says
-   * nothing sure of them, and what it lists is read as far as it goes. Both come from the same bytes: a second read that
-   * failed alone was taken for no contacts (a review of 13 December 2026).
+   * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there holds
+   * none. One that is empty, which this home never writes, cannot be read, holds no list of them, or lists a row that is no
+   * contact as one is written says nothing sure of them, and what it lists is read as far as it goes. Both come from the
+   * same bytes: a second read that failed alone was taken for no contacts (a review of 13 December 2026).
    */
   async contactsRead() {
     let text;
@@ -3935,7 +3944,7 @@ export class NodeRuntime {
       return [[], error?.code !== "ENOENT"];
     }
     if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    if (!text.trim()) return [[], false];
+    if (!text.trim()) return [[], true];
     let value;
     try {
       value = JSON.parse(text);
@@ -3943,7 +3952,9 @@ export class NodeRuntime {
       return [[], true];
     }
     if (!isObject(value) || !Array.isArray(value.contacts)) return [[], true];
-    return [[...value.contacts], value.contacts.some((one) => !isObject(one))];
+    // A row is a contact as one is written when it has what a contact has, whatever its time left.
+    const wellFormed = (one) => isObject(one) && Number.isInteger(one.made_at) && typeof one.steady === "number" && contactLeft(one, one.made_at, one.steady, one.boot) > 0;
+    return [[...value.contacts], value.contacts.some((one) => !wellFormed(one))];
   }
 
   /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */

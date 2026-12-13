@@ -189,11 +189,18 @@ function heardCard(text, proof, sources, kind, now, core) {
   const signature = card.signature(text, proof);
   const item = { card: found, signature, heard_from: sources, note: TRUST[signature] + HEARD };
   // Heard within the skew after its end: shown, and never offered to knock on, since the core turns that down. A core
-  // whose clock is not trusted judges no end, and neither does this.
+  // whose clock is not trusted judges no end of a card with a place on the local network, which is knocked on there and
+  // judged by the machine that made it, and neither does this. One with no place there goes through the board, where the
+  // core judges its end by this clock, trusted or not (a review of 13 December 2026).
   const untrusted = clockUntrusted(core);
-  const ended = !untrusted && found.expires_at !== null && now >= found.expires_at;
-  if (ended) item.note += " It has ended, so a poke sent with it is turned down.";
-  else if (found.expires_at !== null && untrusted) item.note += " This machine's clock is not trusted, so whether it has ended is left to the machine that made it.";
+  const lan = (found.via ?? []).some((one) => typeof one === "string" && one.startsWith("lan:"));
+  const judged = !(untrusted && lan);
+  const ended = judged && found.expires_at !== null && now >= found.expires_at;
+  if (ended && untrusted) {
+    item.note += " It has ended by this machine's clock, which is not trusted, and with no place on the local network a poke with it goes"
+      + " through the board, where that clock turns it down: set the clock, or ask for a card with a place on the local network.";
+  } else if (ended) item.note += " It has ended, so a poke sent with it is turned down.";
+  else if (found.expires_at !== null && !judged) item.note += " This machine's clock is not trusted, so whether it has ended is left to the machine that made it.";
   else if (found.expires_at !== null) item.note += ` It is good until ${when(found.expires_at)}.`;
   if (signature === "verified") {
     item.signed_by = found.key;
@@ -201,9 +208,8 @@ function heardCard(text, proof, sources, kind, now, core) {
     if (!ended && knocks(core)) {
       // On a machine whose clock is not trusted, the poke goes over the local network when the card names a place there:
       // the machine that made the card judges its end, and through the board it would be judged here.
-      const lan = untrusted && (found.via ?? []).some((one) => typeof one === "string" && one.startsWith("lan:"));
       const there = `aamio poke send --card "${text}" --proof ${proof} --over lan knocks on whoever made the card, on the local network: they see your poke and may answer once, sealed to your key.`;
-      item.knock = lan ? by(kind, there, `A poke on the local network goes from the command line only: ${there}`)
+      item.knock = untrusted && lan ? by(kind, there, `A poke on the local network goes from the command line only: ${there}`)
         : by(kind,
           `aamio poke send --card "${text}" --proof ${proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key.`,
           "aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.");

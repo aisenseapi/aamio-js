@@ -1305,11 +1305,13 @@ for (const apart of [0, 1]) {
   });
 }
 
-for (const [about, damaged] of [["not JSON", "{not json"], ["no list", '{"version":1,"contacts":{}}'], ["no record", '{"version":1,"contacts":[null]}']]) test(`a step is not forgotten while contacts.json cannot be read (${about})`, async (t) => {
+for (const [about, damaged] of [["not JSON", "{not json"], ["no list", '{"version":1,"contacts":{}}'], ["no record", '{"version":1,"contacts":[null]}'],
+  ["no contact", '{"version":1,"contacts":[{}]}'], ["empty", ""]]) test(`a step is not forgotten while contacts.json cannot be read (${about})`, async (t) => {
   // The yes was stored at the service with its answer lost. With contacts.json unreadable for the process that forgot it,
   // the step looked like no pairing's and went, and the next poke pair sent the yes again as a new message (a review of
-  // 13 December 2026). A file that holds no list of contacts, or lists something that is no record, says nothing sure of
-  // them either.
+  // 13 December 2026). A file that holds no list of contacts, lists a row that is no contact as one is written, or is
+  // empty, which this home never writes, says nothing sure of them either; and the file is not cleaned while it does, so
+  // the next process refuses as well (the second review that day).
   const two = await toTheCode(t);
   const { sender: a, postId, code: digits, fake } = two;
   await a.pokePair(postId, { code: digits, name: "kari" });
@@ -1321,12 +1323,16 @@ for (const [about, damaged] of [["not JSON", "{not json"], ["no list", '{"versio
   const whole = await readFile(path);
   await two.receiver.close();
   await writeFile(path, damaged);
-  let b = await two.restarted("receiver");
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    assert.equal(await code(() => b.outboxForget(failed.message_id)), "state_unreadable");
-    assert.ok(Object.hasOwn(b.outbox, failed.message_id), "refused, and again from what this process holds");
+  let b;
+  for (let process = 0; process < 2; process += 1) {
+    b = await two.restarted("receiver");
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      assert.equal(await code(() => b.outboxForget(failed.message_id)), "state_unreadable");
+      assert.ok(Object.hasOwn(b.outbox, failed.message_id), "refused, again from what this process holds, and in the next process");
+    }
+    await b.close();
+    assert.equal(await readFile(path, "utf8"), damaged, "the file is as it was: nothing cleaned it while it said nothing sure");
   }
-  await b.close();
   await writeFile(path, whole);
   b = await two.restarted("receiver");
   const again = await b.pokePair(postId);

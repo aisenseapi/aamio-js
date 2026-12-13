@@ -591,7 +591,8 @@ test("a machine whose clock is not trusted counts a poke from when it came", asy
   assert.ok(said.note.includes("since this machine's clock is not trusted"), said.note);
   for (const one of said.pokes) {
     const kept = (await b.pokes.record(one.id)).expire_at;
-    assert.ok(kept >= now + 600 && kept <= Math.floor(Date.now() / 1000) + 600, "its time counted from when it came");
+    // The listening's length is rounded up, so a poke never lives longer than it asked: a second less at most.
+    assert.ok(kept >= now + 599 && kept <= Math.floor(Date.now() / 1000) + 600, "its time counted from when it came");
   }
 
   // Every write of pokes.json keeps what the owner said.
@@ -684,21 +685,25 @@ test("two machines whose clocks stand near 1970 meet on the local network", asyn
   }
 });
 
-test("on a machine whose clock is not trusted a poke counts from when the add-on heard it", async (t) => {
+for (const jump of [0, -600, 600]) test(`on a machine whose clock is not trusted a poke counts from when the add-on heard it (the calendar clock set by ${jump} s)`, async (t) => {
   // A poke heard at the start of a long listening is not given the time the listening ended: it counts from when the add-on
-  // heard it, from before the listening began, and one the add-on gives no time for counts from then. One whose time ran
-  // out while the listening went on is turned down (a review of 13 December 2026).
+  // heard it, counted back from the end by the steady clock to before the listening began, and one the add-on gives no time
+  // for counts from the start. One whose time ran out while the listening went on is turned down. A calendar clock set while
+  // the listening went on moves nothing, and when it came is kept with the poke (a review of 13 December 2026).
   const { a, b, ports } = await meet(t);
   const card = await doorCard(b, ports);
   await b.pokeClock("untrusted");
-  let now = Math.floor(Date.now() / 1000);
-  const start = now;
-  const clock = b.clock;
-  b.clock = () => now;
+  let wall = Math.floor(Date.now() / 1000);
+  let steady = 5000;
+  const start = wall;
+  const [clock, contactClock] = [b.clock, b.contactClock];
+  b.clock = () => wall;
+  b.contactClock = () => [wall, steady, "steady-test"];
   const made = (words, ttl) => Buffer.from(knock.make(a.keys, card.card, `lan:127.0.0.1:${ports[0]}`, "Hei", words, start, ttl)).toString("utf8");
   const knocks = [[made("tidlig", 60), 2000], [made("sent", 60), 30500], [made("uten tid", 600), null]];
   b.discoveryCall = async () => {
-    now += 65;
+    steady += 65;
+    wall += 65 + jump;
     return { status: "heard", cards: [], bound: [`127.0.0.1:${ports[2]}`], seconds: 60,
       knocks: knocks.map(([text, after]) => ({ knock: text, heard_from: ["127.0.0.1:1"], ...(after !== null ? { heard_after_ms: after } : {}) })) };
   };
@@ -707,11 +712,12 @@ test("on a machine whose clock is not trusted a poke counts from when the add-on
     const kept = {};
     for (const one of said.pokes) {
       const record = await b.pokes.record(one.id);
-      kept[record.text] = record.expire_at;
+      kept[record.text] = [record.came, record.expire_at];
     }
-    assert.deepEqual([said.refused, kept], [{ knock_expired: 1 }, { sent: start + 30 + 60, "uten tid": start + 600 }]);
+    const now = start + 65 + jump;
+    assert.deepEqual([said.refused, kept], [{ knock_expired: 1 }, { sent: [now - 35, now + 25], "uten tid": [now - 65, now + 535] }]);
   } finally {
-    b.clock = clock;
+    [b.clock, b.contactClock] = [clock, contactClock];
   }
 });
 
@@ -744,4 +750,41 @@ test("a late yes after a stop is said as a step of a pairing that is over", asyn
   assert.equal((await b.pokePair(postId)).did, "sent_again");
   assert.deepEqual(await lanTaken(a), ["over"], "the yes that went again is a step of a pairing that is over");
   assert.deepEqual([a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["kari"], ["ola"]]);
+});
+
+test("two identical knocks at once keep the way back of the one that went", async (t) => {
+  // Two calls at once with the same card and words in the same second make the same knock, with the same id. The one that
+  // failed with nothing sent must not take out the contact the other holds for the answer its knock brings (a review of 13
+  // December 2026).
+  const { a, b, ports } = await meet(t);
+  const card = await doorCard(b, ports);
+  const fixed = Math.floor(Date.now() / 1000);
+  const clock = a.clock;
+  a.clock = () => fixed;
+  let release;
+  const went = new Promise((resolve) => {
+    release = resolve;
+  });
+  const calls = [];
+  a.discoveryCall = async (name) => {
+    const first = calls.length === 0;
+    calls.push(name);
+    if (first) {
+      // The first stops before its datagram goes, until the second has sent, or as long as a turn keeps the second from
+      // starting, and then nothing went.
+      await Promise.race([went, new Promise((resolve) => setTimeout(resolve, 3000))]);
+      throw Object.assign(new Error("no datagram left this machine (test)"), { code: "not_sent", nothing_went: true });
+    }
+    release();
+    return { status: "sent", to: `127.0.0.1:${ports[2]}`, datagrams: 3 };
+  };
+  try {
+    const results = await Promise.allSettled([1, 2].map(() => a.pokeSend({ card: card.card, proof: card.proof, over: "lan", text: "Hei" })));
+    const sent = results.filter((one) => one.status === "fulfilled").map((one) => one.value);
+    assert.deepEqual([results.map((one) => one.status).sort(), sent.length, calls.length], [["fulfilled", "rejected"], 1, 2]);
+    const held = (await a.contactList()).filter((one) => one.id === sent[0].post.id).map((one) => [one.role, one.state]);
+    assert.deepEqual(held, [["knocker", "waiting"]], "the knock that went keeps its way back");
+  } finally {
+    a.clock = clock;
+  }
 });
