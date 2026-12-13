@@ -730,6 +730,7 @@ export class NodeRuntime {
     // The contacts of this home, read from contacts.json when they are first asked for, and the three clocks a test
     // puts in the place of the machine's.
     this.contacts = null;
+    this.contactsUnread = false;
     this.contactClock = null;
     // Where each contact is reached on the local network, for the transports to read: made when the contacts are read.
     this.lanRoutes = null;
@@ -3860,6 +3861,9 @@ export class NodeRuntime {
    */
   async contactsHeld() {
     if (this.contacts === null) {
+      // One that cannot be read is read as none, and written over. That it could not be read is kept, for what must not
+      // take that for no contacts.
+      this.contactsUnread = await this.contactsUnreadable();
       let kept = null;
       try {
         kept = await this.loadJson("contacts.json", null, () => true);
@@ -3878,6 +3882,27 @@ export class NodeRuntime {
       await this.contactsWrite();
     }
     return this.contacts;
+  }
+
+  /**
+   * Whether contacts.json is there and cannot be read: one that is not there, or is empty, holds no contacts, and one that
+   * cannot be read or holds no list of them says nothing of them.
+   */
+  async contactsUnreadable() {
+    let text;
+    try {
+      text = await readFile(join(this.home, "contacts.json"), "utf8");
+    } catch (error) {
+      return error?.code !== "ENOENT";
+    }
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    if (!text.trim()) return false;
+    try {
+      const value = JSON.parse(text);
+      return !(isObject(value) && Array.isArray(value.contacts));
+    } catch {
+      return true;
+    }
   }
 
   /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
@@ -4119,10 +4144,11 @@ export class NodeRuntime {
     const digest = message === null ? null : pairDigest(message);
     const same = digest === null ? [] : Object.values(this.outbox).filter((one) => isObject(one) && one.pair_id === postId && one.to_key === record.key
       && one.pair_step === out.step && one.pair_digest === digest);
+    // The latest by when it was made, and of two made in the same second the one written to the outbox last: a second is
+    // no order, and the id the pairing names may be the earlier try (a review of 13 December 2026).
     const at = (one) => (typeof one.created_at === "number" ? one.created_at : 0);
-    const later = (one, best) => at(one) > at(best) || (at(one) === at(best) && one.id === out.id && best.id !== out.id);
     for (const chosen of [same.filter((one) => outboxOutcome(one) === "delivered"), same.filter((one) => outboxOpen(one) || one.status === "working")]) {
-      if (chosen.length > 0) return chosen.reduce((best, one) => (later(one, best) ? one : best));
+      if (chosen.length > 0) return chosen.reduce((best, one) => (at(one) >= at(best) ? one : best));
     }
     if ((out.id ?? null) !== null) return typeof out.id === "string" && Object.hasOwn(this.outbox, out.id) && isObject(this.outbox[out.id]) ? this.outbox[out.id] : null;
     return same[0] ?? null;
@@ -4197,6 +4223,12 @@ export class NodeRuntime {
     const postId = held.pair_id;
     for (;;) {
       const record = await this.contactRecordOf(postId);
+      if (this.contactsUnread) {
+        // Whether the pairing needs it cannot be told: read as no contacts, it was forgotten, and the next aamio poke pair
+        // sent the step again as a new message (a review of 13 December 2026).
+        throw runtimeError("state_unreadable", `message ${held.id} is a step of the pairing with the contact ${postId}, and contacts.json could not be read, so `
+          + `whether the pairing still needs it cannot be told, and it was not forgotten. Check that ${join(this.home, "contacts.json")} can be read, then do it again`);
+      }
       const pair = pairOf(record);
       // Not the step this side sent last, or one that is never sent again: the pairing does not need it.
       if (pair === null || pairMessage(pair, postId) === null || this.pairSent(record, postId, pair) !== held) return null;

@@ -1267,6 +1267,72 @@ test("a yes that reached them after one that never left is found when its id was
   assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), c.partnerList().map((p) => p.name)], [["agreed"], ["kari"], ["ola"]]);
 });
 
+for (const apart of [0, 1]) {
+  test(`a yes whose second try was stored with its answer lost goes on as that try (${apart} s apart)`, async (t) => {
+    // The first try of the yes never left, and the second was stored at the service with its answer lost, and the
+    // process stopped before its id was written into the pairing. Opened again, the pairing goes on with the second: the
+    // same bytes go again, and the second is not forgotten while the pairing needs it (a review of 13 December 2026).
+    const two = await toTheCode(t);
+    const { sender: a, receiver: b, postId, code: digits, fake } = two;
+    await a.pokePair(postId, { code: digits, name: "kari" });
+    assert.deepEqual(await taken(b), ["heard_yes"]);
+    b.deliver = async () => {
+      throw new Error("the process ended here");
+    };
+    await assert.rejects(() => b.pokePair(postId, { code: digits, name: "ola" }), /the process ended here/);
+    delete b.deliver;
+    const [never] = yesOf(b);
+    if (apart) two.clock.pass(apart);
+    const real = b.sendTo;
+    b.sendTo = async function (...given) {
+      try {
+        return await real.apply(this, given);
+      } catch (error) {
+        if (error?.code === "send_failed") throw new Error("the process ended here");
+        throw error;
+      }
+    };
+    fake.failNext("lost");
+    await assert.rejects(() => b.pokePair(postId), /the process ended here/);
+    delete b.sendTo;
+    const [first, second] = yesOf(b);
+    assert.deepEqual([first, (await kept(b, postId)).out.id], [never, never]);
+    const c = await two.restarted("receiver");
+    assert.equal(await code(() => c.outboxForget(second)), "pair_step_open", "the second try is the one the pairing needs");
+    const again = await c.pokePair(postId);
+    assert.deepEqual([yesOf(c), (await kept(c, postId)).out.id, again.contact.pair.state], [[first, second], second, "done"]);
+    assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), c.partnerList().map((p) => p.name)], [["agreed", "replay"], ["kari"], ["ola"]]);
+  });
+}
+
+test("a step is not forgotten while contacts.json cannot be read", async (t) => {
+  // The yes was stored at the service with its answer lost. With contacts.json unreadable for the process that forgot it,
+  // the step looked like no pairing's and went, and the next poke pair sent the yes again as a new message (a review of
+  // 13 December 2026).
+  const two = await toTheCode(t);
+  const { sender: a, postId, code: digits, fake } = two;
+  await a.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual(await taken(two.receiver), ["heard_yes"]);
+  fake.failNext("lost");
+  const failed = await refusal(() => two.receiver.pokePair(postId, { code: digits, name: "ola" }));
+  assert.equal(failed.code, "send_failed");
+  const path = join(two.receiver.home, "contacts.json");
+  const whole = await readFile(path);
+  await two.receiver.close();
+  await writeFile(path, "{not json");
+  let b = await two.restarted("receiver");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    assert.equal(await code(() => b.outboxForget(failed.message_id)), "state_unreadable");
+    assert.ok(Object.hasOwn(b.outbox, failed.message_id), "refused, and again from what this process holds");
+  }
+  await b.close();
+  await writeFile(path, whole);
+  b = await two.restarted("receiver");
+  const again = await b.pokePair(postId);
+  assert.deepEqual([again.contact.pair.state, yesOf(b)], ["done", [failed.message_id]]);
+  assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["agreed", "replay"], ["kari"], ["ola"]]);
+});
+
 test("a step before the yes that their inbox refuses for good ends the pairing at the next poke pair", async (t) => {
   // Only a yes is finished by a read: a number their inbox will not take is found by the next poke pair, which ends the
   // pairing and sends nothing.
