@@ -554,7 +554,9 @@ class ContactsNotKept extends Error {
 }
 
 function runtimeError(code, message, extra = {}) {
-  return Object.assign(new Error(message), { code, ...extra });
+  // coded: one this runtime gives with its code on purpose, which the command line says as JSON with the code and the fix,
+  // as the other two runtimes say theirs. A code from Node itself or a library is no such one.
+  return Object.assign(new Error(message), { code, coded: true, ...extra });
 }
 
 /** How a first answer on the local network went, by its outcome, as aamio-python says it. */
@@ -3672,6 +3674,7 @@ export class NodeRuntime {
     const args = { bind, port: String(port ?? discoveryPort()) };
     if (seconds !== null && seconds !== undefined) args.seconds = String(seconds);
     if (broadcast !== null && broadcast !== undefined) args.broadcast = String(broadcast);
+    const started = Math.floor(this.now());
     const result = await this.discoveryCall("listen", args);
     const now = Math.floor(this.now());
     const trusted = await this.pokes.clockTrusted();
@@ -3691,8 +3694,18 @@ export class NodeRuntime {
         refused[error.reason] = (refused[error.reason] ?? 0) + 1;
         continue;
       }
-      // Its time from when it came, on a machine whose clock is not trusted: the time it carries is the sender's clock.
-      if (!trusted) made = { ...made, expire_at: now + made.ttl };
+      if (!trusted) {
+        // Its time from when it came: the time it carries is the sender's clock, judged by none here. When it came is what
+        // the add-on heard, counted from before the listening began, so a poke never lives longer than it asked; one the
+        // add-on gives no time for counts from then (a review of 13 December 2026).
+        const after = one.heard_after_ms;
+        const came = started + (Number.isSafeInteger(after) && after >= 0 ? Math.max(0, Math.min(Math.floor(after / 1000), now - started)) : 0);
+        if (came + made.ttl <= now) {
+          refused.knock_expired = (refused.knock_expired ?? 0) + 1;
+          continue;
+        }
+        made = { ...made, expire_at: came + made.ttl };
+      }
       if (await this.pokes.takeKnock(made, door, address, now)) kept.push(made.id);
     }
     const shown = [];
@@ -3888,14 +3901,9 @@ export class NodeRuntime {
     if (this.contacts === null) {
       // One that cannot be read is read as none, and written over. That it could not be read is kept, for what must not
       // take that for no contacts.
-      this.contactsUnread = await this.contactsUnreadable();
-      let kept = null;
-      try {
-        kept = await this.loadJson("contacts.json", null, () => true);
-      } catch {
-        kept = null;
-      }
-      this.contacts = isObject(kept) && Array.isArray(kept.contacts) ? [...kept.contacts] : [];
+      const [listed, unread] = await this.contactsRead();
+      this.contactsUnread = unread;
+      this.contacts = listed;
       this.lanRoutesHeld();
     }
     const [wall, steady, boot] = this.clocks();
@@ -3913,21 +3921,29 @@ export class NodeRuntime {
    * Whether contacts.json is there and cannot be read: one that is not there, or is empty, holds no contacts, and one that
    * cannot be read or holds no list of them says nothing of them.
    */
-  async contactsUnreadable() {
+  /**
+   * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there, or
+   * is empty, holds none. One that cannot be read, holds no list of them, or lists something that is no record says
+   * nothing sure of them, and what it lists is read as far as it goes. Both come from the same bytes: a second read that
+   * failed alone was taken for no contacts (a review of 13 December 2026).
+   */
+  async contactsRead() {
     let text;
     try {
       text = await readFile(join(this.home, "contacts.json"), "utf8");
     } catch (error) {
-      return error?.code !== "ENOENT";
+      return [[], error?.code !== "ENOENT"];
     }
     if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    if (!text.trim()) return false;
+    if (!text.trim()) return [[], false];
+    let value;
     try {
-      const value = JSON.parse(text);
-      return !(isObject(value) && Array.isArray(value.contacts));
+      value = JSON.parse(text);
     } catch {
-      return true;
+      return [[], true];
     }
+    if (!isObject(value) || !Array.isArray(value.contacts)) return [[], true];
+    return [[...value.contacts], value.contacts.some((one) => !isObject(one))];
   }
 
   /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
@@ -5973,7 +5989,10 @@ export class NodeRuntime {
     const ready = [];
     for (const entry of entries) {
       if (this.partnerByKey(entry.from_key) !== null) {
-        ready.push(entry);
+        // A step of a pairing from a key that is a partner now is a late one: looked at as a step, so it is said as such and
+        // is no ordinary message (a review of 13 December 2026).
+        const data = entry.body?.data;
+        if (!isObject(data) || !Object.hasOwn(data, "aamio_pair") || await this.#carriedContact(entry)) ready.push(entry);
       } else if (Object.hasOwn(this.lanRoutesNow(), entry.from_key)) {
         if (await this.#carriedContact(entry)) ready.push(entry);
       } else {

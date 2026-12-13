@@ -1305,10 +1305,11 @@ for (const apart of [0, 1]) {
   });
 }
 
-test("a step is not forgotten while contacts.json cannot be read", async (t) => {
+for (const [about, damaged] of [["not JSON", "{not json"], ["no list", '{"version":1,"contacts":{}}'], ["no record", '{"version":1,"contacts":[null]}']]) test(`a step is not forgotten while contacts.json cannot be read (${about})`, async (t) => {
   // The yes was stored at the service with its answer lost. With contacts.json unreadable for the process that forgot it,
   // the step looked like no pairing's and went, and the next poke pair sent the yes again as a new message (a review of
-  // 13 December 2026).
+  // 13 December 2026). A file that holds no list of contacts, or lists something that is no record, says nothing sure of
+  // them either.
   const two = await toTheCode(t);
   const { sender: a, postId, code: digits, fake } = two;
   await a.pokePair(postId, { code: digits, name: "kari" });
@@ -1319,7 +1320,7 @@ test("a step is not forgotten while contacts.json cannot be read", async (t) => 
   const path = join(two.receiver.home, "contacts.json");
   const whole = await readFile(path);
   await two.receiver.close();
-  await writeFile(path, "{not json");
+  await writeFile(path, damaged);
   let b = await two.restarted("receiver");
   for (let attempt = 0; attempt < 2; attempt += 1) {
     assert.equal(await code(() => b.outboxForget(failed.message_id)), "state_unreadable");
@@ -1328,6 +1329,38 @@ test("a step is not forgotten while contacts.json cannot be read", async (t) => 
   await b.close();
   await writeFile(path, whole);
   b = await two.restarted("receiver");
+  const again = await b.pokePair(postId);
+  assert.deepEqual([again.contact.pair.state, yesOf(b)], ["done", [failed.message_id]]);
+  assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["agreed", "replay"], ["kari"], ["ola"]]);
+});
+
+test("a step is not forgotten when one read of contacts.json fails", async (t) => {
+  // What contacts.json lists and whether it can be trusted come from one read: a read that failed alone, after one that did
+  // not, was taken for no contacts, and let the open step be forgotten (a review of 13 December 2026).
+  const two = await toTheCode(t);
+  const { sender: a, postId, code: digits, fake } = two;
+  await a.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual(await taken(two.receiver), ["heard_yes"]);
+  fake.failNext("lost");
+  const failed = await refusal(() => two.receiver.pokePair(postId, { code: digits, name: "ola" }));
+  assert.equal(failed.code, "send_failed");
+  const proto = Object.getPrototypeOf(two.receiver);
+  const loadJson = proto.loadJson;
+  await two.receiver.close();
+  proto.loadJson = async function (name, ...rest) {
+    if (name === "contacts.json") throw Object.assign(new Error("the disk did not answer (test)"), { code: "EIO" });
+    return loadJson.call(this, name, ...rest);
+  };
+  let b;
+  let refused;
+  try {
+    b = await two.restarted("receiver");
+    refused = await code(() => b.outboxForget(failed.message_id));
+  } finally {
+    proto.loadJson = loadJson;
+  }
+  assert.ok(["pair_step_open", "state_unreadable"].includes(refused), refused);
+  assert.ok(Object.hasOwn(b.outbox, failed.message_id));
   const again = await b.pokePair(postId);
   assert.deepEqual([again.contact.pair.state, yesOf(b)], ["done", [failed.message_id]]);
   assert.deepEqual([await taken(a), a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["agreed", "replay"], ["kari"], ["ola"]]);

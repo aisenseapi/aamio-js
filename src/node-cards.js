@@ -58,7 +58,9 @@ export function mediumOf(entry) {
 
 /** The card's text, in the order aamio-earshot and aamio-qrcast make it: n, t, v and k. */
 export function text(address, key, expires, name = null, via = null) {
-  const parts = [...(name ? ["n=" + name] : []), `t=${expires}`, ...(via && via.length ? ["v=" + via.join(",")] : []), "k=" + key];
+  // t has nine digits at least: every reader takes 9 to 11, and a machine with no clock that starts at 1970 makes a card
+  // that ends at a time of a few digits (a review of 13 December 2026).
+  const parts = [...(name ? ["n=" + name] : []), `t=${String(expires).padStart(9, "0")}`, ...(via && via.length ? ["v=" + via.join(",")] : []), "k=" + key];
   return PREFIX + address + "?" + parts.join("&");
 }
 

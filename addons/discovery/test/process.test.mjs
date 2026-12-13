@@ -28,11 +28,12 @@ const request = (kind, call, args = {}, core = null) => ({
 
 /** The network as the process sees it: what was sent, and what a listening hears. */
 class Network {
-  constructor(heard = [], error = null) {
+  constructor(heard = [], error = null, afterMs = null) {
     this.sent = [];
     this.listened = [];
     this.heard = heard;
     this.error = error;
+    this.afterMs = afterMs;
   }
 
   send = async (data, host, port, source = null, broadcast = false, repeat = 1, interval = 1) => {
@@ -44,7 +45,7 @@ class Network {
   listen = async (bind, port, seconds, network = null) => {
     if (this.error) throw this.error;
     this.listened.push([bind, port, seconds, network === null ? null : `${network.address}/${network.prefix}`]);
-    return { bound: [`${bind}:${port}`], heard: [...this.heard], received: this.heard.length, ignored: 0, reasons: {} };
+    return { bound: [`${bind}:${port}`], heard: [...this.heard], received: this.heard.length, ignored: 0, reasons: {}, ...(this.afterMs !== null ? { after_ms: [...this.afterMs] } : {}) };
   };
 }
 
@@ -222,6 +223,26 @@ test("a card announced on the loopback is heard, and a second listener cannot sh
   assert.ok(result.cards[0].heard_from[0].startsWith("127.0.0.1:") && "knock" in result.cards[0]);
 });
 
+test("a listening says when each datagram came", async () => {
+  // The milliseconds from the start of the listening to each datagram it keeps, in the order they came.
+  const port = await freePort();
+  let ready;
+  const bound = new Promise((resolve) => {
+    ready = resolve;
+  });
+  const listening = datagrams.listen("127.0.0.1", port, 2, null, { ready });
+  await bound;
+  const sock = dgram.createSocket("udp4");
+  await new Promise((resolve) => sock.bind(0, "127.0.0.1", resolve));
+  await new Promise((resolve, reject) => sock.send(Buffer.from(KNOCK), port, "127.0.0.1", (error) => (error ? reject(error) : resolve())));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await new Promise((resolve, reject) => sock.send(Buffer.from(KNOCK), port, "127.0.0.1", (error) => (error ? reject(error) : resolve())));
+  await new Promise((resolve) => sock.close(resolve));
+  const got = await listening;
+  assert.equal(got.heard.length, 2);
+  assert.ok(got.after_ms.length === 2 && got.after_ms.every((one) => Number.isSafeInteger(one) && one >= 0 && one <= 2500) && got.after_ms[1] >= got.after_ms[0] + 200, JSON.stringify(got.after_ms));
+});
+
 test("a datagram larger than the most is counted and passed over", async () => {
   const port = await freePort();
   let ready;
@@ -272,6 +293,19 @@ test("knocks heard come back as text for the core, and count as heard", async ()
   assert.ok(!("knocks" in plain) && !("knocks_note" in plain));
 });
 
+test("the add-on says when each poke was first heard, counted from the start of the listening", async () => {
+  // A core whose clock is not trusted counts a poke's time from when it came, so the add-on says it: the milliseconds from
+  // the start of the listening to the first time each poke was heard. A receiver that gives no times gives none, and neither
+  // does one whose times do not fit what it heard (a review of 13 December 2026).
+  const heard = [["192.168.1.31:51000", Buffer.from(KNOCK)], ["192.168.1.40:52000", Buffer.from(KNOCK)], ["192.168.1.31:51000", cardDatagram()]];
+  const timed = (await run(request("command", "listen", { bind: "192.168.1.20" }), new Network(heard, null, [1250, 4000, 4100]))).result;
+  assert.deepEqual(timed.knocks, [{ knock: KNOCK, heard_from: ["192.168.1.31:51000", "192.168.1.40:52000"], heard_after_ms: 1250 }]);
+  for (const times of [null, [1250, 4000], [-1, 4000, 4100], ["1250", 4000, 4100], [true, 4000, 4100], [1.5, 4000, 4100]]) {
+    const untimed = (await run(request("command", "listen", { bind: "192.168.1.20" }), new Network(heard, null, times))).result;
+    assert.deepEqual(untimed.knocks, [{ knock: KNOCK, heard_from: ["192.168.1.31:51000", "192.168.1.40:52000"] }], JSON.stringify(times));
+  }
+});
+
 test("a card heard after its end is shown without a way to knock on it", async () => {
   const network = new Network([["192.168.1.31:51000", cardDatagram()]]);
   const expires = card.read(SIGNED.card).expires_at;
@@ -311,7 +345,9 @@ test("on a machine whose clock is not trusted the advice knocks over the local n
   const [trusted] = (await run(request("command", "listen", { bind: "192.168.1.20" }, KNOCKS), network, NOW)).result.cards;
   assert.ok(trusted.knock.startsWith(`aamio poke send --card "${text}" --proof ${proof} knocks`), "a clock that is trusted keeps the advice it had");
   const [tool] = (await run(request("tool", "aamio_addon_discovery_listen", { bind: "192.168.1.20" }, untrusted), network, NOW + 10 ** 6)).result.cards;
-  assert.ok(tool.knock.startsWith("aamio_poke_send") && !tool.knock.includes("--over lan"), tool.knock);
+  assert.equal(tool.knock, `A poke on the local network goes from the command line only: ${heard.knock}`, "over MCP the board would judge the card here");
+  const [board] = (await run(request("tool", "aamio_addon_discovery_listen", { bind: "192.168.1.20" }, KNOCKS), network, NOW)).result.cards;
+  assert.ok(board.knock.startsWith("aamio_poke_send"), "a clock that is trusted keeps the board's advice over MCP");
   const [plain] = (await run(request("command", "listen", { bind: "192.168.1.20" }, untrusted), new Network([["192.168.1.31:51000", cardDatagram()]]), NOW)).result.cards;
   assert.ok(!plain.knock.includes("--over lan"), "a card that names no place on the local network keeps the board's advice");
 });

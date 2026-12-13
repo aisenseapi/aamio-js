@@ -745,7 +745,11 @@ async function pokeWatch(runtime) {
 // trace of a counterpart nothing is recorded about is said on standard error,
 // with nothing on standard output, as aamio-python and aamio-php say it.
 function answered(error) {
-  return typeof error?.code === "string" && KNOWN.includes(error.code) && error.code !== "no_trace" && !SEND_STOPS.includes(error.code) && !(error instanceof GateStop);
+  // Every error the runtime gives with its code is said, as aamio-python and aamio-php say theirs: a card with no place on
+  // the local network, an add-on that did not answer, or a reason aamio-discovery gave was said as a failure of the runtime
+  // with nothing of why (the cross check of 13 December 2026, under load).
+  return typeof error?.code === "string" && (KNOWN.includes(error.code) || error.coded === true) && error.code !== "no_trace" && !SEND_STOPS.includes(error.code)
+    && !(error instanceof GateStop);
 }
 
 function failure(error) {

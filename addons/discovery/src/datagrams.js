@@ -173,8 +173,11 @@ export async function listen(bind, port, seconds, network = null, { ready = null
   const addresses = [[bind, port]];
   if (network !== null && ownBroadcastSocket()) addresses.push([network.broadcast, port]);
   const heard = [];
+  // For each one heard, the milliseconds from the start of the listening to when it came.
+  const after = [];
   const reasons = {};
   let received = 0;
+  let start = null;
   const passedOver = (reason) => {
     reasons[reason] = (reasons[reason] ?? 0) + 1;
   };
@@ -195,8 +198,10 @@ export async function listen(bind, port, seconds, network = null, { ready = null
         }
         if (heard.length >= HEARD_MOST) return passedOver("too_many");
         heard.push([`${from.address}:${from.port}`, data]);
+        after.push(start === null ? 0 : Math.max(0, Math.floor(performance.now() - start)));
       });
     }
+    start = performance.now();
     if (ready !== null) ready();
     await pause(seconds);
   } finally {
@@ -208,5 +213,5 @@ export async function listen(bind, port, seconds, network = null, { ready = null
       }
     }
   }
-  return { bound: addresses.map(([address, number]) => `${address}:${number}`), heard, received, ignored: Object.values(reasons).reduce((a, b) => a + b, 0), reasons };
+  return { bound: addresses.map(([address, number]) => `${address}:${number}`), heard, after_ms: after, received, ignored: Object.values(reasons).reduce((a, b) => a + b, 0), reasons };
 }

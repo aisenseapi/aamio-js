@@ -399,6 +399,20 @@ test("on the command line", async (t) => {
   assert.equal(cli("poke", "clock")[1]?.clock, "untrusted");
   assert.equal(cli("poke", "clock", "sometimes")[0], 2, "poke clock takes trusted or untrusted");
   assert.equal(cli("poke", "clock", "trusted")[1]?.clock, "trusted");
+  // An error the runtime gives with its code is said with it, as the other two runtimes say it: a card with no place on the
+  // local network was said as a failure of the runtime, with nothing of why.
+  const other = await homeWithBoth(dir, "d");
+  const at = (where, ...words) => {
+    const done = spawnSync(process.execPath, [bin, "--home", where, ...words], { encoding: "utf8", timeout: 120_000,
+      env: { ...process.env, AAMIO_HOST: NOWHERE, AAMIO_BOARD: NOWHERE, AAMIO_DISCOVERY_PORT: String(port), LOCALAPPDATA: join(dir, "state"), XDG_STATE_HOME: join(dir, "state") } });
+    return [done.status, JSON.parse(done.stdout || "null"), done.stderr];
+  };
+  assert.equal(at(other, "scope", "new", "porch")[0], 0);
+  const [made, porch, porchErr] = at(other, "scope", "card", "porch");
+  assert.ok(made === 0 && porch?.card && !porch.card.includes("v="), porchErr);
+  [status, said, err] = cli("poke", "send", "--card", porch.card, "--proof", porch.proof, "--over", "lan");
+  assert.deepEqual([status, said?.error_code], [1, "card_not_on_lan"], err);
+  assert.ok(said.error.includes("names no place on the local network"), said.error);
 });
 
 for (const [said, code, nothing] of [
@@ -640,4 +654,94 @@ test("poke hear tells the add-on whether the clock is trusted", async (t) => {
   await b.pokeClock("untrusted");
   await b.pokeHear({ bind: "127.0.0.1" });
   assert.deepEqual(told, [["listen", false], ["listen", true]]);
+});
+
+test("two machines whose clocks stand near 1970 meet on the local network", async (t) => {
+  // A machine with no clock starts at 1970, and its card ends at a time of a few digits, written as nine, which every reader
+  // takes. With the clock not trusted on both, a poke goes from one to the other on the local network and is kept (a review
+  // of 13 December 2026).
+  const { a, b, ports } = await meet(t);
+  const clocks = [a.clock, b.clock];
+  a.clock = () => 5;
+  b.clock = () => 5;
+  try {
+    const card = await doorCard(b, ports);
+    assert.ok(card.card.includes("t=000003605"), card.card);
+    assert.deepEqual([cards.read(card.card).expires_at, cards.check(card.card, card.proof, null), cards.check(card.card, card.proof, 3605)], [3605, "verified", "expired"]);
+    await a.pokeClock("untrusted");
+    await b.pokeClock("untrusted");
+    const sent = [];
+    a.discoveryCall = async (name, args) => {
+      sent.push(args.knock);
+      return { status: "sent", to: `127.0.0.1:${ports[2]}`, datagrams: 3 };
+    };
+    await a.pokeSend({ card: card.card, proof: card.proof, over: "lan", text: "Hei" });
+    heardOnly(b, sent);
+    const said = await b.pokeHear({ bind: "127.0.0.1" });
+    assert.deepEqual([sent.length, said.refused, said.pokes.length], [1, {}, 1]);
+  } finally {
+    [a.clock, b.clock] = clocks;
+  }
+});
+
+test("on a machine whose clock is not trusted a poke counts from when the add-on heard it", async (t) => {
+  // A poke heard at the start of a long listening is not given the time the listening ended: it counts from when the add-on
+  // heard it, from before the listening began, and one the add-on gives no time for counts from then. One whose time ran
+  // out while the listening went on is turned down (a review of 13 December 2026).
+  const { a, b, ports } = await meet(t);
+  const card = await doorCard(b, ports);
+  await b.pokeClock("untrusted");
+  let now = Math.floor(Date.now() / 1000);
+  const start = now;
+  const clock = b.clock;
+  b.clock = () => now;
+  const made = (words, ttl) => Buffer.from(knock.make(a.keys, card.card, `lan:127.0.0.1:${ports[0]}`, "Hei", words, start, ttl)).toString("utf8");
+  const knocks = [[made("tidlig", 60), 2000], [made("sent", 60), 30500], [made("uten tid", 600), null]];
+  b.discoveryCall = async () => {
+    now += 65;
+    return { status: "heard", cards: [], bound: [`127.0.0.1:${ports[2]}`], seconds: 60,
+      knocks: knocks.map(([text, after]) => ({ knock: text, heard_from: ["127.0.0.1:1"], ...(after !== null ? { heard_after_ms: after } : {}) })) };
+  };
+  try {
+    const said = await b.pokeHear({ bind: "127.0.0.1" });
+    const kept = {};
+    for (const one of said.pokes) {
+      const record = await b.pokes.record(one.id);
+      kept[record.text] = record.expire_at;
+    }
+    assert.deepEqual([said.refused, kept], [{ knock_expired: 1 }, { sent: start + 30 + 60, "uten tid": start + 600 }]);
+  } finally {
+    b.clock = clock;
+  }
+});
+
+test("a late yes after a stop is said as a step of a pairing that is over", async (t) => {
+  // A stop right after the carrier took the last yes, before the pairing wrote its mark: the other side became a partner on
+  // that yes, and the yes that goes again at the next poke pair comes from a partner. It is looked at as a step, said as one
+  // of a pairing that is over, and is no ordinary message (a review of 13 December 2026).
+  const met = await metOnLan(t);
+  const { a, postId, open } = met;
+  let b = met.b;
+  assert.equal((await a.pokePair(postId)).did, "asked");
+  assert.deepEqual(await lanTaken(b), ["asked"]);
+  assert.equal((await b.pokePair(postId)).did, "joined");
+  assert.deepEqual(await lanTaken(a), ["answered"]);
+  const code = (await a.pokePair(postId)).contact.pair.code;
+  assert.deepEqual(await lanTaken(b), ["code"]);
+  assert.equal((await a.pokePair(postId, { code, name: "kari" })).did, "said_yes");
+  assert.deepEqual(await lanTaken(b), ["heard_yes"]);
+  const service = b.transportService();
+  const send = service.send.bind(service);
+  service.send = async (pk, content, wait, stretch) => send(pk, content, wait, stretch, async () => {
+    throw new Error("the process ended here");
+  });
+  await assert.rejects(() => b.pokePair(postId, { code, name: "ola" }), /the process ended here/);
+  delete service.send;
+  assert.deepEqual([await lanTaken(a), a.partnerList().map((p) => p.name)], [["agreed"], ["kari"]]);
+  await b.close();
+  b = await open("b");
+  await b.startTransports();
+  assert.equal((await b.pokePair(postId)).did, "sent_again");
+  assert.deepEqual(await lanTaken(a), ["over"], "the yes that went again is a step of a pairing that is over");
+  assert.deepEqual([a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["kari"], ["ola"]]);
 });

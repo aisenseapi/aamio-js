@@ -202,10 +202,11 @@ function heardCard(text, proof, sources, kind, now, core) {
       // On a machine whose clock is not trusted, the poke goes over the local network when the card names a place there:
       // the machine that made the card judges its end, and through the board it would be judged here.
       const lan = untrusted && (found.via ?? []).some((one) => typeof one === "string" && one.startsWith("lan:"));
-      item.knock = by(kind,
-        lan ? `aamio poke send --card "${text}" --proof ${proof} --over lan knocks on whoever made the card, on the local network: they see your poke and may answer once, sealed to your key.`
-          : `aamio poke send --card "${text}" --proof ${proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key.`,
-        "aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.");
+      const there = `aamio poke send --card "${text}" --proof ${proof} --over lan knocks on whoever made the card, on the local network: they see your poke and may answer once, sealed to your key.`;
+      item.knock = lan ? by(kind, there, `A poke on the local network goes from the command line only: ${there}`)
+        : by(kind,
+          `aamio poke send --card "${text}" --proof ${proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key.`,
+          "aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.");
     }
   }
   return item;
@@ -245,9 +246,17 @@ export async function listen(args, kind, clock, receive = datagrams.listen, core
   };
   const cards = new Map();
   const knocked = new Map();
-  for (const [source, data] of got.heard) {
+  // When each came, from the start of the listening: the core counts a poke's time from it where its clock is not
+  // trusted. A receiver that does not say it gives none.
+  const after = Array.isArray(got.after_ms) && got.after_ms.length === got.heard.length ? got.after_ms : null;
+  const first = new Map();
+  for (const [index, [source, data]] of got.heard.entries()) {
     const knockText = datagrams.knockOf(data);
     if (knockText !== null) {
+      if (!knocked.has(knockText)) {
+        const at = after === null ? null : after[index];
+        if (Number.isSafeInteger(at) && at >= 0) first.set(knockText, at);
+      }
       if (!knocked.has(knockText)) knocked.set(knockText, []);
       const from = knocked.get(knockText);
       if (!from.includes(source)) from.push(source);
@@ -286,7 +295,7 @@ export async function listen(args, kind, clock, receive = datagrams.listen, core
     received_datagrams: got.received, ignored_datagrams: Object.values(reasons).reduce((a, b) => a + b, 0), ignored_reasons: reasons,
   };
   if (knocked.size) {
-    result.knocks = [...knocked].map(([knockText, from]) => ({ knock: knockText, heard_from: from }));
+    result.knocks = [...knocked].map(([knockText, from]) => ({ knock: knockText, heard_from: from, ...(first.has(knockText) ? { heard_after_ms: first.get(knockText) } : {}) }));
     result.knocks_note = KNOCKS;
   }
   if (!heard.length && !knocked.size) {

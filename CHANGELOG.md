@@ -26,6 +26,11 @@ not what moved in the source.
   it came, leaves the end of a card heard or knocked on there to the machine that made it, and says so to an add-on as
   `clock` in what a request says of aamio. The card a poke knocks on still has to be good by this clock, which made it.
   `poke clock trusted` takes it back, and `poke clock` says which it is.
+- A card's end is written with nine digits at least. Every reader takes 9 to 11, and a machine whose clock stands near
+  1970, as one with no clock does when it starts, made a card that ends at a time of a few digits, which no reader took.
+- The command line says every error the runtime gives with its code as JSON, with the code and the fix, as aamio-python
+  and aamio-php do. A card with no place on the local network, an add-on that did not answer in time, or a reason
+  aamio-discovery gave was said as a failure of the runtime, with nothing of why.
 - Pairing: `poke pair ID` (`aamio_poke_pair` over MCP) makes a contact a partner when both owners want it. Called alone
   it does the step that is due and says where the pairing stands, and a read brings the other side's steps in. Both
   sides then show the same six digits, each owner gets the other side's by a way of their own, and `poke pair ID --code
