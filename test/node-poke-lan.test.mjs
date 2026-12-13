@@ -788,3 +788,71 @@ test("two identical knocks at once keep the way back of the one that went", asyn
     a.clock = clock;
   }
 });
+
+async function heardWaiting(a, b, ports, card, clocks) {
+  // b hears one poke from a on the local network, with the clocks in the test's hands, and keeps it.
+  b.clock = () => clocks.wall;
+  b.contactClock = () => [clocks.wall, clocks.steady, clocks.boot];
+  const text = Buffer.from(knock.make(a.keys, card.card, `lan:127.0.0.1:${ports[0]}`, "Hei", "Venter", clocks.wall, 600)).toString("utf8");
+  b.discoveryCall = async () => ({ status: "heard", cards: [], bound: [`127.0.0.1:${ports[2]}`], seconds: 1, knocks: [{ knock: text, heard_from: ["127.0.0.1:1"], heard_after_ms: 0 }] });
+  const [poke] = (await b.pokeHear({ bind: "127.0.0.1" })).pokes;
+  return poke;
+}
+
+for (const setBy of [95400, -3600]) test(`a poke heard while the clock is not trusted lives its time on the steady clock (the calendar clock set by ${setBy} s)`, async (t) => {
+  // Step 4d, A: a poke heard on the local network on a machine whose clock is not trusted is kept with where the steady
+  // clock stood when it came and the name of this start of the machine, and lives its time on that clock. The calendar
+  // clock set while it waits neither ends it nor brings it back, and an answer counts the contact's time from when it came
+  // (13 December 2026).
+  const { a, b, ports } = await meet(t);
+  const card = await doorCard(b, ports);
+  await b.pokeClock("untrusted");
+  const clocks = { wall: Math.floor(Date.now() / 1000), steady: 5000, boot: "boot-one" };
+  const [clock, contactClock] = [b.clock, b.contactClock];
+  try {
+    const poke = await heardWaiting(a, b, ports, card, clocks);
+    const record = await b.pokes.record(poke.id);
+    assert.deepEqual([record.steady, record.boot], [5000, "boot-one"]);
+    clocks.steady += 100;
+    clocks.wall += 100 + setBy;
+    const [listed] = (await b.pokeList()).pokes;
+    assert.deepEqual([listed.id, listed.expire_at], [poke.id, clocks.wall + 500], "the clock set: 500 seconds left on the steady clock");
+    let held = null;
+    b.contactHold = async (postId, role, then, who = {}) => {
+      held = who.ttl;
+      throw new Error("the process ended here");
+    };
+    await assert.rejects(() => b.pokeAnswer(poke.id, "Ja"), /the process ended here/);
+    assert.equal(held, 3500, "the contact's time counts from when the poke came, on the steady clock");
+    clocks.steady += 500;
+    clocks.wall -= 7200;
+    assert.deepEqual((await b.pokeList()).pokes, [], "its time on the steady clock is over, whatever the calendar clock says");
+    await assert.rejects(() => b.pokeShow(poke.id), (error) => error.code === "poke_not_found");
+  } finally {
+    [b.clock, b.contactClock] = [clock, contactClock];
+    delete b.contactHold;
+  }
+});
+
+test("a poke heard while the clock is not trusted ends with a new start of the machine", async (t) => {
+  // A new start of the machine ends a poke kept on the steady clock, as it ends a contact: how long the machine was off
+  // cannot be told by a clock that is not trusted. One heard while the clock is trusted is kept by the calendar clock, as
+  // before (13 December 2026).
+  const { a, b, ports } = await meet(t);
+  const card = await doorCard(b, ports);
+  await b.pokeClock("untrusted");
+  const clocks = { wall: Math.floor(Date.now() / 1000), steady: 5000, boot: "boot-one" };
+  const [clock, contactClock] = [b.clock, b.contactClock];
+  try {
+    const poke = await heardWaiting(a, b, ports, card, clocks);
+    Object.assign(clocks, { boot: "boot-two", steady: 150, wall: clocks.wall + 60 });
+    assert.deepEqual([(await b.pokeList()).pokes, await b.pokes.record(poke.id)], [[], null], "a new start of the machine ends it");
+  } finally {
+    [b.clock, b.contactClock] = [clock, contactClock];
+  }
+  await b.pokeClock("trusted");
+  const text = Buffer.from(knock.make(a.keys, card.card, `lan:127.0.0.1:${ports[0]}`, "Hei", "Klokken stemmer", Math.floor(Date.now() / 1000), 600)).toString("utf8");
+  b.discoveryCall = async () => ({ status: "heard", cards: [], bound: [`127.0.0.1:${ports[2]}`], seconds: 1, knocks: [{ knock: text, heard_from: ["127.0.0.1:1"] }] });
+  const [trusted] = (await b.pokeHear({ bind: "127.0.0.1" })).pokes;
+  assert.ok(!Object.hasOwn(await b.pokes.record(trusted.id), "steady"), "kept by the calendar clock while it is trusted");
+});

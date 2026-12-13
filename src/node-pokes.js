@@ -31,6 +31,45 @@ import { byCodePoint, contactView, listedAt, originsOf, prefixOf, replyAddress }
 
 export const FILE = "pokes.json";
 
+/**
+ * How far the calendar clock and the steady clock may have gone apart since a poke heard on the local network came, on a
+ * machine that gives no name to this start of itself, before the poke is taken to be from another start: as for a contact.
+ */
+export const POKE_SLACK = 60;
+
+const isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
+
+/**
+ * The seconds a kept poke has left, or 0 when it is over or cannot be told. One heard on the local network on a machine
+ * whose clock is not trusted carries steady and boot, and is measured as a contact is: on the steady clock of this start of
+ * the machine, from when it came, for the time it asked. A calendar clock set while it waits then neither ends it nor
+ * brings it back, and a new start of the machine ends it. Where this machine or the record names no start, the calendar
+ * and the steady clock may not have gone apart by more than POKE_SLACK, as for a contact. Any other poke is measured by
+ * the calendar clock (step 4d of first contact, A).
+ */
+export function pokeLeft(record, wall, steady, boot) {
+  if (!isObject(record)) return 0;
+  if (Object.hasOwn(record, "steady")) {
+    const { steady: then, came, expire_at: ends } = record;
+    if (!isFiniteNumber(then) || !Number.isInteger(came) || !Number.isInteger(ends) || ends <= came || !isFiniteNumber(steady) || !isFiniteNumber(wall)) return 0;
+    const ttl = ends - came;
+    const age = steady - then;
+    if (!(age >= 0 && age < ttl)) return 0;
+    const known = typeof record.boot === "string" && typeof boot === "string";
+    if (known && record.boot !== boot) return 0;
+    if (!known && Math.abs((wall - came) - age) > POKE_SLACK) return 0;
+    return ttl - age;
+  }
+  const ends = record.expire_at;
+  return Number.isInteger(ends) && isFiniteNumber(wall) ? Math.max(0, ends - wall) : 0;
+}
+
+/** The seconds since a kept poke came: on the steady clock for one measured on it, else by the calendar clock. */
+export function pokeAge(record, wall, steady) {
+  if (Object.hasOwn(record, "steady") && isFiniteNumber(record.steady) && isFiniteNumber(steady)) return Math.max(0, steady - record.steady);
+  return Number.isInteger(record.came) ? Math.max(0, wall - record.came) : 0;
+}
+
 /** What aamio poke clock answers: whether this machine's clock is trusted, and what that does. */
 export function clockSaid(trusted) {
   if (trusted) {
@@ -275,7 +314,7 @@ export class Pokes {
   async save(state, now) {
     if (this.rt.closed) return;
     const held = typeof this.rt.contactIds === "function" ? await this.rt.contactIds() : new Set();
-    for (const id of Object.keys(state.pokes)) if (!(state.pokes[id].expire_at > now) && !held.has(id)) delete state.pokes[id];
+    for (const id of Object.keys(state.pokes)) if (!(this.left(state.pokes[id], now) > 0) && !held.has(id)) delete state.pokes[id];
     state.told = state.told.filter((id) => Object.hasOwn(state.pokes, id));
     await this.rt.saveJson(FILE, state);
   }
@@ -423,7 +462,26 @@ export class Pokes {
   /** A poke as the agent is told of it, with the name this home's address book gives its sender. */
   view(record, full = false) {
     const partner = this.rt.partnerByKey(record.key);
-    return view(record, { ownPrefix: this.rt.keys.hash.slice(0, 8), partner: partner ? partner.name : null, full });
+    return view({ ...record, expire_at: this.ends(record) }, { ownPrefix: this.rt.keys.hash.slice(0, 8), partner: partner ? partner.name : null, full });
+  }
+
+  /**
+   * The time a kept poke has left: by the calendar clock as now gives it, or on the steady clock of this start of the
+   * machine for one measured on it.
+   */
+  left(record, now = this.now()) {
+    const clocks = typeof this.rt.clocks === "function" ? this.rt.clocks() : [now, Number(process.hrtime.bigint()) / 1e9, null];
+    return pokeLeft(record, now, clocks[1], clocks[2]);
+  }
+
+  /**
+   * When a kept poke ends, by the calendar clock as it stands now: for one measured on the steady clock, from the time it
+   * has left, so a clock set while it waits shows where its end is now.
+   */
+  ends(record) {
+    if (!Object.hasOwn(record, "steady")) return record.expire_at;
+    const now = this.now();
+    return now + Math.floor(this.left(record, now));
   }
 
   /**
@@ -433,19 +491,19 @@ export class Pokes {
   async record(postId, live = true) {
     const state = await this.alone(() => this.state());
     const record = Object.hasOwn(state.pokes, postId) ? state.pokes[postId] : null;
-    return record === null || (live && record.expire_at <= this.now()) ? null : { ...record };
+    return record === null || (live && this.left(record) <= 0) ? null : { ...record };
   }
 
   async live() {
     const state = await this.alone(() => this.state());
     const now = this.now();
-    return Object.values(state.pokes).filter((one) => one.expire_at > now).sort(byArrival).map((one) => this.view(one));
+    return Object.values(state.pokes).filter((one) => this.left(one, now) > 0).sort(byArrival).map((one) => this.view(one));
   }
 
   async show(postId) {
     const state = await this.alone(() => this.state());
     const record = Object.hasOwn(state.pokes, postId) ? state.pokes[postId] : null;
-    if (record === null || record.expire_at <= this.now()) {
+    if (record === null || this.left(record) <= 0) {
       throw coded("poke_not_found", `no live poke with id ${postId} here. aamio poke list shows the ones there are`);
     }
     return this.view(record, true);
@@ -456,7 +514,7 @@ export class Pokes {
     const fresh = await this.alone(async () => {
       const state = await this.state();
       const now = this.now();
-      const found = Object.values(state.pokes).filter((one) => !state.told.includes(one.id) && one.expire_at > now);
+      const found = Object.values(state.pokes).filter((one) => !state.told.includes(one.id) && this.left(one, now) > 0);
       if (!found.length) return [];
       state.told.push(...found.map((one) => one.id));
       await this.save(state, now);
@@ -494,6 +552,9 @@ export class Pokes {
         // listening; else when it was taken in.
         expire_at: read.expire_at, title: read.title, text: read.text, tags: [], came: Number.isInteger(read.came) ? read.came : now,
       };
+      // On a machine whose clock is not trusted: where the steady clock of this start of the machine stood when it came,
+      // and the name of the start, so it is measured as a contact is (step 4d of first contact, A).
+      if (Object.hasOwn(read, "steady")) Object.assign(state.pokes[read.id], { steady: read.steady, boot: read.boot ?? null });
       await this.save(state, now);
       return state.pokes[read.id];
     });

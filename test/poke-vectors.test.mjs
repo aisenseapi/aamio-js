@@ -150,6 +150,10 @@ test("a poke is told as the vectors say: from a key not met, where it came from 
   }
 });
 
+test("a kept poke has the time left the vectors give, on the steady clock for one heard on the local network on a machine whose clock is not trusted", () => {
+  for (const vector of VECTORS.left) assert.equal(pokes.pokeLeft(vector.record, vector.wall, vector.steady, vector.boot), vector.left, vector.about);
+});
+
 test("a stream of events is read as the HTML standard reads it", () => {
   for (const vector of VECTORS.events) {
     const reader = new pokes.Events();

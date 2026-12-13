@@ -13,7 +13,7 @@ import { takeHome } from "./node-lock.js";
 import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
 import { CONTACT_TTL, CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
 import { CODE as PAIR_CODE, NUMBER_BYTES as PAIR_NUMBER_BYTES, PAIR_NOTED, PAIR_OVER, PAIR_TEXT, PAIR_TOLD, PAIR_TOLD_WAITING, isPairId, pairChosen, pairConfirm, pairDigest, pairJoin, pairMessage, pairNext, pairOf, pairOffer, pairRead, pairRefuse, pairReveal, pairSaid, pairStart, pairTake, pairTold } from "./node-pair.js";
-import { Lines, Pokes, Stop, clockSaid, pokeTag } from "./node-pokes.js";
+import { Lines, Pokes, Stop, clockSaid, pokeAge, pokeTag } from "./node-pokes.js";
 import * as lanKnock from "./node-knock.js";
 import { loaded as loadedAddons } from "./node-addons.js";
 import { MAX_AT_ONCE as ADDON_AT_ONCE, MAX_PER_WINDOW as ADDON_PER_WINDOW, limitsOf as addonLimits, run as runAddon } from "./node-addon-process.js";
@@ -3680,9 +3680,10 @@ export class NodeRuntime {
     const begun = this.clocks()[1];
     const result = await this.discoveryCall("listen", args);
     const now = Math.floor(this.now());
+    const [, steady, boot] = this.clocks();
     // How long the call took, by the steady clock and rounded up: a calendar clock set while it went on moves nothing here
     // (a review of 13 December 2026).
-    const elapsed = Math.max(0, Math.ceil(this.clocks()[1] - begun));
+    const elapsed = Math.max(0, Math.ceil(steady - begun));
     const trusted = await this.pokes.clockTrusted();
     const knocks = Array.isArray(result.knocks) ? result.knocks : [];
     const kept = [];
@@ -3711,7 +3712,9 @@ export class NodeRuntime {
           refused.knock_expired = (refused.knock_expired ?? 0) + 1;
           continue;
         }
-        made = { ...made, came, expire_at: came + made.ttl };
+        // Kept with where the steady clock stood when it came, and the name of this start of the machine, so it lives its
+        // time on that clock (step 4d of first contact, A).
+        made = { ...made, came, expire_at: came + made.ttl, steady: steady - (now - came), boot };
       }
       if (await this.pokes.takeKnock(made, door, address, now)) kept.push(made.id);
     }
@@ -3783,7 +3786,8 @@ export class NodeRuntime {
     }
     const now = Math.floor(this.now());
     // No longer than the one who knocked holds its contact: an hour from its knock, which is when the poke came here.
-    const left = Math.max(0, (Number.isInteger(record.came) ? record.came : now) + CONTACT_TTL - now);
+    // From when it came, on the steady clock for one measured on it, so a clock set while it waited moves nothing.
+    const left = Math.max(0, Math.floor(CONTACT_TTL - pokeAge(record, now, this.clocks()[1])));
     const [held, full] = await this.contactHold(postId, "answerer", "An answer on the local network goes to a contact, so nothing was sent.", { key, lan: reach, ttl: left });
     if (held === null) throw runtimeError("contacts_full", full);
     const mark = {
