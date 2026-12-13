@@ -752,6 +752,26 @@ test("a late yes after a stop is said as a step of a pairing that is over", asyn
   assert.deepEqual([a.partnerList().map((p) => p.name), b.partnerList().map((p) => p.name)], [["kari"], ["ola"]]);
 });
 
+test("an answer from a key that is a partner already opens the contact of its poke", async (t) => {
+  // Two that are partners already, bound to aamio-lan, meet over a poke on the local network once more. The answer comes
+  // over the transport bound to the partner, and is looked at for the contact as an answer over the service is. It came as
+  // any message from that partner, the contact of the poke waited, and poke pair said it had not been answered (the field
+  // test of 13 December 2026).
+  const { a, b, ports, postId } = await metOnLan(t);
+  assert.equal((await a.pokePair(postId)).did, "asked");
+  assert.deepEqual(await lanTaken(b), ["asked"]);
+  await pairedOn(a, b, postId);
+  const card = await b.scopeCard("hall", { via: ["lan"] });
+  const [heard, sent] = await hearWhile(b, () => a.pokeSend({ card: card.card, proof: card.proof, over: "lan", text: "Igjen" }));
+  const again = sent.post.id;
+  assert.deepEqual(heard.pokes.map((one) => one.id), [again]);
+  assert.equal((await b.pokeAnswer(again, "Ja igjen")).outcome, "delivered");
+  assert.deepEqual((await a.read({ wait: 10 })).map((one) => one.body.text), ["Ja igjen"]);
+  const held = (await a.contactList()).filter((one) => one.id === again).map((one) => [one.role, one.state]);
+  assert.deepEqual(held, [["knocker", "open"]], "the answer from a partner opens the contact of the poke it answers");
+  assert.ok((await a.attentionTaken()).some((one) => String(one.what ?? "").startsWith(`Poke ${again} was answered`)));
+});
+
 test("two identical knocks at once keep the way back of the one that went", async (t) => {
   // Two calls at once with the same card and words in the same second make the same knock, with the same id. The one that
   // failed with nothing sent must not take out the contact the other holds for the answer its knock brings (a review of 13

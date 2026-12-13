@@ -6005,9 +6005,12 @@ export class NodeRuntime {
     for (const entry of entries) {
       if (this.partnerByKey(entry.from_key) !== null) {
         // A step of a pairing from a key that is a partner now is a late one: looked at as a step, so it is said as such and
-        // is no ordinary message (a review of 13 December 2026).
+        // is no ordinary message (a review of 13 December 2026). One that names a poke, as the answer to it does, is looked
+        // at for the contact as over the service: an answer from a key that was a partner already was handed over as any
+        // message from that partner, and the contact of the poke it answered waited on (the field test of 13 December 2026).
         const data = entry.body?.data;
-        if (!isObject(data) || !Object.hasOwn(data, "aamio_pair") || await this.#carriedContact(entry)) ready.push(entry);
+        const step = (isObject(data) && Object.hasOwn(data, "aamio_pair")) || typeof entry.body?.post === "string";
+        if (!step || await this.#carriedContact(entry)) ready.push(entry);
       } else if (Object.hasOwn(this.lanRoutesNow(), entry.from_key)) {
         if (await this.#carriedContact(entry)) ready.push(entry);
       } else {

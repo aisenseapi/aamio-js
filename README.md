@@ -426,7 +426,10 @@ left of it. They are kept in `contacts.json` in the home, mode 600, since every
 command is a process of its own. The hour is counted on the machine's steady
 clock, so it needs no right date, and a contact is held to the start of the
 machine it was made in: after the machine has been started again it is gone.
-A home holds eight at a time. A ninth poke or answer goes as it always did,
+A calendar clock set by more than a minute while a contact lives ends it too,
+since the two clocks no longer fit: on a machine whose clock is set later, as
+one with `poke clock untrusted` may be, set it before a first contact, or knock
+again after. A home holds eight at a time. A ninth poke or answer goes as it always did,
 with no contact, and says so in `contact_note`.
 
 `poke send --card CARD --proof PROOF` knocks on a signed card, as `scope card`
