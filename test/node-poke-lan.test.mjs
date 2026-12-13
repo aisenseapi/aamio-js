@@ -817,6 +817,10 @@ for (const setBy of [95400, -3600]) test(`a poke heard while the clock is not tr
     clocks.wall += 100 + setBy;
     const [listed] = (await b.pokeList()).pokes;
     assert.deepEqual([listed.id, listed.expire_at], [poke.id, clocks.wall + 500], "the clock set: 500 seconds left on the steady clock");
+    // The contact in the view ends where the poke does: in aamio-python it kept the end by the clock as it stood when the
+    // poke came, and a field test with the clock set 26 hours forward showed it a day in the past (13 December 2026).
+    assert.equal(listed.contact.expires_at, listed.expire_at, "the contact in the view ends where the poke does");
+    assert.equal((await b.pokeShow(poke.id)).contact.expires_at, clocks.wall + 500);
     let held = null;
     b.contactHold = async (postId, role, then, who = {}) => {
       held = who.ttl;
