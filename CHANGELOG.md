@@ -4,7 +4,7 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
-## Unreleased
+## 0.8.8 - 2026-12-13
 
 - A poke on the local network, with no service between: `poke send --card CARD --proof PROOF --over lan` sends it as one
   signed datagram to the place on the local network the card names, with the add-on aamio-discovery, and `poke hear
@@ -87,6 +87,14 @@ not what moved in the source.
   held could go with a poke or an answer and end before the contact did, and a pairing step to it was refused from
   then on (`unreachable`). Each poke and each answer to a poke opens one inbox more. Nothing changes on the wire.
   As aamio-python has it.
+- A `contacts.json` that is there and cannot be read whole is kept as it is. Nothing writes it, and nothing that needs a
+  contact begins while it cannot be read: a poke on a signed card, an answer on the local network and a pairing stop
+  with `state_unreadable`, and an ordinary poke or answer on the board goes with no contact and says so. Read as no
+  contacts, it was written over by the next poke that held one, and a pairing tied to a send in the outbox could be lost
+  with it. With the file put back from a copy or moved aside, the home goes on the next time it is opened: a file that
+  is not there holds no contacts, and none lasts more than an hour. A knock on the local network whose time ran out
+  while it was saved is neither taken nor told, and the next one is still heard. Pokes are listed and told in the order
+  they came, also when the clock was set between two listenings. As aamio-python has it.
 - `open()` gives `createdAt` beside `expireAt` when the service says when it opened the thread, on its own clock: the
   difference is the life the thread was given.
 - `poke send --card CARD --proof PROOF`, and `card` and `proof` in `aamio_poke_send`: a poke through the door on a

@@ -74,7 +74,11 @@ const run = (asked, w = world()) => process_.handle(asked, w.seams);
 
 test("the probe names the add-on, and card makes the text without sound or network", async () => {
   assert.deepEqual(await process_.handle(request("probe", "probe")), { result: { ok: true, name: "earshot", version: process_.VERSION, aamio_addon: 2 }, exit_code: 0, is_error: false });
-  assert.equal(process_.VERSION, "0.6.0");
+  // One number in the package, the manifest and the process, as the test of aamio-qrcast holds it: a number written
+  // here stood at 0.6.0 when the package became 0.7.0 (the release check of 13 December 2026).
+  const pack = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  const manifest = JSON.parse(await readFile(new URL("../aamio-addon.json", import.meta.url), "utf8"));
+  assert.deepEqual([process_.VERSION, manifest.version], [pack.version, pack.version]);
   const w = world();
   let said = await run(request("command", "card", { address: ADDRESS, name: "rom-42" }), w);
   assert.deepEqual(said, {
