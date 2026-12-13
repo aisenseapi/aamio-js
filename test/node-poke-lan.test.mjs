@@ -19,6 +19,7 @@ import { promisify } from "node:util";
 import { Keys } from "../src/aamio.js";
 import { probe } from "../src/node-addon-process.js";
 import { enable } from "../src/node-addons.js";
+import * as cards from "../src/node-cards.js";
 import { initIdentity } from "../src/node-identity.js";
 import * as knock from "../src/node-knock.js";
 import { NodeRuntime, discoveryPort } from "../src/node-runtime.js";
@@ -390,6 +391,14 @@ test("on the command line", async (t) => {
   assert.deepEqual([status, said?.error_code], [1, "invalid_poke"], err);
   [status, said, err] = cli("poke", "hear");
   assert.equal(status, 2, "poke hear takes --bind");
+  // Whether this machine's clock is trusted: shown when nothing is given, and said by its owner (step 4d).
+  [status, said, err] = cli("poke", "clock");
+  assert.deepEqual([status, said?.clock], [0, "trusted"], err);
+  [status, said, err] = cli("poke", "clock", "untrusted");
+  assert.ok(status === 0 && said?.clock === "untrusted" && said.note.includes("from when it came"), err);
+  assert.equal(cli("poke", "clock")[1]?.clock, "untrusted");
+  assert.equal(cli("poke", "clock", "sometimes")[0], 2, "poke clock takes trusted or untrusted");
+  assert.equal(cli("poke", "clock", "trusted")[1]?.clock, "trusted");
 });
 
 for (const [said, code, nothing] of [
@@ -545,4 +554,90 @@ test("an answer whose outcome was open is asked of the carrier before a pairing"
   assert.equal(b.effects[action].outcome, "delivered");
   assert.deepEqual(await lanTaken(a), ["asked"]);
   await pairedOn(b, a, postId);
+});
+
+test("a machine whose clock is not trusted counts a poke from when it came", async (t) => {
+  // Step 4d of first contact: with aamio poke clock untrusted, the time a poke carries is the sender's clock and judged by
+  // none here, so the poke lives its time from when it came. The card it knocks on was made here, by this clock, and must
+  // not have ended by it. Without the owner saying so, the same pokes are turned down as before.
+  const { a, b, ports } = await meet(t);
+  const card = await doorCard(b, ports);
+  const now = Math.floor(Date.now() / 1000);
+  const made = (madeAt, ttl = 600) => Buffer.from(knock.make(a.keys, card.card, `lan:127.0.0.1:${ports[0]}`, "Hei", "Hallo", madeAt, ttl)).toString("utf8");
+  const texts = [made(now - 4000), made(now + 3600)];
+  heardOnly(b, texts);
+  assert.deepEqual((await b.pokeHear({ bind: "127.0.0.1" })).refused, { knock_expired: 1, knock_ahead: 1 }, "a clock that is trusted judges the time a poke carries");
+
+  assert.equal((await b.pokeClock()).clock, "trusted");
+  let said = await b.pokeClock("untrusted");
+  assert.ok(said.clock === "untrusted" && said.note.includes("from when it came"));
+  await assert.rejects(b.pokeClock("sometimes"), (error) => error.code === "invalid_clock");
+  said = await b.pokeHear({ bind: "127.0.0.1" });
+  assert.deepEqual([said.refused, said.pokes.length], [{}, 2]);
+  assert.ok(said.note.includes("since this machine's clock is not trusted"), said.note);
+  for (const one of said.pokes) {
+    const kept = (await b.pokes.record(one.id)).expire_at;
+    assert.ok(kept >= now + 600 && kept <= Math.floor(Date.now() / 1000) + 600, "its time counted from when it came");
+  }
+
+  // Every write of pokes.json keeps what the owner said.
+  await b.pokeListen(false);
+  assert.equal(JSON.parse(readFileSync(join(b.home, "pokes.json"), "utf8")).clock, "untrusted");
+  assert.equal((await b.pokeClock()).clock, "untrusted");
+
+  // The card was made by this clock: once it has ended by it, no poke comes through it, whatever the poke says.
+  const expires = cards.read(card.card).expires_at;
+  texts.splice(0, texts.length, made(expires - 30));
+  const clock = b.clock;
+  b.clock = () => expires + 5;
+  try {
+    assert.deepEqual((await b.pokeHear({ bind: "127.0.0.1" })).refused, { card_expired: 1 }, "the card has ended by the clock that made it");
+  } finally {
+    b.clock = clock;
+  }
+
+  await b.pokeClock("trusted");
+  texts.splice(0, texts.length, made(now - 4000), made(now + 3600));
+  assert.deepEqual((await b.pokeHear({ bind: "127.0.0.1" })).refused, { knock_expired: 1, knock_ahead: 1 }, "trusted again, it judges as before");
+});
+
+test("a card ended by this clock is knocked on over the local network only when the clock is not trusted", async (t) => {
+  // The machine that made the card judges its end by its own clock, so one whose owner does not trust its clock leaves it
+  // to that machine on the local network. Through the board the card is judged here as before.
+  const { a, b, ports } = await meet(t);
+  const card = await doorCard(b, ports);
+  const expires = cards.read(card.card).expires_at;
+  const calls = [];
+  a.discoveryCall = async (name) => {
+    calls.push(name);
+    return { status: "sent", to: `127.0.0.1:${ports[2]}`, datagrams: 3 };
+  };
+  const clock = a.clock;
+  a.clock = () => expires + 60;
+  try {
+    await assert.rejects(a.pokeSend({ card: card.card, proof: card.proof, over: "lan", text: "Hei" }), (error) => error.code === "card_expired");
+    assert.deepEqual(calls, []);
+    await a.pokeClock("untrusted");
+    await assert.rejects(a.pokeSend({ card: card.card, proof: card.proof, text: "Hei" }), (error) => error.code === "card_expired", "through the board the end is judged here");
+    assert.deepEqual(calls, []);
+    const said = await a.pokeSend({ card: card.card, proof: card.proof, over: "lan", text: "Hei" });
+    assert.deepEqual([calls, said.post.over], [["knock"], "lan"]);
+    assert.ok(said.poke.note.includes("clock is not trusted"), said.poke.note);
+  } finally {
+    a.clock = clock;
+  }
+});
+
+test("poke hear tells the add-on whether the clock is trusted", async (t) => {
+  // The add-on hears the cards as well, and judges their end only when the core does not say its clock is untrusted.
+  const { b, ports } = await meet(t);
+  const told = [];
+  b.discoveryRun = async (manifest, kind, name, args, options) => {
+    told.push([name, options.clockUntrusted]);
+    return { result: { status: "nothing_heard", cards: [], bound: [`127.0.0.1:${ports[2]}`], seconds: 1 }, exit_code: 3, is_error: false };
+  };
+  await b.pokeHear({ bind: "127.0.0.1" });
+  await b.pokeClock("untrusted");
+  await b.pokeHear({ bind: "127.0.0.1" });
+  assert.deepEqual(told, [["listen", false], ["listen", true]]);
 });

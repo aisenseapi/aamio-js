@@ -101,7 +101,7 @@ test("a page keeps the pokes for this key and no other post, and each is told of
   assert.deepEqual(home.asked[0], { request: { places: [{ kind: "need", tags: [OWN.tag] }], after: 0 }, wait: 0 });
   const kept = home.kept();
   assert.deepEqual([kept.cursor, Object.keys(kept.pokes), kept.read_again], [8, ["p1"], false]);
-  assert.deepEqual(Object.keys(kept), ["listen", "doors", "places", "cursor", "read_again", "pokes", "told"], "the file is aamio-python's, field for field");
+  assert.deepEqual(Object.keys(kept), ["listen", "clock", "doors", "places", "cursor", "read_again", "pokes", "told"], "the file is aamio-python's, field for field");
   assert.deepEqual(Object.keys(kept.pokes.p1), ["id", "key", "places", "origins", "w", "expire_at", "title", "text", "tags", "came"]);
   assert.equal(kept.pokes.p1.came, NOW, "the time it came is whole seconds");
   await pokes.readOnce(0, (one) => told.push(one));
@@ -283,7 +283,9 @@ test("whether serve listens is kept, and is yes until it is turned off", async (
 });
 
 test("the file is read field by field, and what has the wrong shape is read as not there", () => {
-  assert.deepEqual({ ...stateOf({}), pokes: {} }, { listen: true, doors: [], places: "", cursor: 0, read_again: false, pokes: {}, told: [] });
+  assert.deepEqual({ ...stateOf({}), pokes: {} }, { listen: true, clock: "trusted", doors: [], places: "", cursor: 0, read_again: false, pokes: {}, told: [] });
+  assert.deepEqual([stateOf({ clock: "untrusted" }).clock, stateOf({ clock: "Untrusted" }).clock, stateOf({ clock: true }).clock], ["untrusted", "trusted", "trusted"],
+    "only untrusted says the clock is not trusted");
   const good = { id: "a", key: STRANGER, expire_at: NOW + 1 };
   const read = stateOf({
     listen: 0, doors: ["a", 5, null, "b"], places: 7, cursor: -1, read_again: "yes", told: ["a", 5],

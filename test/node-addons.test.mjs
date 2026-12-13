@@ -716,6 +716,26 @@ test("an add-on that is enabled and not installed any more is said by the list a
   assert.equal((await cli(home, ["serve"])).stderr, "");
 });
 
+test("every call says when the owner does not trust this machine's clock, also one that needs no home", async (t) => {
+  // Step 4d of first contact: aamio poke clock untrusted is said in what a request says of aamio, read from the home's
+  // pokes.json also by a command that opens no runtime.
+  const { home } = await settled(t);
+  await install(home);
+  await enable(home, "demo2", { ...core, probe });
+  const aamioOf = async (words) => {
+    const done = await cli(home, ["addon", "demo2", ...words]);
+    assert.equal(done.status, 0, done.stderr);
+    return JSON.parse(done.stdout).aamio;
+  };
+  assert.deepEqual(await aamioOf(["local", "a/file"]), { version: CORE_VERSION, runtime: "node", contact: 1 });
+  assert.equal((await cli(home, ["poke", "clock", "untrusted"])).status, 0);
+  for (const words of [["local", "a/file"], ["ping", "--word", "hei"]]) {
+    assert.deepEqual(await aamioOf(words), { version: CORE_VERSION, runtime: "node", contact: 1, clock: "untrusted" }, words.join(" "));
+  }
+  assert.equal((await cli(home, ["poke", "clock", "trusted"])).status, 0);
+  assert.deepEqual(await aamioOf(["local", "a/file"]), { version: CORE_VERSION, runtime: "node", contact: 1 }, "and nothing when it is trusted");
+});
+
 test("a command that needs no home runs beside a runtime that has it", async (t) => {
   const { home } = await settled(t);
   await install(home);

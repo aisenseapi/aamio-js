@@ -23,11 +23,39 @@
  * conversation.
  */
 
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { sha256hex, utf8 } from "./aamio.js";
 import { byCodePoint, contactView, listedAt, originsOf, prefixOf, replyAddress } from "./node-contact.js";
 
 export const FILE = "pokes.json";
+
+/** What aamio poke clock answers: whether this machine's clock is trusted, and what that does. */
+export function clockSaid(trusted) {
+  if (trusted) {
+    return { clock: "trusted", note: "This machine's clock is trusted: the time a poke heard on the local network was made, and the end of a card heard there, "
+      + "are checked against it. aamio poke clock untrusted on a machine whose date is wrong, until it is set." };
+  }
+  return { clock: "untrusted", note: "This machine's clock is not trusted: a poke heard on the local network lives its time from when it came, and a card heard "
+    + "there is shown and may be knocked on whatever this clock says of its end, which the machine that made it checks. A poke sent from here carries this "
+    + "clock's time, so a machine that trusts its own clock takes it only when the two agree. aamio poke clock trusted when the clock is right." };
+}
+
+/**
+ * Whether the owner of the home in this directory said its clock is not trusted. Read without the home's lock, for an
+ * add-on's command that runs beside a running server: a file that is not there or cannot be read says nothing was said.
+ */
+export async function clockUntrustedIn(home) {
+  try {
+    let text = await readFile(join(home, FILE), "utf8");
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    const raw = JSON.parse(text);
+    return raw !== null && typeof raw === "object" && !Array.isArray(raw) && raw.clock === "untrusted";
+  } catch {
+    return false;
+  }
+}
 export const MAX_PLACES = 8;
 // What is kept of each poke, which a cursor belongs to as much as the places: its reply address and where it came from.
 // The number is aamio-python's, so a home both run in keeps one cursor and reads the places from 0 once, not once for
@@ -190,6 +218,9 @@ export function stateOf(raw) {
   }
   return {
     listen: raw.listen !== false,
+    // Whether this machine's clock is trusted, as its owner says with aamio poke clock: what comes over the local network
+    // to a machine whose clock is not is measured from when it came (step 4d of first contact).
+    clock: raw.clock === "untrusted" ? "untrusted" : "trusted",
     doors: Array.isArray(raw.doors) ? raw.doors.filter((name) => typeof name === "string") : [],
     places: typeof raw.places === "string" ? raw.places : "",
     cursor: Number.isInteger(raw.cursor) && raw.cursor >= 0 ? raw.cursor : 0,
@@ -263,6 +294,20 @@ export class Pokes {
     return on
       ? { listening: true, note: "serve listens for pokes from its next start." }
       : { listening: false, note: "serve no longer listens for pokes from its next start. aamio poke list and aamio_pokes still read them when asked." };
+  }
+
+  /** Whether this machine's clock is trusted: yes unless its owner said with aamio poke clock untrusted that it is not. */
+  clockTrusted() {
+    return this.alone(async () => (await this.state()).clock !== "untrusted");
+  }
+
+  async setClock(trusted) {
+    await this.alone(async () => {
+      const state = await this.state();
+      state.clock = trusted ? "trusted" : "untrusted";
+      await this.save(state, this.now());
+    });
+    return clockSaid(trusted);
   }
 
   async setDoor(name, on) {

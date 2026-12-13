@@ -265,6 +265,7 @@ export function check(text, proof, now) {
   }
   if (proof === null || proof === undefined) return "unverified";
   if (signature(text, proof) !== "verified") return "invalid_proof";
-  if (found.expires_at !== null && now >= found.expires_at) return "expired";
+  // now null leaves the end unjudged: a machine whose clock is not trusted leaves it to the machine that made the card.
+  if (now !== null && found.expires_at !== null && now >= found.expires_at) return "expired";
   return "verified";
 }

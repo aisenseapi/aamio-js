@@ -367,6 +367,7 @@ npx aamio --home ./alice poke answer POST_ID --text "Hi! Write to me here."     
 npx aamio --home ./alice poke watch                # listen in the foreground, one JSON line for each poke as it comes
 npx aamio --home ./alice poke door knock           # every need in the scope knock is a poke; --off takes the mark off
 npx aamio --home ./alice poke listen off           # serve no longer listens from its next start; on turns it back
+npx aamio --home ./alice poke clock untrusted      # a machine whose date is wrong: the local network counts from arrival
 ```
 
 `serve` listens for the pokes for you from its start, with one stream of the
@@ -463,6 +464,16 @@ the other key, and reaches the other side only while its aamio runs, as
 `serve`, `read --wait` or `listen`. A step the other machine did not take goes
 again at the next `poke pair`, and once both owners have said the six digits,
 each is the other's partner, bound to aamio-lan where the other is reached.
+
+On a machine whose date is wrong, `poke clock untrusted` says so. A poke heard
+on the local network then lives its time from when it came, and a card heard
+there is shown and may be knocked on whatever this clock says of its end: the
+machine that made the card checks the poke against its own clock. The card a
+poke knocks on was made here, by this clock, and still has to be good by it. A
+poke sent from such a machine carries its time, so a machine that trusts its own
+clock takes it only when the two clocks agree: say it on both, or set the clock.
+`poke clock trusted` takes it back, and `poke clock` says which it is. It is
+kept in the home, in `pokes.json`.
 
 `poke pair ID` makes a contact a partner, when both owners want it:
 `aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.

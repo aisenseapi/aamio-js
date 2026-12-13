@@ -3,6 +3,7 @@ import { keyHash } from "./aamio.js";
 import {
   AddonError, CORE_VERSION, HOST_COMMANDS, Refused, allowHost, allowedHosts, dest, forgetHost, isSameHost, normaliseHost, notAllowed, refusal, stateDir, subjectFields, subjectFor,
 } from "./node-addons.js";
+import { clockUntrustedIn } from "./node-pokes.js";
 
 /*
  * One call to an add-on: a process of the add-on's own, started for the call
@@ -196,7 +197,8 @@ export function childEnvironment(manifest, declared, from = process.env, windows
 /** What this core does with a signed card, as it says it to every add-on's process: see run. */
 export const CONTACT_MODEL = 1;
 
-export function run(manifest, kind, name, args, { subject = null, ownKey = null, here = null, media = null, stateDirectory = null, stderr = null, deadline = null, declared = true, limits = {} } = {}) {
+export function run(manifest, kind, name, args, { subject = null, ownKey = null, here = null, media = null, stateDirectory = null, stderr = null, deadline = null, declared = true, limits = {},
+  clockUntrusted = false } = {}) {
   const seconds = deadline ?? manifest.deadline;
   const mostOut = limits.answer ?? MAX_ANSWER_BYTES;
   const mostErr = limits.stderr ?? MAX_STDERR_BYTES;
@@ -206,7 +208,9 @@ export function run(manifest, kind, name, args, { subject = null, ownKey = null,
     // contact says what this core does with a card: 1 from the version that knocks on a signed one (aamio poke send
     // --card) and pairs a contact (aamio poke pair). An add-on that reads cards names those two only to a core that
     // says it, so its advice never names a command the core beside it does not have.
-    aamio: { version: CORE_VERSION, runtime: "node", contact: CONTACT_MODEL },
+    // clock is there only when the owner said with aamio poke clock untrusted that this machine's clock is not to be
+    // trusted: an add-on then leaves the end of a card it hears on the local network to the machine that made it.
+    aamio: { version: CORE_VERSION, runtime: "node", contact: CONTACT_MODEL, ...(clockUntrusted ? { clock: "untrusted" } : {}) },
   });
   const stop = `Reinstall it, or aamio addon disable ${manifest.NAME} to go on without it.`;
   return new Promise((resolve) => {
@@ -420,7 +424,7 @@ export function parseCommand(manifest, words) {
  * with no directory of its own. out is the JSON to print, raw the bytes to
  * write as they are; one of them, or neither.
  */
-export async function runCommand(manifest, parsed, runtime, { stderr = null, limits } = {}) {
+export async function runCommand(manifest, parsed, runtime, { stderr = null, limits, home = null } = {}) {
   const { command, spec, values } = parsed;
   if (parsed.core) {
     try {
@@ -461,7 +465,10 @@ export async function runCommand(manifest, parsed, runtime, { stderr = null, lim
   if (busy !== null) return { code: 5, out: refusal(busyRefusal(manifest, busy), { host }) };
   let answer;
   try {
-    answer = await run(manifest, "command", command, args, { subject, ownKey, here, media, stateDirectory: directory, stderr, limits });
+    // Read from the file, without the home's lock, also for a command that runs with no runtime, beside a running server.
+    const there = runtime !== null ? runtime.home : home;
+    const clockUntrusted = typeof there === "string" ? await clockUntrustedIn(there) : false;
+    answer = await run(manifest, "command", command, args, { subject, ownKey, here, media, stateDirectory: directory, stderr, limits, clockUntrusted });
   } finally {
     held.giveBack();
   }
@@ -572,7 +579,8 @@ export async function callTool(manifest, runtime, name, given, { ask = null, NoD
   if (busy !== null) return [refusal(busyRefusal(manifest, busy), { host }), true];
   let answer;
   try {
-    answer = await run(manifest, "tool", name, args, { subject, ownKey, here, media, stateDirectory: directory, limits });
+    const clockUntrusted = typeof runtime?.home === "string" ? await clockUntrustedIn(runtime.home) : false;
+    answer = await run(manifest, "tool", name, args, { subject, ownKey, here, media, stateDirectory: directory, limits, clockUntrusted });
   } finally {
     held.giveBack();
   }

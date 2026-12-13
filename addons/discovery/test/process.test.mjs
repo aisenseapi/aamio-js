@@ -12,6 +12,8 @@ import { readFileSync } from "node:fs";
 import * as card from "../src/card.js";
 import * as datagrams from "../src/datagrams.js";
 import { handle, VERSION } from "../src/process.js";
+import { Keys } from "../../../src/aamio.js";
+import * as coreCards from "../../../src/node-cards.js";
 
 const PROOFS = JSON.parse(readFileSync(new URL("../../../test/card_vectors.json", import.meta.url), "utf8")).proof;
 const SIGNED = PROOFS.cases.find((one) => one.id === "valid");
@@ -279,6 +281,39 @@ test("a card heard after its end is shown without a way to knock on it", async (
     const heard = (await run(request("command", "listen", { bind: "192.168.1.20" }, KNOCKS), network, now)).result.cards[0];
     assert.ok(heard.signature === "verified" && !("knock" in heard) && heard.note.includes("It has ended") && !heard.note.includes("good until"), String(now));
   }
+});
+
+test("a card heard by a machine whose clock is not trusted is shown and offered whatever its end", async () => {
+  // A core whose owner does not trust its clock says so, and the end of a card heard is left to the machine that made it,
+  // which checks a poke sent with it (step 4d of first contact).
+  const network = new Network([["192.168.1.31:51000", cardDatagram()]]);
+  const expires = card.read(SIGNED.card).expires_at;
+  const untrusted = { ...KNOCKS, clock: "untrusted" };
+  for (const now of [expires - 1, expires, expires + 121, expires + 10 ** 6]) {
+    const heard = (await run(request("command", "listen", { bind: "192.168.1.20" }, untrusted), network, now)).result.cards;
+    assert.equal(heard.length, 1, String(now));
+    assert.ok("knock" in heard[0] && heard[0].note.includes("not trusted") && !heard[0].note.includes("good until") && !heard[0].note.includes("It has ended"), String(now));
+  }
+  const passed = (await run(request("command", "listen", { bind: "192.168.1.20" }, KNOCKS), network, expires + 121)).result;
+  assert.deepEqual([passed.cards, passed.ignored_reasons], [[], { card_expired: 1 }], "a clock that is trusted passes over a card long ended");
+});
+
+test("on a machine whose clock is not trusted the advice knocks over the local network where the card names a place", async () => {
+  // Through the board the end of a card is judged by this clock, so the advice for a card shown whatever its end goes over
+  // the local network, where the machine that made the card judges it. Over MCP a poke goes through the board.
+  const keys = Keys.fromSeedHex("40".repeat(32));
+  const text = coreCards.text("k7rq2m4xw5tbz3yd6ena", keys.public, NOW + 600, "field", ["lan:192.168.1.31:47476"]);
+  const proof = coreCards.proof(keys, text);
+  const network = new Network([["192.168.1.31:51000", cardDatagram(text, proof)]]);
+  const untrusted = { ...KNOCKS, clock: "untrusted" };
+  const [heard] = (await run(request("command", "listen", { bind: "192.168.1.20" }, untrusted), network, NOW + 10 ** 6)).result.cards;
+  assert.ok(heard.knock.startsWith(`aamio poke send --card "${text}" --proof ${proof} --over lan knocks on whoever made the card, on the local network`), heard.knock);
+  const [trusted] = (await run(request("command", "listen", { bind: "192.168.1.20" }, KNOCKS), network, NOW)).result.cards;
+  assert.ok(trusted.knock.startsWith(`aamio poke send --card "${text}" --proof ${proof} knocks`), "a clock that is trusted keeps the advice it had");
+  const [tool] = (await run(request("tool", "aamio_addon_discovery_listen", { bind: "192.168.1.20" }, untrusted), network, NOW + 10 ** 6)).result.cards;
+  assert.ok(tool.knock.startsWith("aamio_poke_send") && !tool.knock.includes("--over lan"), tool.knock);
+  const [plain] = (await run(request("command", "listen", { bind: "192.168.1.20" }, untrusted), new Network([["192.168.1.31:51000", cardDatagram()]]), NOW)).result.cards;
+  assert.ok(!plain.knock.includes("--over lan"), "a card that names no place on the local network keeps the board's advice");
 });
 
 const SENDS = [["announce", { card: SIGNED.card, proof: SIGNED.proof, to: "192.168.1.31" }], ["knock", { knock: KNOCK, to: "192.168.1.31" }]];

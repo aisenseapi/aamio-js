@@ -84,6 +84,10 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                the poke tag or without. --off takes the mark off again
   poke listen on|off           Whether serve listens for pokes from its start, which it does unless this turned
                                it off
+  poke clock [trusted|untrusted]
+                               Whether this machine's clock is trusted. untrusted, on a machine whose date is
+                               wrong, measures a poke heard on the local network from when it came, and leaves
+                               the end of a card heard there to the machine that made it
   poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--card CARD --proof PROOF [--over lan]] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
                                Ask someone to get in touch, a person or an agent: a contact invitation on the
                                board, with your reply inbox in it. To a prefix or a partner's name on the open
@@ -196,6 +200,7 @@ const SPEC = {
   "poke watch": { positional: [] },
   "poke door": { positional: ["scope"], switches: ["--off"] },
   "poke listen": { positional: ["state"] },
+  "poke clock": { positional: ["state"], optional: 1 },
   "poke send": { positional: [], options: ["--to", "--scope", "--door", "--card", "--proof", "--title", "--text", "--ttl", "--lang", "--over"] },
   "poke hear": { positional: [], options: ["--bind", "--broadcast", "--port", "--seconds"] },
   "poke answer": { positional: ["id"], options: ["--text"] },
@@ -425,6 +430,9 @@ function plan(command, positional, options) {
     case "poke listen":
       if (first !== "on" && first !== "off") throw wrong("poke listen takes on or off.");
       return (runtime) => runtime.pokeListen(first === "on");
+    case "poke clock":
+      if (first !== undefined && first !== null && first !== "trusted" && first !== "untrusted") throw wrong("poke clock takes trusted or untrusted, or nothing to say which it is.");
+      return (runtime) => runtime.pokeClock(first ?? null);
     case "poke send": {
       // An hour unless less is asked for, as aamio-python's command line gives it. What goes together, a door alone
       // or a recipient with an optional scope, is the runtime's to say, as its answer.
@@ -668,7 +676,7 @@ async function addon(home, words, archive, host) {
       (parsed.asked ? process.stdout : process.stderr).write(usageOf(manifest));
       return parsed.asked ? 0 : 2;
     }
-    const options = { stderr: (text) => process.stderr.write(text) };
+    const options = { stderr: (text) => process.stderr.write(text), home };
     let done;
     if (!parsed.needsRuntime) {
       done = await runCommand(manifest, parsed, null, options);

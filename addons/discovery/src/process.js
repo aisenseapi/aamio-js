@@ -92,6 +92,14 @@ function knocks(core) {
   return typeof contact === "number" && Number.isFinite(contact) && contact >= 1 && Number.isInteger(contact);
 }
 
+/**
+ * Whether the core that asked says its owner does not trust this machine's clock: then the end of a card heard here is left
+ * to the machine that made it, which checks a poke sent with it against its own clock.
+ */
+function clockUntrusted(core) {
+  return isObject(core) && core.clock === "untrusted";
+}
+
 const when = (seconds) => `${new Date(seconds * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC`;
 
 /** A signed card and its proof, in one datagram, to an address or to the broadcast address of the network. */
@@ -180,16 +188,23 @@ function heardCard(text, proof, sources, kind, now, core) {
   const found = card.read(text);
   const signature = card.signature(text, proof);
   const item = { card: found, signature, heard_from: sources, note: TRUST[signature] + HEARD };
-  // Heard within the skew after its end: shown, and never offered to knock on, since the core turns that down.
-  const ended = found.expires_at !== null && now >= found.expires_at;
+  // Heard within the skew after its end: shown, and never offered to knock on, since the core turns that down. A core
+  // whose clock is not trusted judges no end, and neither does this.
+  const untrusted = clockUntrusted(core);
+  const ended = !untrusted && found.expires_at !== null && now >= found.expires_at;
   if (ended) item.note += " It has ended, so a poke sent with it is turned down.";
+  else if (found.expires_at !== null && untrusted) item.note += " This machine's clock is not trusted, so whether it has ended is left to the machine that made it.";
   else if (found.expires_at !== null) item.note += ` It is good until ${when(found.expires_at)}.`;
   if (signature === "verified") {
     item.signed_by = found.key;
     item.signed = { card: text, proof };
     if (!ended && knocks(core)) {
+      // On a machine whose clock is not trusted, the poke goes over the local network when the card names a place there:
+      // the machine that made the card judges its end, and through the board it would be judged here.
+      const lan = untrusted && (found.via ?? []).some((one) => typeof one === "string" && one.startsWith("lan:"));
       item.knock = by(kind,
-        `aamio poke send --card "${text}" --proof ${proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key.`,
+        lan ? `aamio poke send --card "${text}" --proof ${proof} --over lan knocks on whoever made the card, on the local network: they see your poke and may answer once, sealed to your key.`
+          : `aamio poke send --card "${text}" --proof ${proof} knocks on whoever made the card: they see your poke and may answer once, sealed to your key.`,
         "aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.");
     }
   }
@@ -256,7 +271,7 @@ export async function listen(args, kind, clock, receive = datagrams.listen, core
       passedOver("not_understood");
       continue;
     }
-    if (found.expires_at !== null && now > found.expires_at + SKEW) {
+    if (found.expires_at !== null && now > found.expires_at + SKEW && !clockUntrusted(core)) {
       passedOver("card_expired");
       continue;
     }

@@ -13,7 +13,7 @@ import { takeHome } from "./node-lock.js";
 import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
 import { CONTACT_TTL, CONTACTS_MOST, cardKnock, contactFits, contactLeft, contactRecord, contactSummary } from "./node-contact.js";
 import { CODE as PAIR_CODE, NUMBER_BYTES as PAIR_NUMBER_BYTES, PAIR_NOTED, PAIR_OVER, PAIR_TEXT, PAIR_TOLD, PAIR_TOLD_WAITING, isPairId, pairChosen, pairConfirm, pairDigest, pairJoin, pairMessage, pairNext, pairOf, pairOffer, pairRead, pairRefuse, pairReveal, pairSaid, pairStart, pairTake, pairTold } from "./node-pair.js";
-import { Lines, Pokes, Stop, pokeTag } from "./node-pokes.js";
+import { Lines, Pokes, Stop, clockSaid, pokeTag } from "./node-pokes.js";
 import * as lanKnock from "./node-knock.js";
 import { loaded as loadedAddons } from "./node-addons.js";
 import { MAX_AT_ONCE as ADDON_AT_ONCE, MAX_PER_WINDOW as ADDON_PER_WINDOW, limitsOf as addonLimits, run as runAddon } from "./node-addon-process.js";
@@ -3430,6 +3430,16 @@ export class NodeRuntime {
   }
 
   /**
+   * Whether this machine's clock is trusted, or, given trusted or untrusted, its owner saying so (step 4d of first contact):
+   * on a machine whose clock is not, what comes over the local network is measured from when it came.
+   */
+  async pokeClock(state = null) {
+    if (state === null || state === undefined) return clockSaid(await this.pokes.clockTrusted());
+    if (state !== "trusted" && state !== "untrusted") throw runtimeError("invalid_clock", "the clock is trusted or untrusted");
+    return this.pokes.setClock(state === "trusted");
+  }
+
+  /**
    * Ask someone to get in touch: a contact invitation, which on the board is a need as it always was.
    *
    * A person, an agent or a device on either side: nothing on the wire says which. to is the recipient's exact hash
@@ -3458,7 +3468,10 @@ export class NodeRuntime {
     let knock = null;
     if (given(card)) {
       if (given(to) || given(scope) || given(door)) throw runtimeError("invalid_poke", "a poke sent with a card goes through the door on the card: give card and proof alone, with no to, scope or door");
-      knock = cardKnock(card, given(proof) ? proof : null, this.now(), this.keys.public);
+      // On a machine whose clock its owner does not trust, the end of a card a poke goes to on the local network is left to
+      // the machine that made it, which checks the poke against its own clock (step 4d of first contact).
+      const judged = over !== "lan" || await this.pokes.clockTrusted();
+      knock = cardKnock(card, given(proof) ? proof : null, judged ? this.now() : null, this.keys.public);
       const full = await this.contactsFull("Nothing was posted: a poke sent with a card is sent to be in contact.");
       if (full !== null) throw runtimeError("contacts_full", full);
       tags = [knock.tag];
@@ -3558,7 +3571,8 @@ export class NodeRuntime {
     }
     let said;
     try {
-      said = await (this.discoveryRun ?? runAddon)(manifest, "command", name, args, { stderr: (text) => this.log?.(`discovery: ${String(text).trim()}`) });
+      said = await (this.discoveryRun ?? runAddon)(manifest, "command", name, args, { stderr: (text) => this.log?.(`discovery: ${String(text).trim()}`),
+        clockUntrusted: !(await this.pokes.clockTrusted()) });
     } finally {
       limits.giveBack();
     }
@@ -3615,7 +3629,8 @@ export class NodeRuntime {
       poke: {
         card: { address: knock.address, key: knock.key, hash_prefix: knock.hash_prefix, name: knock.name, via: knock.via }, over: "lan", reach,
         note: "A contact invitation on the local network. Whoever made the card hears it with aamio poke hear and may answer once, over the local network; the answer "
-          + "comes to this home's transport there, and read shows it.",
+          + "comes to this home's transport there, and read shows it." + ((await this.pokes.clockTrusted()) ? ""
+          : " This machine's clock is not trusted, and the poke carries its time: a machine that trusts its own clock takes it only when the two agree."),
       },
       contact: held,
     };
@@ -3623,9 +3638,10 @@ export class NodeRuntime {
 
   /**
    * The door a knock heard here is for, [name, address], or NotAKnock with why not: its card is one this home made, for a
-   * scope that is a door here, and the knock is good now and was made while the card was.
+   * scope that is a door here, and the knock is good now and was made while the card was. On a machine whose clock is not
+   * trusted, the time the knock carries is not judged, and the card, made here by this clock, must not have ended by it.
    */
-  async knockDoor(made, now) {
+  async knockDoor(made, now, trusted = true) {
     let found;
     try {
       found = cards.read(made.card);
@@ -3637,6 +3653,10 @@ export class NodeRuntime {
     const doors = entry !== null ? await this.pokes.doors() : [];
     if (entry === null || !doors.includes(entry.name)) throw new lanKnock.NotAKnock("not_a_door");
     if (made.key === this.keys.public) throw new lanKnock.NotAKnock("own_knock");
+    if (!trusted) {
+      if (found.expires_at !== null && now >= found.expires_at) throw new lanKnock.NotAKnock("card_expired");
+      return [entry.name, entry.address];
+    }
     if (made.expire_at <= now) throw new lanKnock.NotAKnock("knock_expired");
     if (made.made_at > now + lanKnock.SKEW) throw new lanKnock.NotAKnock("knock_ahead");
     if (found.expires_at !== null && made.made_at >= found.expires_at) throw new lanKnock.NotAKnock("card_expired");
@@ -3654,6 +3674,7 @@ export class NodeRuntime {
     if (broadcast !== null && broadcast !== undefined) args.broadcast = String(broadcast);
     const result = await this.discoveryCall("listen", args);
     const now = Math.floor(this.now());
+    const trusted = await this.pokes.clockTrusted();
     const knocks = Array.isArray(result.knocks) ? result.knocks : [];
     const kept = [];
     const refused = {};
@@ -3664,12 +3685,14 @@ export class NodeRuntime {
       let address;
       try {
         made = lanKnock.read(text);
-        [door, address] = await this.knockDoor(made, now);
+        [door, address] = await this.knockDoor(made, now, trusted);
       } catch (error) {
         if (!(error instanceof lanKnock.NotAKnock)) throw error;
         refused[error.reason] = (refused[error.reason] ?? 0) + 1;
         continue;
       }
+      // Its time from when it came, on a machine whose clock is not trusted: the time it carries is the sender's clock.
+      if (!trusted) made = { ...made, expire_at: now + made.ttl };
       if (await this.pokes.takeKnock(made, door, address, now)) kept.push(made.id);
     }
     const shown = [];
@@ -3680,8 +3703,10 @@ export class NodeRuntime {
     const said = { heard: knocks.length, pokes: shown, refused, bound: result.bound ?? null, seconds: result.seconds ?? null };
     if (Array.isArray(result.cards) && result.cards.length) said.cards = result.cards;
     said.note = shown.length
-      ? `${shown.length} new poke${shown.length === 1 ? "" : "s"} kept, each checked here: its signature, the card it knocks on and its time. aamio poke show ID shows one, `
-        + "and aamio poke answer ID --text TEXT answers it once, over the local network."
+      ? `${shown.length} new poke${shown.length === 1 ? "" : "s"} kept, `
+        + (trusted ? "each checked here: its signature, the card it knocks on and its time. "
+          : "each checked here: its signature and the card it knocks on, and its time counted from when it came, since this machine's clock is not trusted. ")
+        + "aamio poke show ID shows one, and aamio poke answer ID --text TEXT answers it once, over the local network."
       : `No new poke for this home was heard. Whoever knocks sends to this machine's address on port ${args.port} with aamio poke send --card --over lan.`;
     return said;
   }
