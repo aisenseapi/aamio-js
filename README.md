@@ -457,7 +457,12 @@ the transport that carries lan takes the other key's messages while the
 contact lives, also in a home started again before the answer came. No binding
 or address is written for it: when the contact is over, nothing of it is left.
 Every message to a contact goes sealed, whatever a profile kept here says.
-Pokes go to port 47475, or `AAMIO_DISCOVERY_PORT`, on both machines.
+Pokes go to port 47475, or `AAMIO_DISCOVERY_PORT`, on both machines. With such
+a contact `poke pair ID` goes over aamio-lan as well: each step is sealed to
+the other key, and reaches the other side only while its aamio runs, as
+`serve`, `read --wait` or `listen`. A step the other machine did not take goes
+again at the next `poke pair`, and once both owners have said the six digits,
+each is the other's partner, bound to aamio-lan where the other is reached.
 
 `poke pair ID` makes a contact a partner, when both owners want it:
 `aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.

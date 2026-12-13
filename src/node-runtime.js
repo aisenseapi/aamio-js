@@ -4110,6 +4110,8 @@ export class NodeRuntime {
    * that has not reached them goes again at the next aamio poke pair (a review of 12 December 2026).
    */
   async pairSend(postId, key, w, message) {
+    // A contact with no reply address at the service is one from the local network: the step goes over aamio-lan.
+    if (w === null) return this.pairSendLan(postId, key, message);
     let failed = null;
     let messageId = null;
     const extra = { pair_id: postId, pair_step: message.step, pair_digest: pairDigest(message) };
@@ -4129,6 +4131,133 @@ export class NodeRuntime {
       await this.contactsWrite();
     }
     if (failed !== null) throw failed;
+  }
+
+  /** How long a step over aamio-lan waits for its receipt: as a message to a partner over a transport, held to a work budget where one is set. */
+  pairWait() {
+    const budget = this.workBudget;
+    return budget === undefined || budget === null ? transportTiming.waitDefault : Math.max(1, Math.min(transportTiming.waitDefault, Math.floor(budget)));
+  }
+
+  /**
+   * One step to a contact from the local network, over aamio-lan, sealed by the carrier (step 4c of first contact). Every
+   * try of the step is kept: the mark the carrier gave it is written into the pairing as soon as the message is in the
+   * carrier's outbox, before its receipt is waited for, and how far it came once the send returns. A step whose mark was
+   * lost to a stop between the two goes again as a new message, which the other side takes as the same step. What the
+   * transport refused before anything went leaves the pairing as it was, and aamio poke pair sends the step again.
+   */
+  async pairSendLan(postId, key, message) {
+    const service = this.transportService();
+    if ((await service.lanTransportName()) === null) {
+      throw runtimeError("lan_not_here", `the contact ${postId} is on the local network, and this home has no transport there, so the step was not sent. aamio addon enable lan`);
+    }
+    const content = new TextEncoder().encode(JSON.stringify({ from: this.keys.hash.slice(0, 8), text: PAIR_TEXT, data: { aamio_pair: message }, ...this.conversation(key) }));
+    // A receipt for any try is the step delivered, a late one for an earlier try as well (a review of 13 December 2026).
+    const tried = (out, mark, status) => {
+      const tries = out.over === "lan" && Array.isArray(out.tries) ? out.tries.filter((one) => typeof one === "string") : [];
+      return { ...out, id: mark, over: "lan", tries: tries.includes(mark) ? tries : [...tries, mark], status };
+    };
+    const write = async (change) => {
+      const record = await this.contactRecordOf(postId);
+      const pair = pairOf(record);
+      if (pair === null || !isObject(pair.out) || pair.out.step !== message.step) return;
+      const out = change(pair.out);
+      if (out !== null && JSON.stringify(out) !== JSON.stringify(pair.out)) {
+        record.pair = { ...pair, out };
+        await this.contactsWrite();
+      }
+    };
+    // Told by the transport once the message is in the carrier's outbox: it goes from here on, also after a restart, so
+    // the pairing knows which one carries its step before the receipt is waited for.
+    const queued = async (mark) => {
+      try {
+        await write((out) => tried(out, mark, "queued"));
+      } catch (error) {
+        this.log?.(`contacts: the step ${message.step} of the pairing with ${postId} is in the carrier's outbox as ${mark}, and that could not be written down: ${error?.message ?? error}`);
+      }
+    };
+    const budget = this.workBudget;
+    const stretch = budget === undefined || budget === null;
+    const pk = new Uint8Array(Buffer.from(key, "base64url"));
+    let result;
+    try {
+      result = await service.send(pk, content, this.pairWait(), stretch, queued);
+      if (result.status === "unknown" && result.ended !== null && result.ended !== undefined) {
+        // The other side said it did not store it, as when its aamio started again after the session was opened: the
+        // carrier asks for it to go again as a new message, in a new session, and so it does here, once.
+        const first = result.mark;
+        await write((out) => tried(out, first, "unknown"));
+        result = await service.send(pk, content, this.pairWait(), stretch, queued);
+      }
+    } catch (error) {
+      // An error of aamio's own, with its code in lower case, is raised before the bytes are in the carrier's outbox:
+      // nothing went.
+      if (typeof error?.code !== "string" || !/^[a-z][a-z0-9_]*$/.test(error.code) || error.code === "runtime_closed") throw error;
+      throw runtimeError(error.code, `${String(error.message).trimEnd()} The step of the pairing with the contact ${postId} did not go. Their aamio has to run on the local network, `
+        + `as aamio serve, aamio read --wait or aamio listen, and aamio poke pair ${postId} sends it again.`);
+    }
+    const { mark, status } = result;
+    await write((out) => (out.id === null || out.id === undefined || out.id === mark || out.over === "lan"
+      ? { ...tried(out, mark, status), ...(status === "confirmed" ? { delivered: true } : {}) } : null));
+    return null;
+  }
+
+  /**
+   * How far the step this side sent last on the local network has come, asked of the carrier for each of its tries and
+   * written into the pairing. With push, a step still in the carrier's outbox goes again with the transports running here,
+   * and its receipt is waited for, since a message in the outbox goes only while a carrier runs.
+   */
+  async pairLanRefresh(postId, push = false) {
+    const triesOf = (out) => (Array.isArray(out.tries) ? out.tries : [out.id]).filter((one) => typeof one === "string");
+    const record = await this.contactRecordOf(postId);
+    const pair = pairOf(record);
+    const out = pair !== null ? pair.out : null;
+    if (!isObject(out) || out.over !== "lan" || out.delivered === true) return;
+    const tries = triesOf(out);
+    if (!tries.length) return;
+    const service = this.transportService();
+    const said = Object.fromEntries(tries.map((mark) => [mark, service.outcome(mark).status]));
+    const waitingOf = () => tries.filter((mark) => said[mark] === "handed_over" || said[mark] === "queued");
+    let waiting = waitingOf();
+    if (push && !Object.values(said).includes("confirmed") && waiting.length) {
+      const last = waiting[waiting.length - 1];
+      said[last] = (await service.settle(last, this.pairWait())).status;
+      waiting = waitingOf();
+    }
+    // Delivered once any try has its receipt; under way while any is still with the carrier, which sends it again itself;
+    // else every try is used up or was not stored, and the step goes again as a new message.
+    const status = Object.values(said).includes("confirmed") ? "confirmed" : waiting.length ? said[waiting[waiting.length - 1]] : "unknown";
+    const held = await this.contactRecordOf(postId);
+    const pairHeld = pairOf(held);
+    if (pairHeld === null || !isObject(pairHeld.out) || pairHeld.out.over !== "lan" || JSON.stringify(triesOf(pairHeld.out)) !== JSON.stringify(tries)) return;
+    const next = { ...pairHeld.out, status, ...(status === "confirmed" ? { delivered: true } : {}) };
+    if (JSON.stringify(next) !== JSON.stringify(pairHeld.out)) {
+      held.pair = { ...pairHeld, out: next };
+      await this.contactsWrite();
+    }
+  }
+
+  /**
+   * The first answer from here to a poke heard on the local network, when how it went was open when it was sent: asked of
+   * the carrier again, and pushed with the transports running when it is still in the carrier's outbox. Its mark becomes
+   * delivered once the receipt has come. A pairing waits for that answer, and over aamio-lan a receipt can come long after
+   * the answer was sent.
+   */
+  async lanAnswerRefresh(postId) {
+    const record = await this.contactRecordOf(postId);
+    if (record === null || record.role !== "answerer") return;
+    const action = contactActionKey(this.keys.hash, this.boardIdentity(), postId);
+    const mark = this.contactAction(action);
+    if (!isObject(mark) || Object.hasOwn(mark, "envelope") || mark.over !== "lan" || !["unknown", "attempted"].includes(mark.outcome) || typeof mark.message_id !== "string") return;
+    const service = this.transportService();
+    let said = service.outcome(mark.message_id);
+    if (said.status === "handed_over" || said.status === "queued") said = await service.settle(mark.message_id, this.pairWait());
+    if (said.status !== "confirmed") return;
+    try {
+      await this.lanMark(action, { ...mark, outcome: "delivered", at: Math.floor(this.now()) });
+    } catch (error) {
+      this.log?.(`contacts: ${error?.message ?? error}`);
+    }
   }
 
   /**
@@ -4167,6 +4296,18 @@ export class NodeRuntime {
     if (!isObject(out) || typeof out.step !== "string") return ["none", null];
     if (out.delivered === true) return ["delivered", null];
     if (Object.hasOwn(out, "refused")) return ["refused", null];
+    if (out.over === "lan") {
+      // Over aamio-lan the carrier keeps the message: how far it came is what the pairing last heard of it, which
+      // pairLanRefresh asks the carrier for. The carrier sends it again itself while its outcome is open; used up or not
+      // stored, the step goes again as a new message.
+      if (typeof out.id !== "string") return ["unsent", null];
+      if (out.status === "confirmed") {
+        record.pair = { ...pair, out: { ...out, delivered: true } };
+        await this.contactsWrite();
+        return ["delivered", null];
+      }
+      return out.status === "handed_over" || out.status === "queued" ? ["sending", null] : ["unsent", null];
+    }
     const entry = this.pairSent(record, postId, pair);
     // Never added, or forgotten when nothing of it was stored. An entry gone with no mark, which only an outbox moved
     // away or a runtime from before pairings leaves, is taken the same way: the step goes again as a new message, and a
@@ -4265,6 +4406,9 @@ export class NodeRuntime {
    * take ends the pairing. Called in the pairing's turn. What this did, or null.
    */
   async pairDeliverPending(postId) {
+    // Over aamio-lan, a step still in the carrier's outbox goes with the transports running here, and its receipt is
+    // waited for.
+    await this.pairLanRefresh(postId, true);
     let record = await this.contactRecordOf(postId);
     const pair = pairOf(record);
     if (pair === null || pair.state === "done") return null;
@@ -4276,9 +4420,10 @@ export class NodeRuntime {
     }
     const key = record.key;
     const w = contactReplyAddress(record.w);
+    const lan = w === null ? lanKnock.reachOf(record.lan) : null;
     const message = state === "unsent" ? pairMessage(pairOf(record), postId) : null;
     if (state === "retry") await this.outboxRetry(entry.id);
-    else if (message !== null && typeof key === "string" && key && w !== null) await this.pairSend(postId, key, w, message);
+    else if (message !== null && typeof key === "string" && key && (w !== null || lan !== null)) await this.pairSend(postId, key, w, message);
     else return null;
     record = await this.contactRecordOf(postId);
     if (record !== null && ![undefined, null, "done", "over"].includes(pairOf(record)?.state)) {
@@ -4300,6 +4445,10 @@ export class NodeRuntime {
     const kept = Object.hasOwn(entry, "envelope");
     const outcome = kept ? outboxOutcome(entry) : entry.outcome;
     if (outcome === "delivered") return;
+    if (!kept && entry.over === "lan") {
+      throw runtimeError("pair_not_open", `your answer to poke ${postId} has not reached them on the local network yet (its outcome is ${outcome}), and a step of the pairing `
+        + `must not reach them before it, so nothing was sent. Their aamio has to run there, as aamio serve, aamio read --wait or aamio listen, and aamio poke pair ${postId} asks again`);
+    }
     const messageId = kept ? entry.id : entry.message_id;
     const retry = kept && outboxRetryable(entry) ? `aamio outbox retry --id ${messageId} sends it again.` : "A new pairing needs a new poke.";
     throw runtimeError("pair_not_open", `your answer to poke ${postId} has not been delivered yet (its outcome is ${outcome}), and a step of the pairing must not reach them `
@@ -4374,6 +4523,7 @@ export class NodeRuntime {
     if (given(name)) checkPartnerName(name);
     await this.pairsFinish();
     const did = await this.pairTurn(postId, async () => {
+      await this.lanAnswerRefresh(postId);
       const again = refuse ? null : await this.pairDeliverPending(postId);
       const record = await this.contactRecordOf(postId);
       if (record === null) {
@@ -4384,10 +4534,11 @@ export class NodeRuntime {
       const todo = pairNext(pair);
       const key = typeof record.key === "string" && record.key ? record.key : null;
       const w = contactReplyAddress(record.w);
+      const lan = w === null ? lanKnock.reachOf(record.lan) : null;
       let message = null;
       let done = again ?? "nothing";
       if (todo !== "done" && todo !== "over") {
-        if (key === null || w === null) throw runtimeError("pair_not_open", `poke ${postId} has not been answered yet, so there is nobody to pair with. A read brings the answer in when it has come`);
+        if (key === null || (w === null && lan === null)) throw runtimeError("pair_not_open", `poke ${postId} has not been answered yet, so there is nobody to pair with. A read brings the answer in when it has come`);
         if (!isPairId(postId)) {
           throw runtimeError("pair_not_possible", "the id of this contact is not one a pairing can be made over, so nothing was sent. aamio partner add NAME KEY adds them by hand");
         }
@@ -4458,6 +4609,15 @@ export class NodeRuntime {
     const [wall, steady, boot] = this.clocks();
     const shown = contactSummary(record, contactLeft(record, wall, steady, boot));
     const answer = { contact: shown, did, note: pairSaid(postId, shown.pair ?? null, yes) };
+    const out = pair !== null && isObject(pair.out) ? pair.out : null;
+    if (out !== null && out.over === "lan" && (state === "sending" || state === "unsent")) {
+      // The step this side sent last on the local network has not reached them: nothing goes on until it has.
+      answer.lan = {
+        marks: (Array.isArray(out.tries) ? out.tries : [out.id]).filter((one) => typeof one === "string"), status: out.status ?? null,
+        note: state === "sending" ? `The last step from this side is in the carrier's outbox and goes again while a transport runs here: aamio poke pair ${postId} waits for its receipt.`
+          : `The last step from this side has not reached them on the local network. Their aamio has to run there, as aamio serve, aamio read --wait or aamio listen, and aamio poke pair ${postId} sends it again.`,
+      };
+    }
     if (entry !== null && ["retry", "sending", "unsent"].includes(state)) {
       // The step this side sent last has not reached them: nothing goes on until it has.
       answer.outbox = {
@@ -4576,6 +4736,7 @@ export class NodeRuntime {
    */
   async pairFinish(postId) {
     return this.pairTurn(postId, async () => {
+      await this.pairLanRefresh(postId);
       const record = await this.contactRecordOf(postId);
       let pair = pairOf(record);
       if (pair === null || pair.state !== "agreed") return null;
@@ -4611,7 +4772,10 @@ export class NodeRuntime {
         const transport = (await this.mediaHere()).find(([carried]) => carried === medium)?.[1] ?? null;
         // Where the card said its owner is reached on that medium, for the one who knocked on it. The other side
         // learns where the knocker is from the first envelope that comes over the transport.
-        const address = role === "knocker" ? cardVia.find((one) => one.split(":", 1)[0] === medium && one.includes(":")) ?? null : null;
+        // The one who was knocked on over the local network knows where the knocker is: the place its poke came from,
+        // which the contact holds (step 4c of first contact).
+        const address = role === "knocker" ? cardVia.find((one) => one.split(":", 1)[0] === medium && one.includes(":")) ?? null
+          : medium === "lan" ? lanKnock.reachOf(record.lan) : null;
         try {
           if (transport !== null) {
             const routes = this.transportService().config.routes(key);

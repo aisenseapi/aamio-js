@@ -408,3 +408,141 @@ for (const [said, code, nothing] of [
     assert.equal((await a.discoveryCall("knock", { knock: "AK1", to: "127.0.0.1" })).datagrams, 3);
   });
 }
+
+// ------------------------------------------------------------------------------- pairing on the local network (4c)
+
+/**
+ * Two homes that met on the local network: a knocked on b's card, b heard it and answered over aamio-lan, and a read the
+ * answer, so both hold the contact there. Both run their transports, as serve does, so a step over aamio-lan reaches them.
+ */
+async function metOnLan(t) {
+  const met = await meet(t);
+  const { a, b, ports } = met;
+  const card = await doorCard(b, ports);
+  const [heard, sent] = await hearWhile(b, () => a.pokeSend({ card: card.card, proof: card.proof, over: "lan", text: "Hei" }));
+  const postId = sent.post.id;
+  assert.deepEqual(heard.pokes.map((one) => one.id), [postId]);
+  await a.startTransports();
+  await b.startTransports();
+  assert.equal((await b.pokeAnswer(postId, "Ja")).outcome, "delivered");
+  assert.deepEqual((await a.read({ wait: 10 })).map((one) => one.body.text), ["Ja"]);
+  for (const runtime of [a, b]) await runtime.attentionTaken();
+  return { ...met, postId };
+}
+
+/** The steps of a pairing that came over aamio-lan, as a read hands them over. */
+async function lanTaken(runtime, wait = 10) {
+  return (await runtime.read({ wait }))
+    .filter((entry) => entry?.body?.data && typeof entry.body.data === "object" && "aamio_pair" in entry.body.data)
+    .map((entry) => entry.body.data.aamio_pair.taken);
+}
+
+function keptPair(runtime, postId) {
+  return JSON.parse(readFileSync(join(runtime.home, "contacts.json"), "utf8")).contacts.find((one) => one.id === postId)?.pair ?? null;
+}
+
+/** The rest of a pairing over aamio-lan from where first has asked and second has taken it, with the partner written on both sides. */
+async function pairedOn(first, second, postId) {
+  assert.equal((await second.pokePair(postId)).did, "joined");
+  assert.deepEqual(await lanTaken(first), ["answered"]);
+  const code = (await first.pokePair(postId)).contact.pair.code;
+  assert.deepEqual(await lanTaken(second), ["code"]);
+  assert.equal((await first.pokePair(postId, { code, name: "kari" })).did, "said_yes");
+  assert.deepEqual(await lanTaken(second), ["heard_yes"]);
+  assert.equal((await second.pokePair(postId, { code, name: "ola" })).did, "said_yes");
+  assert.deepEqual(await lanTaken(first), ["agreed"]);
+  assert.deepEqual([first.partnerList().map((p) => p.name), second.partnerList().map((p) => p.name)], [["kari"], ["ola"]]);
+  assert.deepEqual([keptPair(first, postId).state, keptPair(second, postId).state], ["done", "done"]);
+}
+
+for (const starter of ["knocker", "answerer"]) {
+  test(`two homes that met on the local network pair over it (the ${starter} starts)`, async (t) => {
+    // Step 4c: the steps of poke pair go over aamio-lan to a contact with no reply address at the service, the six digits
+    // are said on both sides, and both become partners bound to aamio-lan, the one knocked on to where the poke came from.
+    const { a, b, ports, postId } = await metOnLan(t);
+    const [first, second] = starter === "knocker" ? [a, b] : [b, a];
+    const asked = await first.pokePair(postId);
+    const out = keptPair(first, postId).out;
+    assert.deepEqual([asked.did, "lan" in asked, "outbox" in asked], ["asked", false, false]);
+    assert.deepEqual([out.step, out.over, out.delivered, out.tries, out.status], ["commit", "lan", true, [out.id], "confirmed"]);
+    assert.deepEqual(await lanTaken(second), ["asked"]);
+    await pairedOn(first, second, postId);
+    for (const [runtime, other, port] of [[a, b, ports[1]], [b, a, ports[0]]]) {
+      const config = runtime.transportService().config;
+      assert.deepEqual(config.routes(other.keys.public).map((route) => route.transport), ["lan"]);
+      assert.equal(config.addresses()[other.keys.public]?.lan?.address, `lan:127.0.0.1:${port}`, "bound to where the other is reached");
+    }
+  });
+}
+
+test("a step the other machine did not take goes again at the next poke pair", async (t) => {
+  // A step over aamio-lan reaches the other side only while its aamio runs: with it stopped, nothing went, the pairing says
+  // how to send it again, and the next poke pair sends it once the other machine runs again.
+  const met = await metOnLan(t);
+  const { a, postId, open } = met;
+  await met.b.close();
+  a.workBudget = 3;
+  await assert.rejects(() => a.pokePair(postId), (error) => error.code === "carry_not_sent" && error.message.includes(`aamio poke pair ${postId} sends it again`));
+  assert.deepEqual(keptPair(a, postId).out, { step: "commit", id: null }, "nothing went, and nothing of a try is kept");
+  const b = await open("b");
+  a.workBudget = null;
+  await b.startTransports();
+  assert.equal((await a.pokePair(postId)).did, "sent_again");
+  assert.deepEqual(await lanTaken(b), ["asked"]);
+  await pairedOn(a, b, postId);
+});
+
+for (const cut of ["before the pairing wrote it", "while the receipt was waited for"]) {
+  test(`a stop around a step on the local network makes one partner on each side (${cut})`, async (t) => {
+    // A stop right after the carrier took the step and before the pairing wrote its mark sends the step once more as a new
+    // message, which the other side takes as the same; a stop while its receipt was waited for sends nothing more. Each
+    // counted: the messages that carried the step, their marks, and the partners (a review of 13 December 2026).
+    const met = await metOnLan(t);
+    const { b, postId, open } = met;
+    let a = met.a;
+    const service = a.transportService();
+    const marks = [];
+    const send = service.send.bind(service);
+    service.send = async (pk, content, wait, stretch, queued) => send(pk, content, wait, stretch, async (mark) => {
+      marks.push(mark);
+      if (cut === "while the receipt was waited for") await queued(mark);
+      throw new Error("the process ended here");
+    });
+    await assert.rejects(() => a.pokePair(postId), /the process ended here/);
+    delete service.send;
+    const out = keptPair(a, postId).out;
+    assert.equal(out.id === null || out.id === undefined, cut === "before the pairing wrote it");
+    // The carrier has the message, and a, whose transports run, sends it: b takes it.
+    assert.deepEqual(await lanTaken(b), ["asked"]);
+    await a.close();
+    a = await open("a");
+    await a.startTransports();
+    const again = await a.pokePair(postId);
+    const after = keptPair(a, postId).out;
+    if (cut === "before the pairing wrote it") {
+      assert.deepEqual([again.did, await lanTaken(b)], ["sent_again", ["same"]], "the step went once more, and was taken as the same");
+      assert.deepEqual([new Set([...marks, ...after.tries]).size, after.delivered], [2, true]);
+    } else {
+      assert.deepEqual([again.did, await lanTaken(b, 2)], ["nothing", []], "its receipt came, and nothing more went");
+      assert.deepEqual([after.tries, after.delivered], [marks, true]);
+    }
+    await pairedOn(a, b, postId);
+    assert.deepEqual([a.partnerList().length, b.partnerList().length], [1, 1]);
+  });
+}
+
+test("an answer whose outcome was open is asked of the carrier before a pairing", async (t) => {
+  // The one knocked on pairs only once its answer has reached them. An answer on the local network whose receipt came after
+  // its send returned is asked of the carrier again, and its mark becomes delivered; one the carrier knows nothing of keeps
+  // the pairing from starting, and says why.
+  const { a, b, postId } = await metOnLan(t);
+  const [action, mark] = Object.entries(b.effects).find(([, value]) => value && typeof value === "object" && value.post_id === postId && value.over === "lan");
+  b.effects[action] = { ...mark, outcome: "unknown", message_id: `${"00".repeat(32)}:${"00".repeat(16)}:1` };
+  await assert.rejects(() => b.pokePair(postId), (error) => error.code === "pair_not_open" && error.message.includes("on the local network"));
+  assert.deepEqual(await lanTaken(a, 2), []);
+  b.effects[action] = { ...mark, outcome: "unknown" };
+  assert.equal((await b.pokePair(postId)).did, "asked");
+  assert.equal(b.effects[action].outcome, "delivered");
+  assert.deepEqual(await lanTaken(a), ["asked"]);
+  await pairedOn(b, a, postId);
+});

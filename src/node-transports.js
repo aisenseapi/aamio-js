@@ -945,7 +945,7 @@ export class Service {
    * receipt came within wait, queued when the message waits in the outbox for room, and unknown when its tries are used
    * without a receipt. A partner that gives no challenge within wait gets nothing: carry_not_sent.
    */
-  async send(pk, content, wait = timing.waitDefault, stretch = false) {
+  async send(pk, content, wait = timing.waitDefault, stretch = false, queued = null) {
     const route = this.routeOf(pk);
     if (!route) throw coded("transport_unbound", "that partner has no transport");
     const name = route.transport;
@@ -986,6 +986,9 @@ export class Service {
     // What went, as the outbox keeps it: the envelope, and its sha256.
     const written = this.carry().durable.outbox[key];
     const envelope = Buffer.from(written.envelope, "hex");
+    // The caller that keeps which message carried what is told the mark before the receipt is waited for: a stop while it
+    // waits loses nothing of it.
+    if (queued !== null) await queued(key);
     const state = this.carry();
     await this.wait(() => state.outcome(key) !== "waiting", until);
     let outcome = state.outcome(key);
@@ -1022,6 +1025,37 @@ export class Service {
     if (!carrier || waited >= carrier.patience(content.length)) return "";
     const due = carrier.askDue(pk);
     return due === null ? "" : ` The ask for a session is still under way on ${name}, and its answer is due in about ${Math.max(5, Math.floor(due))} seconds: send again then, and that send uses the session it opens.`;
+  }
+
+  /**
+   * How far a message sent over a transport has come, by the mark send gave it: status as send says it (confirmed,
+   * handed_over, queued or unknown), and ended, why it is over before its receipt when a receipt of kind 3 or 4 ended it in
+   * this process, else null. A mark nothing is known of is unknown.
+   */
+  outcome(mark) {
+    let status = this.carry().outcome(mark);
+    let handed = false;
+    let ended = null;
+    for (const entry of this.running.values()) {
+      const carrier = entry.carrier;
+      if (!carrier) continue;
+      handed = handed || carrier.handedOver(mark);
+      if (status === "unknown" && ended === null) ended = carrier.endedBy(mark) ?? null;
+    }
+    if (status === "waiting") status = handed ? "handed_over" : "queued";
+    return { status, ended };
+  }
+
+  /**
+   * How far a message sent over a transport has come, as outcome says it, after up to wait seconds with the transports
+   * running: a message in the outbox goes again only while its carrier runs, as after the process that sent it stopped,
+   * so a caller that goes on with it later starts them here and waits for its receipt.
+   */
+  async settle(mark, wait = timing.waitDefault) {
+    await this.start();
+    const state = this.carry();
+    await this.wait(() => state.outcome(mark) !== "waiting", now() + wait);
+    return this.outcome(mark);
   }
 
   /** What was sent over a transport, as aamio transport list shows it: mark and outcome, oldest first. */
