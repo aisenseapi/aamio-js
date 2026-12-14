@@ -52,6 +52,8 @@ export async function readKeys(home) {
     await lstat(ownerHome(home));
   } catch (error) {
     if (error.code === "ENOENT") throw missingHome();
+    // A home the spelling and the system place in two folders is said as that, not as a bad key.
+    if (error.code === "ambiguous_home") throw error;
     throw badKey();
   }
 

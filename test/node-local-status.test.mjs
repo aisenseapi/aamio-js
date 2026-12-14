@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { actionKey } from "../src/node-contact.js";
-import { initIdentity } from "../src/node-identity.js";
+import { initIdentity, readIdentity } from "../src/node-identity.js";
 import { LocalMonitor, encodeStatus, observe, readStatus, startMonitor, useStatusFiles } from "../src/node-local-status.js";
 import { NodeRuntime } from "../src/node-runtime.js";
 import { FakeAamio } from "./fake-aamio.mjs";
@@ -358,6 +358,7 @@ test("an ambiguous POSIX home cannot acquire an owner in a different folder", { 
     const result = spawnSync(process.execPath, [bin, "--home", literal, "whoami"], { encoding: "utf8" });
     assert.equal(result.status, 2, literal);
     await assert.rejects(NodeRuntime.open({ home: literal }), { code: /^(ENOENT|ENOTDIR|ambiguous_home)$/ });
+    if (literal.endsWith("/alias/..")) await assert.rejects(readIdentity(literal), { code: "ambiguous_home" });
     assert.equal(await readFile(file(home), "utf8"), "first");
     assert.equal(await readFile(file(other), "utf8"), "second");
   }
