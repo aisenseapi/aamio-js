@@ -6,6 +6,17 @@ not what moved in the source.
 
 ## Unreleased
 
+- One first answer to a poke, whatever the board is called on this machine. The key the answer is kept under holds the
+  board's address as the process was given it, so a process that was given the same board with its port written out, in
+  other letters or under another name found no first answer, sealed a second one, and both were delivered: a command
+  line and a wake round with `AAMIO_BOARD` set for one of them were enough. An answer made for the same poke under
+  another key is now found by the poke's id, which the board makes from the sender's key and the exact post, so the same
+  id is the same invitation wherever it was read. The same words give the same message and its outcome (`reused`), other
+  words are `contact_conflict`, an answer forgotten with `outbox forget` is found by its mark, and an answer on the local
+  network that did not go tries again under the mark it was made under. Nothing changes for a home whose processes all
+  call the board the same, and the key is made as before, so a home is shared with the other runtimes of any version as
+  it was.
+  Found by a review of 14 December 2026, and the same in aamio-python and aamio-php.
 - `carry.json`, the transport settings under `transports/`, the archive when it is tidied and the home's `lock` are
   replaced as every other file of the home is: tried again on Windows for up to two seconds while another program holds
   them. They were renamed with one try, so a scanner, an indexer or a sync client that had `carry.json` open for a moment

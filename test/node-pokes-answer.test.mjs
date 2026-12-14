@@ -28,8 +28,9 @@ async function fixture(t, fake, ...names) {
     made[name] = join(root, name);
     await initIdentity(made[name]);
   }
-  const open = async (home) => {
-    const runtime = await NodeRuntime.open({ home, host: HOST, board: BOARD, fetch: (url, init) => fake.fetch(url, init), clock: () => fake.time });
+  // board and fetch are given by a test of a home whose process was given the same board under another name.
+  const open = async (home, { board = BOARD, fetch = (url, init) => fake.fetch(url, init) } = {}) => {
+    const runtime = await NodeRuntime.open({ home, host: HOST, board, fetch, clock: () => fake.time });
     opened.push(runtime);
     return runtime;
   };
@@ -674,6 +675,118 @@ test("a delivery whose record, or whose archive, could not be written is deliver
   const second = await unarchived.pokeAnswer(other, "Hi.");
   assert.deepEqual([second.outcome, second.reused, typeof second.archive_error], ["delivered", false, "string"]);
   assert.deepEqual([bodies(fake, sent.inbox).length, bodies(fake, sentOther.inbox).length], [1, 1], "each answer in the inbox of its own poke");
+});
+
+// ------------------------------------------------------------------ the same board under another name
+// A review of 14 December 2026. The key of the action holds the board's address as the process was given it, so a
+// process that was given the same board with its port written out found no first answer, sealed a second one, and both
+// were delivered. A post id is made from the sender's key and the exact post: the same id is the same invitation
+// wherever it was read.
+const OTHER_NAMES = [`${BOARD}:443`, BOARD.replace("fake.board", "FAKE.board"), "https://another-name.board"];
+// Another name for the board is answered by the same board.
+const sameBoard = (fake) => (url, init) => fake.fetch(String(url).replace(/^https:\/\/another-name\.board(?=[/:?]|$)/, BOARD), init);
+
+/** The same home in a new process that was given the same board under another name. */
+async function renamed(two, board) {
+  await two.receiver.close();
+  two.receiver = await two.open(two.homeReceiver, { board, fetch: sameBoard(two.fake) });
+  return two.receiver;
+}
+
+for (const board of OTHER_NAMES) {
+  test(`a board given under another name is the same invitation: ${board}`, async (t) => {
+    const two = await pair(t);
+    const { fake } = two;
+    const [postId, sent] = await two.invited();
+    const first = await two.receiver.pokeAnswer(postId, "Hi.");
+    const again = await renamed(two, board);
+    assert.equal(again.boardIdentity(), board);
+    assert.notEqual(actionKey(again.keys.hash, again.boardIdentity(), postId), first.action_id, "this process makes a key of its own");
+    const same = await again.pokeAnswer(postId, "Hi.");
+    assert.deepEqual([same.message_id, same.action_id, same.reused, same.outcome], [first.message_id, first.action_id, true, "delivered"]);
+    const conflict = await refusal(() => again.pokeAnswer(postId, "Something else."));
+    assert.equal(conflict.code, "contact_conflict");
+    assert.ok(conflict.message.includes(`message ${first.message_id}`));
+    assert.equal(bodies(fake, sent.inbox).length, 1);
+    assert.deepEqual(Object.keys(again.outbox), [first.message_id]);
+  });
+}
+
+test("a forgotten answer is found under another name of the board, and no second mark is made", async (t) => {
+  const two = await pair(t);
+  const { fake } = two;
+  const [postId, sent] = await two.invited();
+  const first = await two.receiver.pokeAnswer(postId, "Hi.");
+  await two.receiver.outboxForget(first.message_id);
+  const again = await renamed(two, OTHER_NAMES[0]);
+  const reused = await again.pokeAnswer(postId, "Hi.");
+  assert.deepEqual([reused.message_id, reused.outcome, reused.reused, reused.action_id], [first.message_id, "delivered", true, first.action_id]);
+  assert.equal((await refusal(() => again.pokeAnswer(postId, "Something else."))).code, "contact_conflict");
+  assert.equal(bodies(fake, sent.inbox).length, 1);
+  assert.deepEqual([Object.keys(await onDisk(two.homeReceiver, "effects.json")), again.outbox], [[first.action_id], {}]);
+});
+
+test("an answer whose outcome is open goes again as the same bytes under another name of the board", async (t) => {
+  const two = await pair(t, "scope");
+  const { fake } = two;
+  const [postId, sent] = await two.invited();
+  fake.failNext("lost");
+  const first = await two.receiver.pokeAnswer(postId, "Hi.");
+  assert.equal(first.outcome, "unknown");
+  const envelope = two.receiver.outbox[first.message_id].envelope;
+  const again = await renamed(two, OTHER_NAMES[0]);
+  const reused = await again.pokeAnswer(postId, "Hi.");
+  assert.deepEqual([reused.message_id, reused.reused, reused.outcome], [first.message_id, true, "unknown"]);
+  await again.outboxRetry(first.message_id);
+  assert.deepEqual(bodies(fake, sent.inbox), [envelope, envelope], "the same bytes, which the reader marks a replay");
+  assert.equal((await again.pokeAnswer(postId, "Hi.")).outcome, "delivered");
+  assert.deepEqual(Object.keys(again.outbox), [first.message_id]);
+});
+
+test("two pokes are two invitations under any name of the board", async (t) => {
+  // The other way round: what is found by the poke's id is that poke's answer and never another's.
+  const two = await pair(t);
+  const [one] = await two.invited({ text: "The one matter." });
+  const [other] = await two.invited({ text: "The other matter." });
+  assert.notEqual(one, other);
+  const first = await two.receiver.pokeAnswer(one, "An answer to the one.");
+  const again = await renamed(two, OTHER_NAMES[0]);
+  const second = await again.pokeAnswer(other, "An answer to the other.");
+  assert.deepEqual([second.reused, second.outcome, second.message_id !== first.message_id], [false, "delivered", true]);
+  assert.equal((await again.pokeAnswer(one, "An answer to the one.")).message_id, first.message_id);
+  assert.equal((await again.pokeAnswer(other, "An answer to the other.")).message_id, second.message_id);
+  assert.deepEqual(Object.keys(again.outbox).sort(), [first.message_id, second.message_id].sort());
+});
+
+test("only a first answer is found by its poke, and of several the one made first", async (t) => {
+  const two = await pair(t);
+  const [postId] = await two.invited();
+  const receiver = two.receiver;
+  const outbox = receiver.outbox;
+  const effects = receiver.effects;
+  try {
+    receiver.outbox = { ...outbox, "m-other": { id: "m-other", post_id: postId, action_kind: "another_kind", action_key: "x-1", created_at: 1 } };
+    receiver.effects = { ...effects, "x-2": { action_kind: "another_kind", action_key: "x-2", post_id: postId, created_at: 1 }, "its-own": { fingerprint: "an application's", post_id: postId, at: 1 } };
+    assert.equal(receiver.contactAction("cr-nothing", postId), null, "an entry of another kind for the same poke is no first answer");
+    assert.equal(receiver.contactAction("cr-nothing"), null);
+    assert.equal(receiver.contactAction("cr-nothing", ""), null);
+    // A home the defect has been through: two first answers to one poke, under two keys, and the mark of a third.
+    receiver.outbox = { ...receiver.outbox,
+      "m-b": { id: "m-b", post_id: postId, action_kind: "contact_reply", action_key: "cr-b", created_at: 20, envelope: "e" },
+      "m-a": { id: "m-a", post_id: postId, action_kind: "contact_reply", action_key: "cr-a", created_at: 10, envelope: "e" },
+      "m-0": { id: "m-0", post_id: postId, action_kind: "contact_reply", action_key: "cr-0", created_at: 10, envelope: "e" } };
+    receiver.effects = { ...receiver.effects, "cr-m": { action_kind: "contact_reply", action_key: "cr-m", post_id: postId, created_at: `${receiver.effectsMark}1`, message_id: "m-m" } };
+    assert.equal(receiver.contactAction("cr-b", postId).id, "m-b", "the exact key first, as it always was");
+    assert.equal(receiver.contactAction("cr-m", postId).message_id, "m-m");
+    assert.equal(receiver.contactAction("cr-nothing", postId).id, "m-0", "an entry before a mark, the first made, and of two made in one second the first by id");
+    assert.equal(receiver.contactAction("cr-nothing", "another-poke"), null);
+    receiver.outbox = outbox;
+    const mark = receiver.contactAction("cr-nothing", postId);
+    assert.deepEqual([mark.message_id, mark.created_at], ["m-m", 1], "the mark of a forgotten one when no entry is left, its numbers as numbers");
+  } finally {
+    receiver.outbox = outbox;
+    receiver.effects = effects;
+  }
 });
 
 test("a record an application keeps under the key of the action is not a first answer", async (t) => {

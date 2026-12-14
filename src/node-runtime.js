@@ -4315,14 +4315,16 @@ export class NodeRuntime {
     const record = await this.contactRecordOf(postId);
     if (record === null || record.role !== "answerer") return;
     const action = contactActionKey(this.keys.hash, this.boardIdentity(), postId);
-    const mark = this.contactAction(action);
+    const mark = this.contactAction(action, postId);
     if (!isObject(mark) || Object.hasOwn(mark, "envelope") || mark.over !== "lan" || !["unknown", "attempted"].includes(mark.outcome) || typeof mark.message_id !== "string") return;
+    // Written back under the key it was made under, which is another when the board had another name then.
+    const under = typeof mark.action_key === "string" && mark.action_key ? mark.action_key : action;
     const service = this.transportService();
     let said = service.outcome(mark.message_id);
     if (said.status === "handed_over" || said.status === "queued") said = await service.settle(mark.message_id, this.pairWait());
     if (said.status !== "confirmed") return;
     try {
-      await this.lanMark(action, { ...mark, outcome: "delivered", at: Math.floor(this.now()) });
+      await this.lanMark(under, { ...mark, outcome: "delivered", at: Math.floor(this.now()) });
     } catch (error) {
       this.log?.(`contacts: ${error?.message ?? error}`);
     }
@@ -4508,7 +4510,7 @@ export class NodeRuntime {
    */
   pairAnswerLeft(record, postId) {
     if (record.role !== "answerer") return;
-    const entry = this.contactAction(contactActionKey(this.keys.hash, this.boardIdentity(), postId));
+    const entry = this.contactAction(contactActionKey(this.keys.hash, this.boardIdentity(), postId), postId);
     if (entry === null) return;
     const kept = Object.hasOwn(entry, "envelope");
     const outcome = kept ? outboxOutcome(entry) : entry.outcome;
@@ -4954,17 +4956,19 @@ export class NodeRuntime {
     const action = contactActionKey(this.keys.hash, this.boardIdentity(), postId);
     const digest = contactTextDigest(text);
     const made = await this.contactTurn(action, async () => {
-      const earlier = this.contactAction(action);
+      const earlier = this.contactAction(action, postId);
       if (earlier !== null) {
         // Before anything is looked up or opened: an answer made earlier has its own kept outcome, also when the poke
-        // has expired since.
+        // has expired since. It goes on under the key it was made under, which is another than this process makes
+        // when the board had another name then.
+        const under = typeof earlier.action_key === "string" && earlier.action_key ? earlier.action_key : action;
         if (earlier.request_text_sha256 !== digest) {
           throw runtimeError("contact_conflict", `poke ${postId} has its first answer already, message ${earlier.id ?? earlier.message_id}, with other words, so nothing more was sent. Go on with an ordinary message to the reply address that answer gave`);
         }
         if (earlier.over === "lan" && earlier.outcome === "never_sent") {
           // Nothing went on the local network: the same words try once more while the poke lives.
           const again = await this.pokes.record(postId);
-          if (again !== null && lanKnock.reachOf(again.reach) !== null) return { answer: await this.answerOverLan(postId, again, text, action, digest) };
+          if (again !== null && lanKnock.reachOf(again.reach) !== null) return { answer: await this.answerOverLan(postId, again, text, under, digest) };
         }
         return { answer: this.contactOutcome(earlier, true) };
       }
@@ -5041,8 +5045,8 @@ export class NodeRuntime {
   }
 
   /**
-   * The board this home posts to and reads, as its client was given it: part of a first answer's key, since a post id
-   * names a post on one board.
+   * The board this home posts to and reads, as its client was given it: part of the key a first answer is kept under.
+   * The same board under another name gives another key, so an answer is looked for by its poke as well (contactAction).
    */
   boardIdentity() {
     const board = this.client.board?.base;
@@ -5071,13 +5075,31 @@ export class NodeRuntime {
     }
   }
 
-  /** The first answer already made for this action: its outbox entry, or the mark it left when it was forgotten. */
-  contactAction(action) {
+  /**
+   * The first answer already made for this action: its outbox entry, or the mark it left when it was forgotten.
+   *
+   * With postId, also one made for the same poke under another key. The key of the action holds the board's address as
+   * this process was given it, so a process that was given the same board with its port written out, in other letters
+   * or under another name made a key of its own, found nothing, and sent a second first answer (a review of 14 December
+   * 2026). A post id is made from the sender's key and the exact post, so the same id is the same invitation wherever
+   * it was read. The answer under the exact key comes first, as it always did; then an entry in the outbox, then a
+   * mark, the one made first of several.
+   */
+  contactAction(action, postId = null) {
     for (const entry of Object.values(this.outbox)) if (isObject(entry) && entry.action_key === action) return entry;
-    const kept = Object.hasOwn(this.effects, action) ? this.effects[action] : null;
-    if (!isObject(kept) || kept.action_kind !== "contact_reply") return null;
     // A mark another runtime wrote may hold a number as this file's numbers are held: as its digits.
-    return Object.fromEntries(Object.entries(kept).map(([name, value]) => [name, this.effectsNumber(value)]));
+    const asHeld = (mark) => Object.fromEntries(Object.entries(mark).map(([name, value]) => [name, this.effectsNumber(value)]));
+    const kept = Object.hasOwn(this.effects, action) ? this.effects[action] : null;
+    if (isObject(kept) && kept.action_kind === "contact_reply") return asHeld(kept);
+    if (typeof postId !== "string" || !postId) return null;
+    const made = (one) => (typeof one.created_at === "number" && Number.isFinite(one.created_at) ? one.created_at : Infinity);
+    const named = (one) => String(one.id || one.action_key || "");
+    const first = (found) => found.reduce((best, one) => (made(one) < made(best) || (made(one) === made(best) && named(one) < named(best)) ? one : best));
+    const sameIn = (held) => Object.values(held).filter((one) => isObject(one) && one.action_kind === "contact_reply" && one.post_id === postId);
+    const entries = sameIn(this.outbox);
+    if (entries.length) return first(entries);
+    const marks = sameIn(this.effects).map(asHeld);
+    return marks.length ? first(marks) : null;
   }
 
   /** What a first answer was and how it went, as its entry says it, or as the mark of a forgotten one does. */

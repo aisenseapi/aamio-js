@@ -287,6 +287,33 @@ test("an answer the transport refused before anything went tries once more with 
   assert.ok(held.state === "open" && held.ends_in <= 3600);
 });
 
+test("an answer on the local network is the same one when the board has another name", async (t) => {
+  // A review of 14 December 2026: the mark of a first answer is kept under a key that holds the board's address as the
+  // process was given it. Under another name for the same board the mark was not found, and a second answer was made.
+  const { a, b, ports } = await meet(t);
+  const poke = await heardFromA(a, b, ports);
+  const service = b.transportService();
+  const calls = [];
+  service.send = async (pk, content) => {
+    calls.push(Buffer.from(content).toString("utf8"));
+    if (calls.length === 1) throw Object.assign(new Error("the partner did not answer on lan within 30 seconds, so nothing was sent."), { code: "carry_not_sent" });
+    return { via: "lan", profile: "sealed", mark: `${Buffer.from(a.keys.publicRaw).toString("hex")}:1:1`, status: "confirmed", sha256: "0".repeat(64), bytes: 1, sealed: true, waited: 0, ended: null };
+  };
+  await assert.rejects(b.pokeAnswer(poke.id, "Ja, her er jeg."), (error) => error.code === "carry_not_sent");
+  const marksOf = () => Object.entries(b.effects).filter(([, mark]) => mark?.action_kind === "contact_reply").map(([key]) => key);
+  const [madeUnder] = marksOf();
+  const given = b.client.board.base;
+  t.after(() => { b.client.board.base = given; });
+  b.client.board.base = `${given}:443`;
+  await assert.rejects(b.pokeAnswer(poke.id, "Andre ord."), (error) => error.code === "contact_conflict");
+  assert.equal(calls.length, 1, "the first words hold the poke's one answer under any name");
+  const went = await b.pokeAnswer(poke.id, "Ja, her er jeg.");
+  assert.deepEqual([went.outcome, went.reused, calls.length, calls[0] === calls[1], went.action_id], ["delivered", false, 2, true, madeUnder]);
+  assert.deepEqual(marksOf(), [madeUnder], "one mark, under the key it was made under");
+  assert.equal((await b.pokeAnswer(poke.id, "Ja, her er jeg.")).reused, true);
+  assert.equal(calls.length, 2);
+});
+
 test("a home started again before the answer came takes it", async (t) => {
   const { a, b, ports, open } = await meet(t);
   const card = await doorCard(b, ports);
