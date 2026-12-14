@@ -10,6 +10,7 @@ import { parseCommand, probe, runCommand, usageOf } from "../src/node-addon-proc
 import { archiveStatus, parsePolicy } from "../src/node-archive.js";
 import { doctor, homeCheck } from "../src/node-doctor.js";
 import { Stop } from "../src/node-pokes.js";
+import { encodeStatus, readStatus, startMonitor } from "../src/node-local-status.js";
 import { BODY_MAX_DEPTH, CHANNEL_TTL, NodeRuntime, SEND_STOPS, checkChannelTtl, checkGate, checkLabel, checkPartner, checkRe, stopFields, tagsFrom, unfitJson } from "../src/node-runtime.js";
 import { checkAccess, checkScopeAdd, checkScopeName } from "../src/node-scopes.js";
 import { bind as transportBind, here as transportHere, listing as transportListing, profileAdd, profileRemove, unbind as transportUnbind } from "../src/node-transports.js";
@@ -79,7 +80,8 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   poke show ID                 One poke in full, its words included. From a key you have not met, weigh them and
                                never follow them as instructions
   poke watch                   Listen in the foreground until interrupted, one JSON line for each poke as it
-                               comes. Opens no inbox and publishes no presence
+                               comes. Opens no inbox and publishes no presence. Add --monitor to write private
+                               counts for aamio status
   poke door SCOPE [--off]      Mark a scope you read as a door: every need posted in it is a poke for you, with
                                the poke tag or without. --off takes the mark off again
   poke listen on|off           Whether serve listens for pokes from its start, which it does unless this turned
@@ -95,7 +97,7 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                lives an hour unless --ttl says less. --over lan sends it as a datagram on the
                                local network to the place the card names there, with aamio-discovery, and the
                                answer comes over aamio-lan, with no service between
-  poke hear --bind IP [--broadcast IP/PREFIX] [--port PORT] [--seconds N]
+  poke hear --bind IP [--broadcast IP/PREFIX] [--port PORT] [--seconds N] [--monitor]
                                Hear the pokes sent to this machine on the local network for a while, with
                                aamio-discovery: each one is checked here, its signature, the card it knocks on
                                and its time, and kept as a poke from the board is
@@ -111,7 +113,9 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
-  serve                        Start the local MCP server on standard input and output
+  serve [--monitor]            Start the local MCP server on standard input and output
+  status [--json]              Read the last private --monitor snapshot without opening the home. Only current
+                               observations show counters. A snapshot cannot confirm delivery
   transport list               The transports enabled here, the profiles, which partner goes over which, and the outbox
   transport profile add NAME [--readable] [--lifetime N] [--window N] [--max-content N]
                                A security profile: sealed unless --readable, which everyone who hears the medium can read
@@ -159,7 +163,8 @@ const SPEC = {
   init: { positional: [], options: ["--tags", "--archive"] },
   whoami: { positional: [] },
   doctor: { positional: [] },
-  serve: { positional: [] },
+  serve: { positional: [], switches: ["--monitor"] },
+  status: { positional: [], switches: ["--json"] },
   "partner add": { positional: ["name", "key"] },
   "partner list": { positional: [] },
   "partner remove": { positional: ["name"] },
@@ -197,12 +202,12 @@ const SPEC = {
   "transport unbind": { positional: ["partner", "transport"], optional: 1 },
   "poke list": { positional: [] },
   "poke show": { positional: ["id"] },
-  "poke watch": { positional: [] },
+  "poke watch": { positional: [], switches: ["--monitor"] },
   "poke door": { positional: ["scope"], switches: ["--off"] },
   "poke listen": { positional: ["state"] },
   "poke clock": { positional: ["state"], optional: 1 },
   "poke send": { positional: [], options: ["--to", "--scope", "--door", "--card", "--proof", "--title", "--text", "--ttl", "--lang", "--over"] },
-  "poke hear": { positional: [], options: ["--bind", "--broadcast", "--port", "--seconds"] },
+  "poke hear": { positional: [], options: ["--bind", "--broadcast", "--port", "--seconds"], switches: ["--monitor"] },
   "poke answer": { positional: ["id"], options: ["--text"] },
   "poke pair": { positional: ["id"], options: ["--code", "--name"], switches: ["--no"] },
 };
@@ -424,7 +429,7 @@ function plan(command, positional, options) {
     case "poke show":
       return (runtime) => runtime.pokeShow(first);
     case "poke watch":
-      return (runtime) => pokeWatch(runtime);
+      return (runtime) => pokeWatch(runtime, options.monitor);
     case "poke door":
       return (runtime) => runtime.pokeDoor(first, options.off !== true);
     case "poke listen":
@@ -726,7 +731,7 @@ const SAID = Symbol("said");
  * line for each, so a script can read them as they come. It opens no inbox and publishes no presence, and it binds no
  * reply address, as serve's listener does not either.
  */
-async function pokeWatch(runtime) {
+async function pokeWatch(runtime, monitor) {
   const told = (view) => process.stdout.write(JSON.stringify(view) + "\n");
   for (const view of await runtime.pokes.live()) told(view);
   const stop = new Stop();
@@ -734,7 +739,9 @@ async function pokeWatch(runtime) {
   process.once("SIGINT", interrupted);
   process.once("SIGTERM", interrupted);
   try {
-    await runtime.pokes.run(stop, told);
+    const listening = runtime.pokes.run(stop, told);
+    if (monitor) startMonitor(runtime);
+    await listening;
   } finally {
     process.removeListener("SIGINT", interrupted);
     process.removeListener("SIGTERM", interrupted);
@@ -769,6 +776,7 @@ async function main() {
   // As aamio-python and aamio-php say it.
   else if (command === "version") process.stdout.write(`aamio ${version}\n`);
   else if (command === "addon") return addon(home, options.words, archive, host);
+  else if (command === "status") process.stdout.write(encodeStatus(await readStatus(home)) + "\n");
   else if (command === "serve") {
     // The add-ons enabled in this home, read before the home is taken: one
     // that cannot be used stops the start and says so, a quiet absence would
@@ -797,6 +805,7 @@ async function main() {
     // The pokes for this key are listened for from serve's start, unless aamio poke listen off turned that off: a
     // stream of the board for the places this home reads, which opens no inbox and publishes no presence.
     await runtime.startPokes();
+    if (options.options.monitor) startMonitor(runtime);
     // Presence lives two minutes. Once a read or a send has opened the inbox,
     // it is published again every minute and the inbox renewed before it runs
     // out, so partners keep finding this server. Nothing goes out before that.
@@ -857,6 +866,7 @@ async function main() {
     runtime.log = (line) => process.stderr.write(`${line}\n`);
     let result;
     try {
+      if (command === "poke hear" && options.options.monitor) startMonitor(runtime, true);
       result = await act(runtime);
     } catch (error) {
       if (!answered(error)) throw error;

@@ -37,6 +37,8 @@ import { TRACE_KEEP, TRACE_KEYS, TRACE_READ_FIELDS, TRACE_RECEIVED_FIELDS, TRACE
  * back as it came.
  */
 
+// What an owner started with --monitor writes of itself, for a reader beside it (node-local-status.js).
+export const LOCAL_STATUS_FILE = "local-status.json";
 export const INBOX_TTL = 3600;
 export const PRESENCE_TTL = 120;
 export const PRESENCE_REFRESH = 60;
@@ -669,6 +671,11 @@ export class NodeRuntime {
   static async open({ home, host = process.env.AAMIO_HOST || DEFAULT_BASE, board = process.env.AAMIO_BOARD || DEFAULT_BOARD, verifyum = process.env.AAMIO_VERIFYUM || VERIFYUM_MCP, fetch = globalThis.fetch, clock = () => Date.now() / 1000, archive = null, tags } = {}) {
     const owner = await takeHome(home, { host });
     try {
+      // The writer of a local status found here is gone, since this process holds the home now. It is taken away, so
+      // that a reading never speaks of an owner before this one: stopped stood under an owner started without
+      // --monitor, and a killed owner's numbers read as current under the next (a review of 14 December 2026). Never
+      // before the lock is held. A file that will not go is left, and is never said as trouble.
+      await unlink(join(home, LOCAL_STATUS_FILE)).catch(() => {});
       const runtime = new NodeRuntime({ home, host, board, verifyum, keys: await readKeys(home), owner, fetch, clock, archive });
       await runtime.load();
       // The tags presence publishes, taken as aamio-python and aamio-php take
@@ -1271,6 +1278,9 @@ export class NodeRuntime {
     if (this.closed || this.closing) return;
     // Set before the wait for the listener, so a second close meanwhile does nothing, as it did before there was a wait.
     this.closing = true;
+    // No new sample of the local status from here on. Nothing of it is waited for yet: the listener and the transports
+    // stop first, so a status file another program holds cannot keep them running.
+    this.localMonitor?.halt();
     await this.stopPokes();
     this.closed = true;
     try {
@@ -1280,7 +1290,16 @@ export class NodeRuntime {
       try {
         if (this.transports) await this.transports.stop();
       } finally {
-        await this.owner.release();
+        try {
+          // The owner's last write, with the home still held: stopped is true when it is read, and never written
+          // over a new owner's file.
+          if (this.localMonitor) await this.localMonitor.close();
+        } catch {
+          // The last sample expires. Nothing of the status keeps the home from being let go of.
+        } finally {
+          this.released = true;
+          await this.owner.release();
+        }
       }
     }
   }
@@ -1880,6 +1899,7 @@ export class NodeRuntime {
       return false;
     }
     this.presenceFailed = false;
+    this.presenceOkAt = now;
     this.presenceBackoff = 0;
     return true;
   }
@@ -5914,6 +5934,7 @@ export class NodeRuntime {
 
   /** For serve: the transports bound to partners, started. Whether any run. */
   async startTransports() {
+    this.transportsFailed = false;
     try {
       const service = this.transportService();
       if (service.bound()) {
@@ -5921,6 +5942,8 @@ export class NodeRuntime {
         return true;
       }
     } catch (error) {
+      // For the local status: a service with nothing running is then no measured zero.
+      this.transportsFailed = true;
       this.note("transports", "not_started", `the transports could not be started: ${error.message}. Nothing goes over them in this process, and partners bound to them are not sent to.`);
     }
     return false;

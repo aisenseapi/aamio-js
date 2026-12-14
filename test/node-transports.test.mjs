@@ -23,6 +23,7 @@ import { describe as describeAddons, enable } from "../src/node-addons.js";
 import { Carrier } from "../src/node-carrier.js";
 import { CarryState, mark, profile } from "../src/node-carry-state.js";
 import { initIdentity } from "../src/node-identity.js";
+import { readStatus, startMonitor } from "../src/node-local-status.js";
 import { NodeRuntime } from "../src/node-runtime.js";
 import * as transports from "../src/node-transports.js";
 import { FakeAamio } from "./fake-aamio.mjs";
@@ -772,4 +773,26 @@ test("after the partner lost its state, its receipt of kind 4 ends the message a
   assert.ok(tries <= 2, `tries ${tries}`);
   assert.equal(after.status, "confirmed");
   assert.notEqual(after.mark.split(":")[1], first.mark.split(":")[1]);
+});
+
+test("local status counts one confirmed envelope over loopback LAN without either key or the message", async (t) => {
+  const { a, b } = await homes(t);
+  await b.startTransports();
+  startMonitor(a);
+  await a.localMonitor.writing;
+  assert.equal((await readStatus(a.home)).version, 1);
+  const sent = await a.send("b", { text: "private message over LAN" });
+  assert.equal(sent.status, "confirmed");
+  await a.localMonitor.writing;
+  await a.localMonitor.sample();
+  const row = await readStatus(a.home);
+  assert.equal(row.version, 2);
+  assert.equal(row.sends.lan.confirmed, 1);
+  assert.ok(row.sends.lan.bytes > 0);
+  assert.equal(row.transports.up, 1);
+  assert.equal(row.carry.awaiting_receipt, 0);
+  const raw = readFileSync(join(a.home, "local-status.json"), "utf8");
+  for (const privateField of [a.keys.public, b.keys.public, sent.mark, sent.sha256, "private message"]) {
+    assert.ok(!raw.includes(privateField));
+  }
 });

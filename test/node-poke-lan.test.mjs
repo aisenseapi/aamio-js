@@ -907,3 +907,19 @@ test("a poke heard while the clock is not trusted ends with a new start of the m
   const [trusted] = (await b.pokeHear({ bind: "127.0.0.1" })).pokes;
   assert.ok(!Object.hasOwn(await b.pokes.record(trusted.id), "steady"), "kept by the calendar clock while it is trusted");
 });
+
+test("local status records a LAN request while poke hear uses the discovery add-on on loopback", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "aamio-poke-hear-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const [port] = await freePorts(1);
+  const home = await homeWithBoth(dir, "monitored");
+  const bin = fileURLToPath(new URL("../bin/aamio.js", import.meta.url));
+  const result = await runFile(process.execPath, [bin, "--home", home, "poke", "hear", "--bind", "127.0.0.1", "--seconds", "1", "--monitor"],
+    { windowsHide: true, timeout: 30000, env: { ...process.env, AAMIO_HOST: NOWHERE, AAMIO_BOARD: NOWHERE,
+      AAMIO_DISCOVERY_PORT: String(port), LOCALAPPDATA: join(dir, "state"), XDG_STATE_HOME: join(dir, "state") } });
+  assert.equal(JSON.parse(result.stdout).heard, 0);
+  const snapshot = JSON.parse(readFileSync(join(home, "local-status.json"), "utf8"));
+  assert.equal(snapshot.owner, "stopped");
+  assert.deepEqual(snapshot.listeners, { board: "off", lan: "requested" });
+  assert.equal(snapshot.presence, "off");
+});

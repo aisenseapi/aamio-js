@@ -282,6 +282,8 @@ export class Pokes {
     this.rt = runtime;
     // A listener runs in this process: serve's, or poke watch in the foreground.
     this.running = false;
+    this.boardReady = false;
+    this.retrying = false;
     this.turn = Promise.resolve();
   }
 
@@ -610,15 +612,16 @@ export class Pokes {
   async takePage(data, where, onPoke = null) {
     const answers = isObject(data) ? data.places : null;
     if (!Array.isArray(answers) || answers.length !== where.length || !Number.isInteger(data.next) || data.next < 0) {
+      this.boardReady = false;
       this.rt.note("pokes", "board_failed", "the board's answer to the watch for pokes was not one list for each place with a cursor, so nothing of it was kept");
       return;
     }
+    let whole = true;
     const records = await this.alone(async () => {
       const state = await this.state();
       const now = this.now();
       const own = { key: this.rt.keys.public, hash: this.rt.keys.hash };
       const fresh = [];
-      let whole = true;
       answers.forEach((answer, index) => {
         if (!isObject(answer) || !Array.isArray(answer.posts)) {
           whole = false;
@@ -640,6 +643,8 @@ export class Pokes {
       return fresh.filter((id) => Object.hasOwn(state.pokes, id)).map((id) => state.pokes[id]);
     });
     for (const record of records) this.told(record, onPoke);
+    this.boardReady = whole;
+    if (whole) this.retrying = false;
   }
 
   // ----------------------------------------------------------- listening --
@@ -692,7 +697,10 @@ export class Pokes {
           cursor = body.next;
           await this.setCursor(cursor, true);
           whole = true;
+          this.boardReady = true;
+          this.retrying = false;
         } else if (name === "reset") {
+          this.boardReady = false;
           // The cursor was past every number the board has given out, and what follows is read from 0.
           cursor = 0;
           await this.setCursor(0);
@@ -718,11 +726,14 @@ export class Pokes {
   /** Listen until stop is set: a stream, or a wait where the board has no stream to hold. */
   async run(stop, onPoke = null) {
     this.running = true;
+    this.boardReady = false;
+    this.retrying = false;
     let mode = "stream";
     let tries = 0;
     // Said once it has said it keeps failing, so what told of the trouble also tells of its end.
     let troubled = false;
     const working = () => {
+      this.retrying = false;
       tries = 0;
       if (troubled) {
         troubled = false;
@@ -777,6 +788,7 @@ export class Pokes {
             continue;
           }
           if (status === 429 || status === 503) {
+            this.retrying = true;
             const after = String(headers["retry-after"] ?? "");
             await stop.wait(digits(after) ? Number(after) : status === 429 ? 25 : 5);
             continue;
@@ -794,6 +806,7 @@ export class Pokes {
         // Asked to stop while it was on the network: nothing more is said, since the process may be ending and what
         // it would say is only that it stopped.
         if (stop.stopped) return;
+        this.retrying = true;
         tries += 1;
         if (tries === 3) {
           troubled = true;
@@ -807,6 +820,8 @@ export class Pokes {
       }
     } finally {
       this.running = false;
+      this.boardReady = false;
+      this.retrying = false;
     }
   }
 

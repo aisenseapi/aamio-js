@@ -997,6 +997,12 @@ export class Service {
     // unknown outcome read as tries used without a receipt (the review of 28 November 2026).
     const ended = outcome === "unknown" ? this.running.get(name)?.carrier?.endedBy(key) ?? null : null;
     if (outcome === "waiting") outcome = this.running.get(name)?.carrier?.handedOver(key) ? "handed_over" : "queued";
+    try {
+      // For the local status: counted once as the transport returned it. A later receipt does not change the count.
+      this.runtime.localMonitor?.sent(name, outcome, envelope.length, (now() - began) * 1000);
+    } catch {
+      // An observation never turns a send that is done into an error.
+    }
     return { via: name, profile: route.profile, mark: key, status: outcome, sha256: written.sha256, bytes: envelope.length, sealed: envelope[MAGIC.length] === SEALED,
       waited: Math.floor(until - began), ended };
   }
