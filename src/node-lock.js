@@ -1,10 +1,11 @@
 import { constants, realpathSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { open, readFile, realpath, unlink } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 import { DEFAULT_BASE } from "./aamio.js";
+import { replaceFile } from "./node-replace.js";
 
 /*
  * One live runtime per home, whichever client it is. aamio-python and
@@ -166,7 +167,7 @@ async function writePidFile(home, value) {
     } finally {
       await handle.close();
     }
-    await rename(temporary, path);
+    await replaceFile(temporary, path);
   } catch (error) {
     await unlink(temporary).catch(() => {});
     throw error;

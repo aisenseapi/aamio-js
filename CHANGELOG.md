@@ -4,6 +4,15 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## Unreleased
+
+- `carry.json`, the transport settings under `transports/`, the archive when it is tidied and the home's `lock` are
+  replaced as every other file of the home is: tried again on Windows for up to two seconds while another program holds
+  them. They were renamed with one try, so a scanner, an indexer or a sync client that had `carry.json` open for a moment
+  ended the command that asked with `carry_storage_failed`, and its process took and sent nothing more over any
+  transport until it was started again. No message was lost by it: nothing is answered from what was not kept. Found by
+  the same review, and the same in aamio-python and aamio-php.
+
 ## 0.8.8 - 2026-12-14
 
 - A poke on the local network, with no service between: `poke send --card CARD --proof PROOF --over lan` sends it as one

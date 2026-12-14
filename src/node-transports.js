@@ -30,6 +30,7 @@ import { NO_CURRENT_DIRECTORY } from "./node-addon-process.js";
 import { AddonError, CORE_VERSION, TransportManifest, loaded } from "./node-addons.js";
 import { Carrier } from "./node-carrier.js";
 import { CHALLENGE_WINDOW_DEFAULT, CarryState, LIFETIME_DEFAULT, profile as carryProfile } from "./node-carry-state.js";
+import { replaceFileSync } from "./node-replace.js";
 import { TransportFailed, TransportProcess, environment, hereOf } from "./node-transport-host.js";
 
 export const PROFILE_VERSION = 1;
@@ -187,7 +188,7 @@ export class Config {
       } finally {
         fs.closeSync(fd);
       }
-      fs.renameSync(tmp, file);
+      replaceFileSync(tmp, file);
     } catch (error) {
       throw coded("not_saved", `${file} could not be written (${error.code || error.message}), so it is as it was. Free the disk, or give this user write access to ${this.dir}, and do it again.`);
     }

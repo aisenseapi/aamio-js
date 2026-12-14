@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, readFile, readdir, rename, stat, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { sha256hex } from "./aamio.js";
+import { replaceFile } from "./node-replace.js";
 
 /*
  * What the local runtime keeps of what was said, and for how long. The
@@ -325,7 +326,7 @@ export async function pruneArchive(home, policy, { now = Date.now() / 1000, ever
       } finally {
         await handle.close();
       }
-      await rename(temporary, path);
+      await replaceFile(temporary, path);
     } catch (error) {
       await unlink(temporary).catch(() => {});
       throw error;

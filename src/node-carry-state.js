@@ -28,6 +28,7 @@ import nacl from "tweetnacl";
 import * as carry from "./carry.js";
 import { CarryRefused } from "./carry.js";
 import { sha256 } from "./aamio.js";
+import { replaceFileSync } from "./node-replace.js";
 
 export const WINDOW = 64;
 export const SKEW = 120;
@@ -194,7 +195,7 @@ export class CarryState {
         } finally {
           fs.closeSync(fd);
         }
-        fs.renameSync(tmp, this.path);
+        replaceFileSync(tmp, this.path);
       } catch (error) {
         // What is in memory may now hold what the file does not: nothing more is answered from it.
         this.broken = true;
