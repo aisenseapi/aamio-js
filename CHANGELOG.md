@@ -6,6 +6,12 @@ not what moved in the source.
 
 ## 0.8.9 - 2026-12-14
 
+- On Linux and macOS a home with a link or a missing folder before `..` is no longer placed by the spelling of its path.
+  `status` gives the system the path as it was written, as the other clients do, and an owner refuses a home that the
+  spelling and the system would place in two different folders, with `ambiguous_home`, before it reads a key or touches
+  a file: the owner could take one home and settle the status file of another. An ordinary `..` still works. And one
+  count above 2^63, as a time no clock gives, no longer stops every later write of the status: the send is left out.
+  Found by a check of 14 December 2026.
 - `aamio status` says from another process how the owner of a home is doing, without opening the home: no lock, no key,
   no add-on and no network. The owner writes it down itself when it is started with `--monitor`, which `serve`, `poke
   watch` and `poke hear` take: a private file in the home, `local-status.json`, with whether it listens on the board,

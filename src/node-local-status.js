@@ -152,7 +152,9 @@ export async function readStatus(home, clock = clocks) {
   let bytes;
   for (let attempt = 0; ; attempt++) {
     try {
-      bytes = await readBytes(join(home, FILE));
+      // join() would erase a missing component or a link before ".." on POSIX.
+      const path = process.platform === "win32" || !home ? join(home, FILE) : home + (home.endsWith("/") ? "" : "/") + FILE;
+      bytes = await readBytes(path);
       break;
     } catch (e) {
       if (use.windows() && attempt < 9 && ["EPERM", "EACCES", "EBUSY"].includes(e?.code)) {
@@ -334,10 +336,12 @@ export class LocalMonitor {
   sent(via, outcome, size, ms) {
     if (this.stopped || !OUTCOMES.includes(outcome) || !integer(size) || !Number.isFinite(ms)) return;
     const medium = MEDIA.includes(via) ? via : "other";
-    const row = this.sends[medium] ??= Object.fromEntries(SENDS.map((name) => [name, 0n]));
+    const row = this.sends[medium] ? { ...this.sends[medium] } : Object.fromEntries(SENDS.map((name) => [name, 0n]));
     row[outcome]++;
     row.bytes += BigInt(size);
     if (outcome === "confirmed") row.confirmed_ms += BigInt(roundedMs(ms));
+    // Drop the entire observation if it would invalidate future snapshots.
+    if (Object.values(row).every(sendCount)) this.sends[medium] = row;
   }
 
   async write(values, owner, last = false) {

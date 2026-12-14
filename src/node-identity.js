@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, mkdtemp, open, rename, rmdir, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
@@ -23,6 +23,23 @@ function publicIdentity(keys) {
   return { key: keys.public, hash: keys.hash, hash_prefix: keys.hash.slice(0, 8) };
 }
 
+// A POSIX parent step is evaluated after its predecessor, even when the latter is a symlink.
+// Never silently change an existing owner's identity. Ordinary ../ paths still work, including
+// a new home below an existing parent. Check before resolving names or loading any add-on.
+export function ownerHome(home) {
+  if (process.platform !== "win32" && typeof home === "string") {
+    const parts = home.split("/");
+    const last = parts.lastIndexOf("..");
+    if (last >= 0) {
+      const prefix = parts.slice(0, last + 1).join("/");
+      if (realpathSync.native(prefix) !== realpathSync.native(resolve(prefix))) {
+        throw identityError("ambiguous_home", "A link before .. changes the selected home. Give the intended home without ..");
+      }
+    }
+  }
+  return home;
+}
+
 /** Read only the public identity of a local Aamio home. No runtime or owner lock is opened. */
 export async function readIdentity(home) {
   return publicIdentity(await readKeys(home));
@@ -32,7 +49,7 @@ export async function readIdentity(home) {
 export async function readKeys(home) {
   if (typeof home !== "string" || !home) throw missingHome();
   try {
-    await lstat(home);
+    await lstat(ownerHome(home));
   } catch (error) {
     if (error.code === "ENOENT") throw missingHome();
     throw badKey();
@@ -127,7 +144,7 @@ async function discardStage(folder) {
 /** Initialize an absent home, or read its existing identity. No other runtime state is written. */
 export async function initIdentity(home) {
   if (typeof home !== "string" || !home) throw missingHome();
-  const destination = resolve(home);
+  const destination = resolve(ownerHome(home));
   try {
     return await readIdentity(destination);
   } catch (error) {

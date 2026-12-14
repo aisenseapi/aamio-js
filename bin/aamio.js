@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { GateStop } from "../src/aamio.js";
-import { initIdentity, readIdentity } from "../src/node-identity.js";
+import { initIdentity, ownerHome, readIdentity } from "../src/node-identity.js";
 import { RUNTIME_TOOL_NAMES, serveMcp } from "../src/node-mcp.js";
 import { AddonError, describe, disable, enable, enabledButMissing, installWords, loaded } from "../src/node-addons.js";
 import { parseCommand, probe, runCommand, usageOf } from "../src/node-addon-process.js";
@@ -253,7 +253,7 @@ function parse(argv) {
   }
   if (args.length === 1 && args[0] === "--version") return { command: "version" };
   // An add-on's commands are its manifest's to say, so the words after addon are read later, against it.
-  if (args[0] === "addon") return { command: "addon", home: resolve(home ?? (process.env.AAMIO_HOME || join(homedir(), ".aamio"))), host, words: args.slice(1), archive };
+  if (args[0] === "addon") return { command: "addon", home: resolve(ownerHome(home ?? (process.env.AAMIO_HOME || join(homedir(), ".aamio")))), host, words: args.slice(1), archive };
   let command = GROUPS.includes(args[0]) ? `${args[0]} ${args[1] ?? ""}`.trim() : args[0];
   if (SUBGROUPS.includes(command)) command = `${command} ${args[2] ?? ""}`.trim();
   const spec = SPEC[command];
@@ -291,7 +291,9 @@ function parse(argv) {
     const named = spec.positional.map((p, i) => (i < fewest ? p.toUpperCase() : `[${p.toUpperCase()}]`)).join(" ");
     throw new Error(`${command} takes ${spec.positional.length ? named : "no arguments"}. Run aamio --help for usage.`);
   }
-  return { command, home: resolve(home ?? (process.env.AAMIO_HOME || join(homedir(), ".aamio"))), host, positional, options, archive };
+  const selected = home ?? (process.env.AAMIO_HOME || join(homedir(), ".aamio"));
+  // Keep a POSIX parent step intact until the reader asks the filesystem.
+  return { command, home: command === "status" && process.platform !== "win32" ? selected : resolve(ownerHome(selected)), host, positional, options, archive };
 }
 
 function whole(value, name, low, high = null) {

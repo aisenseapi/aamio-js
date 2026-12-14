@@ -66,6 +66,30 @@ for (const vector of vectors.writer) {
   });
 }
 
+test("a send above the 63-bit limit cannot poison later samples or mutate the last good counters", async () => {
+  const writes = [];
+  let elapsed = 0;
+  const monitor = new LocalMonitor({}, {
+    clock: () => ({ wall_s: 1800000000 + elapsed, steady_s: 87000 + elapsed }),
+    sample: () => vectors.writer[0].observations,
+    save: async (text) => { writes.push(JSON.parse(text)); },
+  });
+  monitor.sent("lan", "confirmed", 1, 2 ** 63);
+  await monitor.sample();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].sends, undefined);
+  monitor.sent("lan", "confirmed", 4, 3);
+  await monitor.sample();
+  monitor.sent("lan", "confirmed", 100, 2 ** 63);
+  elapsed += 41;
+  await monitor.sample();
+  await monitor.close();
+  assert.deepEqual(writes.map((r) => r.owner), ["running", "running", "running", "stopped"]);
+  for (const row of writes.slice(1)) {
+    assert.deepEqual(row.sends.lan, { confirmed: 1, handed_over: 0, queued: 0, unknown: 0, bytes: 4, confirmed_ms: 3 });
+  }
+});
+
 test("a failed observation or replacement does not stop sampling. One shutdown waits for the active write", async () => {
   const writes = [];
   let attempts = 0, samples = 0, resume;
@@ -298,6 +322,52 @@ test("what is not there is no_snapshot, and a directory at the name is unreadabl
   // The reader made nothing and took nothing away.
   assert.deepEqual((await readdir(dir)).sort(), ["a-file", "empty", "folder"]);
   assert.deepEqual(await readdir(join(dir, "empty")), []);
+});
+
+test("a POSIX home is walked before a parent step, also from the CLI", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await folder(t);
+  const home = join(dir, "home");
+  const other = join(dir, "other");
+  await mkdir(home);
+  await mkdir(join(other, "subdir"), { recursive: true });
+  await symlink(join(other, "subdir"), join(home, "alias"));
+  const row = JSON.parse(vectors.reader.find((v) => v.id === "v1_stop").input_utf8);
+  const expected = (sequence) => ({ state: "stopped", generation: row.generation, observed_at: row.observed_at, sequence });
+  await writeFile(file(home), JSON.stringify({ ...row, sequence: 5 }));
+  await writeFile(file(other), JSON.stringify({ ...row, sequence: 101 }));
+  for (const [literal, want] of [
+    [home, expected(5)], [home + "/missing/..", noSnapshot], [file(home) + "/..", noSnapshot], [home + "/alias/..", expected(101)],
+  ]) {
+    assert.deepEqual(await readStatus(literal), want, literal);
+    assert.deepEqual(JSON.parse(execFileSync(process.execPath, [bin, "--home", literal, "status"], { encoding: "utf8" })), want, literal);
+  }
+  assert.equal(existsSync(join(home, "missing")), false);
+});
+
+test("an ambiguous POSIX home cannot acquire an owner in a different folder", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await folder(t);
+  const home = join(dir, "home");
+  const other = join(dir, "other");
+  await initIdentity(home);
+  await initIdentity(other);
+  await mkdir(join(other, "subdir"));
+  await symlink(join(other, "subdir"), join(home, "alias"));
+  await writeFile(file(home), "first");
+  await writeFile(file(other), "second");
+  for (const literal of [home + "/missing/..", file(home) + "/..", home + "/alias/.."]) {
+    const result = spawnSync(process.execPath, [bin, "--home", literal, "whoami"], { encoding: "utf8" });
+    assert.equal(result.status, 2, literal);
+    await assert.rejects(NodeRuntime.open({ home: literal }), { code: /^(ENOENT|ENOTDIR|ambiguous_home)$/ });
+    assert.equal(await readFile(file(home), "utf8"), "first");
+    assert.equal(await readFile(file(other), "utf8"), "second");
+  }
+  const owner = await NodeRuntime.open({ home: other + "/subdir/.." });
+  try {
+    assert.equal(existsSync(file(other)), false);
+    assert.equal(await readFile(file(home), "utf8"), "first");
+  } finally {
+    await owner.close();
+  }
 });
 
 test("what is a link at the name is not opened, and a link on the way to the name is followed", async (t) => {

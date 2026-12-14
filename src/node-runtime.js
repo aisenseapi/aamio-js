@@ -7,7 +7,7 @@ import { Aamio, AamioError, BOARD_POST_MARGIN, BOARD_TTL, DEFAULT_BASE, DEFAULT_
 import { CarryRefused } from "./carry.js";
 import { DEFAULT_POLICY, appendRecord, archiveName, archiveNames, archiveStatus, archivedRecords, isSafeLabel, pruneArchive, readPolicy } from "./node-archive.js";
 import * as cards from "./node-cards.js";
-import { readKeys } from "./node-identity.js";
+import { ownerHome, readKeys } from "./node-identity.js";
 import { Service as TransportService, bind as transportBind, timing as transportTiming } from "./node-transports.js";
 import { takeHome } from "./node-lock.js";
 import { DEFAULT_TEXT, DEFAULT_TITLE, PREFIX as CONTACT_PREFIX, actionKey as contactActionKey, fingerprint as contactFingerprint, replyAddress as contactReplyAddress, textDigest as contactTextDigest } from "./node-contact.js";
@@ -669,7 +669,7 @@ export function tagsFrom(text) {
 export class NodeRuntime {
   /** Takes the home, reads its key and its files. Close it to let go. */
   static async open({ home, host = process.env.AAMIO_HOST || DEFAULT_BASE, board = process.env.AAMIO_BOARD || DEFAULT_BOARD, verifyum = process.env.AAMIO_VERIFYUM || VERIFYUM_MCP, fetch = globalThis.fetch, clock = () => Date.now() / 1000, archive = null, tags } = {}) {
-    const owner = await takeHome(home, { host });
+    const owner = await takeHome(ownerHome(home), { host });
     try {
       // The writer of a local status found here is gone, since this process holds the home now. It is taken away, so
       // that a reading never speaks of an owner before this one: stopped stood under an owner started without
