@@ -499,12 +499,35 @@ export class CarryState {
   #opened(pk, pair, entry, profileIn, t) {
     this.#room(pk);
     entry.used = true;
+    this.#closeOldest(pk, t);
     // The lifetime goes with the session: a profile changed later can shorten it, never lengthen it (A6.6.4).
     const record = { challenged: true, nonce: toHex(entry.nonce), highest: 0, closed: false, deadline: null, opened: t, closed_at: null, lifetime: profileIn.lifetime };
     this.durable.incoming[pair] = record;
     this.#save();
     this.anchors.set(pair, entry.t0);
     return record;
+  }
+
+  /**
+   * Room for one more open session from this partner: its oldest open ones are closed, so at most MAX_OPEN_PER_PARTNER
+   * are open (A10).
+   *
+   * No runtime writes a close (A6.7), and the session of an aamio send that has ended cannot be used again, since its
+   * sender lost the anchor with the process. Refused instead, the seventeenth left a receiver that ran on deaf to that
+   * partner until it started again (the field test of 15 December 2026). A session counts while it has its anchor in
+   * this process, as before; the oldest anchor goes first.
+   */
+  #closeOldest(pk, t) {
+    const prefix = toHex(pk) + ":";
+    const incoming = this.durable.incoming;
+    const open = Object.entries(incoming)
+      .filter(([key, record]) => key.startsWith(prefix) && record.challenged && !record.closed && this.anchors.has(key))
+      .map(([key]) => [this.anchors.get(key), key])
+      .sort((x, y) => x[0] - y[0] || (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0));
+    for (const [, key] of open.slice(0, Math.max(0, open.length - MAX_OPEN_PER_PARTNER + 1))) {
+      incoming[key].closed = true;
+      incoming[key].closed_at = t;
+    }
   }
 
   /**
@@ -618,8 +641,7 @@ export class CarryState {
       const asks = minute(this.asksSeen.get(toHex(pk)) ?? [], mono);
       this.asksSeen.set(toHex(pk), asks);
       if (asks.length >= ASKS_PER_MINUTE) throw new CarryRefused("carry_rate_limited", `${ASKS_PER_MINUTE} asks a minute from one partner`);
-      const open = Object.entries(incoming).filter(([key, record]) => key.startsWith(prefix) && record.challenged && !record.closed && this.anchors.has(key)).length;
-      if (open >= MAX_OPEN_PER_PARTNER) throw new CarryRefused("carry_session_limit");
+      // The open sessions are counted where a session opens, not here (#opened, A10).
       if (this.durable.challenges >= SAFE) throw new CarryRefused("carry_storage_full", "the count of challenges given is spent at 2^53 - 1, so no new one can be given");
       this.#room(pk);
       this.durable.challenges += 1;

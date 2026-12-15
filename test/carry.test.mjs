@@ -365,6 +365,58 @@ test("finding 7: sixty messages a minute from one partner, copies too, 256 KiB, 
   assert.equal(atB.deliver(ask, [A.publicRaw], challenged, 61, T)[0], "accepted");
 });
 
+const pairKey = (pk, session) => Buffer.from(pk).toString("hex") + ":" + Buffer.from(session).toString("hex");
+
+test("the field test of 15 December 2026: a seventeenth session from one partner closes its oldest instead of being refused", () => inRoot("oldest", (root) => {
+  // No runtime writes a close, so every aamio send left its session open at the receiver, and a receiver that ran on
+  // refused the seventeenth from the same partner with carry_session_limit until it started again.
+  const file = join(root, "b.json");
+  const atA = new CarryState(A);
+  const atB = new CarryState(B, file);
+  // Seven seconds apart, so the limit of ten asks a minute is never met.
+  const sessions = Array.from({ length: 18 }, (_, n) => opened(atA, atB, challenged, 7 * n));
+  const incoming = atB.durable.incoming;
+  const stillOpen = Object.entries(incoming).filter(([, record]) => record.challenged && !record.closed).map(([key]) => key).sort();
+  assert.deepEqual(stillOpen, sessions.slice(2).map((session) => pairKey(A.publicRaw, session)).sort());
+  for (const n of [0, 1]) {
+    const record = incoming[pairKey(A.publicRaw, sessions[n])];
+    assert.deepEqual([record.closed, record.closed_at], [true, T], "closed as the 17th and 18th opened");
+  }
+  assert.throws(() => atB.deliver(atA.send(B.publicRaw, sessions[0], text("late"), challenged), [A.publicRaw], challenged, 130, T),
+    (error) => error.code === "carry_session_closed");
+  const [result, receipt] = atB.deliver(atA.send(B.publicRaw, sessions[2], text("still"), challenged), [A.publicRaw], challenged, 130, T);
+  assert.deepEqual([result, receipt !== null], ["accepted", true], "the oldest still open takes messages");
+  assert.equal(new CarryState(B, file).durable.incoming[pairKey(A.publicRaw, sessions[1])].closed, true, "a close is kept");
+}));
+
+test("the open sessions of one partner leave another partner alone", () => {
+  const C = keys("C");
+  const atA = new CarryState(A);
+  const atC = new CarryState(C);
+  const atB = new CarryState(B);
+  const [theirs, ask] = atC.ask(B.publicRaw, challenged, 0);
+  const [, challenge] = atB.deliver(ask, [C.publicRaw], challenged, 0, T);
+  const [, opening] = atC.deliver(challenge, [B.publicRaw], challenged, 0, T);
+  assert.equal(atB.deliver(opening, [C.publicRaw], challenged, 0, T)[0], "accepted");
+  for (let n = 0; n < 17; n += 1) opened(atA, atB, challenged, 7 * (n + 1));
+  const incoming = atB.durable.incoming;
+  assert.equal(incoming[pairKey(C.publicRaw, theirs)].closed, false);
+  const prefix = Buffer.from(A.publicRaw).toString("hex");
+  assert.equal(Object.entries(incoming).filter(([key, record]) => key.startsWith(prefix) && !record.closed).length, 16);
+});
+
+test("after a restart the open sessions are counted again from none, as before the fix of 15 December 2026", () => inRoot("restart-count", (root) => {
+  // A session has no anchor after a restart and is expired (A6.8), so it counts no more. This was so before the fix too,
+  // and is guarded here so that it stays so.
+  const file = join(root, "b.json");
+  const atA = new CarryState(A);
+  const first = new CarryState(B, file);
+  const before = Array.from({ length: 16 }, (_, n) => opened(atA, first, challenged, 7 * n));
+  const again = new CarryState(B, file);
+  const after = Array.from({ length: 16 }, (_, n) => opened(atA, again, challenged, 7 * n));
+  assert.equal([...before, ...after].some((session) => again.durable.incoming[pairKey(A.publicRaw, session)].closed), false);
+}));
+
 test("finding 8: only challenges that wait inside their window count, and a spent one keeps its code while remembered", () => {
   let atA = new CarryState(A);
   let atB = new CarryState(B);
