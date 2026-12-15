@@ -60,8 +60,8 @@ export const VALID_FOR_MAX = 86400;
 // The clocks of two machines in a room may differ: a card is turned down this long after its time.
 export const SKEW = 120;
 export const ENGINES = ["aisense", "local"];
-// listen --engine live is the Python edition's in 0.8.0.
-export const LIVE_ELSEWHERE = "Listening as the sound arrives, engine live, is in the Python edition of aamio-earshot 0.8.0 only. Here use engine local, which reads the recording on this machine and sends nothing, or run listen in the Python edition.";
+// listen --engine live is the Python edition's.
+export const LIVE_ELSEWHERE = "Listening as the sound arrives, engine live, is only in the Python edition of aamio-earshot. Here use engine local, which reads the recording on this machine and sends nothing, or run listen in the Python edition.";
 
 export const HEARD = "Heard from the air: anyone within earshot, or a speaker playing a recording, can put a card there. " +
   "The address lets you post into a scope, and whoever holds the scope's key reads the post, so keep anything private out of it.";
@@ -126,8 +126,8 @@ function by(kind, line, tool) {
 }
 
 // Choosing a sound, --method, is the Python edition's in 0.8.0 for all but fsk.
-export const METHODS = ["fsk", "chirp", "afsk", "ook"];
-export const METHODS_ELSEWHERE = "The methods chirp, afsk and ook are in the Python edition of aamio-earshot 0.8.0 only. Here use fsk, the default, or run this in the Python edition.";
+export const METHODS = ["fsk", "chirp", "afsk", "ook", "hop"];
+export const METHODS_ELSEWHERE = "The methods chirp, afsk, ook and hop are only in the Python edition of aamio-earshot. Here use fsk, the default, or run this in the Python edition.";
 
 function methodOf(value) {
   if (!given(value) || value === "fsk") return "fsk";

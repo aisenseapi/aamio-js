@@ -6,6 +6,13 @@ aisenseapi/aamio-earshot, whose changelogs say what each version changed.
 Dates are the day the version was committed. Every entry says what changed for
 somebody using it.
 
+## 0.9.0 - 2026-12-15
+
+- The manifest is the same as the Python edition's, which in 0.9.0 has the method hop: a card and its proof in
+  tones that hop between three sets, so the echo of a room does not stop them. This edition refuses hop by name, with
+  `method_python_only`, as it refuses chirp, afsk and ook, before anything plays, records or is sent. The refusals
+  no longer name a version.
+
 ## 0.8.0 - 2026-12-15
 
 - Listening as the sound arrives, `listen --engine live` (`engine: live` over MCP), is in the Python edition of 0.8.0.
