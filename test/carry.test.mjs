@@ -417,6 +417,25 @@ test("after a restart the open sessions are counted again from none, as before t
   assert.equal([...before, ...after].some((session) => again.durable.incoming[pairKey(A.publicRaw, session)].closed), false);
 }));
 
+test("a write that fails as the oldest session is closed keeps both sessions as they were, after the state is read again", () => inRoot("oldest-fails", (root) => {
+  // The close of the oldest and the new session are written together or not at all.
+  const file = join(root, "b.json");
+  const atA = new CarryState(A);
+  const atB = new CarryState(B, file);
+  const sessions = Array.from({ length: 16 }, (_, n) => opened(atA, atB, challenged, 7 * n));
+  const [session, ask] = atA.ask(B.publicRaw, challenged, 112);
+  const [, challenge] = atB.deliver(ask, [A.publicRaw], challenged, 112, T);
+  const [, opening] = atA.deliver(challenge, [B.publicRaw], challenged, 112, T);
+  mkdirSync(file + ".tmp");
+  assert.throws(() => atB.deliver(opening, [A.publicRaw], challenged, 112, T), (error) => error.code === "carry_storage_failed");
+  assert.throws(() => atB.deliver(atA.send(B.publicRaw, sessions[0], text("late"), challenged), [A.publicRaw], challenged, 113, T),
+    (error) => error.code === "carry_storage_failed");
+  rmdirSync(file + ".tmp");
+  const incoming = new CarryState(B, file).durable.incoming;
+  assert.equal(incoming[pairKey(A.publicRaw, sessions[0])].closed, false);
+  assert.equal(Object.hasOwn(incoming, pairKey(A.publicRaw, session)), false);
+}));
+
 test("finding 8: only challenges that wait inside their window count, and a spent one keeps its code while remembered", () => {
   let atA = new CarryState(A);
   let atB = new CarryState(B);
