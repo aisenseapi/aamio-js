@@ -6,6 +6,12 @@ aisenseapi/aamio-earshot, whose changelogs say what each version changed.
 Dates are the day the version was committed. Every entry says what changed for
 somebody using it.
 
+## 0.8.0 - 2026-12-15
+
+- Listening as the sound arrives, `listen --engine live` (`engine: live` over MCP), is in the Python edition of 0.8.0.
+  The manifest is the same in every edition, so this one hears the word too: it refuses it with `live_python_only`,
+  says where live listening is, and never opens the microphone for it. Everything else is as in 0.7.0.
+
 ## 0.7.0 - 2026-12-14
 
 - **Knocking on a signed card:** a signed card heard gives the card and its proof as text, in `signed`, and says in

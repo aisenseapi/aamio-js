@@ -60,6 +60,8 @@ export const VALID_FOR_MAX = 86400;
 // The clocks of two machines in a room may differ: a card is turned down this long after its time.
 export const SKEW = 120;
 export const ENGINES = ["aisense", "local"];
+// listen --engine live is the Python edition's in 0.8.0.
+export const LIVE_ELSEWHERE = "Listening as the sound arrives, engine live, is in the Python edition of aamio-earshot 0.8.0 only. Here use engine local, which reads the recording on this machine and sends nothing, or run listen in the Python edition.";
 
 export const HEARD = "Heard from the air: anyone within earshot, or a speaker playing a recording, can put a card there. " +
   "The address lets you post into a scope, and whoever holds the scope's key reads the post, so keep anything private out of it.";
@@ -790,6 +792,9 @@ export async function listen(args, kind, decode, record, clock, media = null, co
   try {
     seconds = whole(args.seconds, SECONDS_MIN, SECONDS_MAX, SECONDS_DEFAULT, "seconds");
     mode = modeOf(args.mode, service.DECODE_MODES, "auto");
+    // The manifest is the same in every edition, so live is a word this one hears too: it says where live is, and
+    // never opens the microphone for it.
+    if (args.engine === "live") throw new card.Refused("live_python_only", LIVE_ELSEWHERE);
     engine = engineOf(args.engine);
   } catch (error) {
     if (!(error instanceof card.Refused)) throw error;

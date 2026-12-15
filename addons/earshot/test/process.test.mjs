@@ -295,6 +295,19 @@ test("the local engine turns down a file it does not read, and an engine that is
   }
 });
 
+test("listening as the sound arrives is the Python edition's: live is refused by name, and the microphone stays shut", async () => {
+  for (const [kind, name] of [["tool", "aamio_addon_earshot_listen"], ["command", "listen"]]) {
+    const w = world();
+    const said = await run(request(kind, name, { engine: "live", seconds: 40 }), w);
+    assert.deepEqual([said.exit_code, said.result.status, said.result.reason, w.recorded, w.decoded], [2, "invalid", "live_python_only", [], []], kind);
+    assert.match(said.result.fix, /Python edition of aamio-earshot 0\.8\.0/);
+  }
+  // decode and broadcast have no live engine in any edition, so there it is the plain refusal.
+  const w = world();
+  const said = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, engine: "live" }), w);
+  assert.deepEqual([said.result.reason, w.encoded, w.played], ["invalid_engine", [], []]);
+});
+
 test("a file that cannot be written whole is not left behind", async (t) => {
   const place = await folder(t);
   // A disk that takes 400 bytes and then no more.
