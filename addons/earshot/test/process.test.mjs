@@ -803,4 +803,14 @@ test("the methods chirp, afsk and ook are the Python edition's: refused by name 
   assert.deepEqual([odd.result.reason, w.encoded, w.played], ["invalid_method", [], []], "a method no edition has");
   const plain = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method: "fsk", engine: "local" }), world());
   assert.equal(plain.result.status, "played", "fsk, the default, works here as before");
+  const w2 = world();
+  const empty = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method: "", engine: "local" }), w2);
+  const fsk = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method: "fsk", engine: "local" }), world());
+  assert.deepEqual([empty.result.status, empty.result.method, empty.result.duration_seconds], ["played", undefined, fsk.result.duration_seconds],
+    "an empty method is fsk, as an empty mode or engine is their default, as in the Python edition");
+  for (const method of ["FSK", " "]) {
+    const w3 = world();
+    const other = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method }), w3);
+    assert.deepEqual([other.result.reason, w3.encoded, w3.played], ["invalid_method", [], []], JSON.stringify(method));
+  }
 });
