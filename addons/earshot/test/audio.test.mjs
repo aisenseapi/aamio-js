@@ -4,9 +4,9 @@
 // addons/earshot/tests/process.inc.php.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import * as audio from "../src/audio.js";
 
 const caught = async (act) => {
@@ -90,7 +90,10 @@ test("a program is found on PATH by its full path, and a batch file is not one",
   const place = await mkdtemp(join(tmpdir(), "aamio-earshot-test-"));
   t.after(() => rm(place, { recursive: true, force: true }));
   const node = basename(process.execPath);
-  assert.equal(audio.which(node.replace(/\.exe$/i, ""), { env: { PATH: [place, dirname(process.execPath)].join(process.platform === "win32" ? ";" : ":") } }), process.execPath);
+  const exe = audio.which(node.replace(/\.exe$/i, ""), { env: { PATH: [place, dirname(process.execPath)].join(process.platform === "win32" ? ";" : ":") } });
+  assert.ok(exe && isAbsolute(exe));
+  // Windows may preserve the launch spelling (node.EXE) in process.execPath.
+  assert.equal(await realpath(exe), await realpath(process.execPath));
   assert.equal(audio.which("surely-no-such-program-here"), null);
   assert.equal(audio.which("anything", { env: {} }), null);
   // As Windows names programs, whatever system this runs on.
