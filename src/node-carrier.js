@@ -450,8 +450,12 @@ export class Carrier {
   async pump(timeoutMs = 50) {
     for (const event of await this.process.poll(timeoutMs)) {
       if (event[0] === "received") this.#received(event[1], event[2]);
-      else if (event[0] === "status") this.log(`transport ${this.process.name}: ${event[1]} ${event[2]}`);
-      else if (event[0] === "here") this.onHere(event[1]);
+      else if (event[0] === "status") {
+        // A raw up event is not the service's ready notification.
+        const state = event[1] === "up" ? "reported up" : event[1];
+        const reason = event[2] == null ? "" : " " + event[2];
+        this.log(`transport ${this.process.name}: ${state}${reason}`);
+      } else if (event[0] === "here") this.onHere(event[1]);
     }
     this.#sayUnverified();
     this.#resend();

@@ -16,7 +16,7 @@
 // Only the process that owns the home runs a transport (B2): aamio serve for as long as it serves, and a send or a
 // read that waits, on the command line, for as long as it runs. The service starts every transport that is enabled and
 // bound to a partner, in a working folder of its own outside the home, pumps the carriers in one loop of its own,
-// starts a transport again after a stop after 1, 5 and 30 seconds, leaves it down after three stops in ten minutes,
+// retries reported outages with bounded delays, leaves a transport down after three crashes in ten minutes,
 // stops one that no partner is bound to any more, and stops them all with the owner. One loop pumps, so a send or a
 // read waits for what it needs to see and never pumps itself.
 
@@ -37,6 +37,7 @@ export const PROFILE_VERSION = 1;
 export const DEFAULT_PROFILE = "sealed";
 export const CRASH_WINDOW = 600;
 export const CRASHES_MOST = 3;
+const RETRY_DOWN_AFTER = [1, 5, 30, 60, 120];
 // How long a start of a moment waits for a transport's first ready, to learn where it is reached (B2).
 export const LEARN_SECONDS = 10;
 // How much of what a transport said of its medium, as status down, transport here passes on: its own words, kept short.
@@ -356,7 +357,7 @@ export class Service {
     this.runtime = runtime;
     this.config = new Config(runtime.home);
     this.state = null;
-    this.running = new Map();   // transport name -> { manifest, process, carrier, crashes, next, down }
+    this.running = new Map();   // transport name -> one entry with separate outage and crash histories
     this.loop = null;
     // True from the moment stop begins, and for good: nothing is added or started after it, also by a start that
     // began before it. The service stops once, with its owner.
@@ -505,7 +506,7 @@ export class Service {
     for (const name of names) {
       // Looked at again now that the manifests are read: a send and the service's own loop may both be adding.
       if (this.running.has(name)) continue;
-      const entry = { manifest: manifests.get(name) ?? null, process: null, carrier: null, crashes: [], next: 0, down: null, starting: false };
+      const entry = { manifest: manifests.get(name) ?? null, process: null, carrier: null, crashes: [], outage: null, next: 0, down: null, starting: false };
       if (!entry.manifest) {
         entry.down = `${name} is bound to a partner and is not an enabled transport here: aamio addon enable ${name}`;
         this.runtime.log?.(`transport ${name}: ${entry.down}`);
@@ -816,7 +817,7 @@ export class Service {
             heard: (pk, address) => this.#heard(name, pk, address), nameOf: (pk) => this.#nameOf(pk), onHere: (here) => this.#here(name, medium, here, version),
             attention: this.attentionFor(name) });
         entry.process = transport;
-        this.runtime.log?.(`transport ${name}: up`);
+        entry.reportedUp = false;
         this.checkWindows(name, entry.carrier);
       } catch (error) {
         await transport.stop();
@@ -839,6 +840,15 @@ export class Service {
     entry.process = null;
     entry.carrier = null;
     const at = now();
+    if (error.reportedDown === true) {
+      // Never spend or clear the crash budget on a down report. Forget the delay after a quiet window.
+      const step = entry.outage && at - entry.outage.at < CRASH_WINDOW ? entry.outage.step : 0;
+      const after = RETRY_DOWN_AFTER[step];
+      entry.outage = { at, step: Math.min(step + 1, RETRY_DOWN_AFTER.length - 1) };
+      entry.next = at + after;
+      this.runtime.log?.(`transport ${name}: down: ${error.message}, retry in ${after} seconds`);
+      return;
+    }
     entry.crashes = [...entry.crashes.filter((when) => at - when < CRASH_WINDOW), at];
     if (entry.crashes.length >= CRASHES_MOST) {
       entry.down = `it stopped ${CRASHES_MOST} times in ${CRASH_WINDOW / 60} minutes, last: ${error.message}. It stays down until aamio starts again`;
@@ -861,6 +871,12 @@ export class Service {
       if (!entry.carrier) continue;
       try {
         await entry.carrier.pump(timeoutMs);
+        // A describe alone, or an up without a fresh ready, is no evidence the transport is usable.
+        const child = entry.process;
+        if (!entry.reportedUp && child?.readied && child.downSince === null && !child.afterDown) {
+          entry.reportedUp = true;
+          this.runtime.log?.(`transport ${name}: up`);
+        }
       } catch (error) {
         if (!(error instanceof TransportFailed)) throw error;
         await this.#crashed(name, entry, error);
@@ -916,7 +932,18 @@ export class Service {
   }
 
   status() {
-    return Object.fromEntries([...this.running].map(([name, entry]) => [name, entry.carrier ? "up" : `down: ${entry.down ?? "waiting to start again"}`]));
+    const at = now();
+    return Object.fromEntries([...this.running].map(([name, entry]) => {
+      if (entry.down !== null) return [name, `down: ${entry.down}`];
+      if (!entry.carrier) {
+        if (entry.next > 0) return [name, `down: retry in ${Math.max(0, Math.ceil(entry.next - at))} seconds`];
+        return [name, "down: waiting to start again"];
+      }
+      const child = entry.process;
+      if (child && child.downSince !== null) return [name, "down: reported by transport"];
+      if (child?.afterDown) return [name, "down: waiting for ready after reconnect"];
+      return [name, child?.readied ? "up" : "down: waiting for first ready"];
+    }));
   }
 
   /** The carrier of a transport now, or null while it waits to start again; transport_down when it will not run here. */

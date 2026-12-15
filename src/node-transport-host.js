@@ -70,6 +70,11 @@ export class TransportFailed extends Error {
   }
 }
 
+/** B2: a live transport reported an outage lasting a full minute. An exit can have the same code. */
+class ReportedDown extends TransportFailed {
+  reportedDown = true;
+}
+
 /** Contract 2's short list of variables, AAMIO_ADDON=3 and what the manifest declares; never the home's whereabouts. */
 export function environment(declared, base = process.env) {
   const env = {};
@@ -298,9 +303,14 @@ export class TransportProcess {
       }
     }
     if (this.timeoutsInARow >= HANG_TIMEOUTS) this.#fail(new TransportFailed("transport_hung", `${this.timeoutsInARow} frames in a row reached their deadline without an answer`));
-    if (this.waitingForRoomSince !== null && now - this.waitingForRoomSince >= HANG_ROOM_SECONDS) this.#fail(new TransportFailed("transport_hung", "frames waited 60 seconds for room no ready gave"));
-    // Also with nothing to send: a transport that cannot hear is started again (B2), not waited on for good.
-    if (this.downSince !== null && now - this.downSince >= HANG_ROOM_SECONDS) this.#fail(new TransportFailed("transport_down", "the transport has said down for 60 seconds"));
+    const reported = this.downSince !== null && now - this.downSince >= HANG_ROOM_SECONDS;
+    if (this.waitingForRoomSince !== null && now - this.waitingForRoomSince >= HANG_ROOM_SECONDS) {
+      // Keep the room error code. Waiting because of a reported outage is distinct from an earlier silent stall.
+      const Failure = reported && this.downSince <= this.waitingForRoomSince ? ReportedDown : TransportFailed;
+      this.#fail(new Failure("transport_hung", "frames waited 60 seconds for room no ready gave"));
+    }
+    // Also with nothing to send: a transport that cannot hear is started again (B2).
+    if (reported) this.#fail(new ReportedDown("transport_down", "the transport has said down for 60 seconds"));
   }
 
   /** The owner has frames that wait for room, or has none: B3.2 counts the sixty seconds from the first moment. */
