@@ -29,7 +29,7 @@ import { CarryRefused, MAGIC, MAX_CONTENT, SEALED } from "./carry.js";
 import { NO_CURRENT_DIRECTORY } from "./node-addon-process.js";
 import { AddonError, CORE_VERSION, TransportManifest, loaded } from "./node-addons.js";
 import { Carrier } from "./node-carrier.js";
-import { CHALLENGE_WINDOW_DEFAULT, CarryState, LIFETIME_DEFAULT, profile as carryProfile } from "./node-carry-state.js";
+import { ASKS_PER_MINUTE, CHALLENGE_WINDOW_DEFAULT, CarryState, LIFETIME_DEFAULT, profile as carryProfile } from "./node-carry-state.js";
 import { replaceFileSync } from "./node-replace.js";
 import { TransportFailed, TransportProcess, environment, hereOf } from "./node-transport-host.js";
 
@@ -973,7 +973,9 @@ export class Service {
     };
     if (!(await this.wait(opened, until))) {
       const hint = stretch ? "" : this.notSentHint(name, pk, content, until - began);
-      throw coded("carry_not_sent", `the partner did not answer on ${name} within ${Math.floor(until - began)} seconds, so nothing was sent.${hint} Its aamio has to be `
+      throw coded("carry_not_sent", `no session opened on ${name} within ${Math.floor(until - began)} seconds, so nothing was sent.${hint}`
+        + ` If you started many sessions, the receiver may have reached its limit of ${ASKS_PER_MINUTE} session requests`
+        + ` per minute from one partner. Wait a minute before starting more sessions. Its aamio has to be `
         + `within reach of ${name} and running, as aamio serve or aamio read --wait, with this key bound to ${name}${this.#transportSaid(name, began)}`);
     }
     const carrier = this.#carrierOf(name);

@@ -525,6 +525,7 @@ test("a send that found nobody says what the transport said, and no network", as
   await transports.bind(a, "b", "lan");
   const failed = await failure(a.transportService().send(b.keys.publicRaw, bytes("hei"), 4));
   assert.equal(failed?.code, "carry_not_sent", failed?.message);
+  assert.match(failed.message, /no session opened on lan.*may have reached its limit of 10 session requests per minute/);
   assert.ok(failed.message.includes("within reach of lan") && !failed.message.includes("same network"), failed.message);
   assert.ok(failed.message.endsWith("lan said of the last frame it could not send: no broadcast and no peers: a frame to nobody in particular has nowhere to go"), failed.message);
 });
