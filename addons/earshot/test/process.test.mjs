@@ -780,3 +780,27 @@ test("listen tells a core that knocks of the knock too", async () => {
   said = (await run(asked, w)).result;
   assert.ok(said.signature === "verified" && !("knock" in said));
 });
+
+test("the methods chirp, afsk and ook are the Python edition's: refused by name before anything plays, records or is sent", async (t) => {
+  const place = await folder(t);
+  const file = join(place, "any.wav");
+  await writeFile(file, codec.wav(Buffer.alloc(200), 48000, 1));
+  const calls = [
+    request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method: "chirp" }),
+    request("command", "listen", { method: "afsk", seconds: 40 }),
+    request("tool", "aamio_addon_earshot_decode", { file, method: "ook" }),
+    signedRequest("tool", { card: SIGNED.card, proof: SIGNED.proof, method: "chirp" }),
+  ];
+  for (const asked of calls) {
+    const w = world();
+    const said = await run(asked, w);
+    assert.deepEqual([said.exit_code, said.result.status, said.result.reason, w.encoded, w.decoded, w.played, w.recorded],
+      [2, "invalid", "method_python_only", [], [], [], []], asked.name);
+    assert.match(said.result.fix, /Python edition of aamio-earshot 0\.8\.0/);
+  }
+  const w = world();
+  const odd = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method: "morse" }), w);
+  assert.deepEqual([odd.result.reason, w.encoded, w.played], ["invalid_method", [], []], "a method no edition has");
+  const plain = await run(request("tool", "aamio_addon_earshot_broadcast", { address: ADDRESS, method: "fsk", engine: "local" }), world());
+  assert.equal(plain.result.status, "played", "fsk, the default, works here as before");
+});

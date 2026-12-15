@@ -10,7 +10,10 @@ somebody using it.
 
 - Listening as the sound arrives, `listen --engine live` (`engine: live` over MCP), is in the Python edition of 0.8.0.
   The manifest is the same in every edition, so this one hears the word too: it refuses it with `live_python_only`,
-  says where live listening is, and never opens the microphone for it. Everything else is as in 0.7.0.
+  says where live listening is, and never opens the microphone for it. So are the methods chirp, afsk and ook of
+  `--method` (`method` over MCP) on `broadcast`, `broadcast-signed`, `listen` and `decode`: this edition refuses them
+  with `method_python_only` before anything plays, records or is sent, and `fsk`, the default, works as before.
+  Everything else is as in 0.7.0.
 
 ## 0.7.0 - 2026-12-14
 

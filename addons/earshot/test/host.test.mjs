@@ -117,7 +117,7 @@ test("the core lists earshot from its manifest without running it, and enables i
   assert.ok(enabled.said.note.includes("XDG_RUNTIME_DIR, PULSE_SERVER, which its manifest asks for"), "enable says which variables it asks for");
   const help = await cli(home, ["addon", "earshot", "--help"]);
   assert.equal(help.status, 0);
-  for (const words of ["Usage: aamio addon earshot <command>", "card ADDRESS [--name NAME] [--valid-for VALID_FOR]", "A card carries the write address of a scope", "decode FILE [--mode MODE] [--engine ENGINE]"]) {
+  for (const words of ["Usage: aamio addon earshot <command>", "card ADDRESS [--name NAME] [--valid-for VALID_FOR]", "A card carries the write address of a scope", "decode FILE [--mode MODE] [--method METHOD] [--engine ENGINE]"]) {
     assert.ok(help.stdout.includes(words), words);
   }
 });

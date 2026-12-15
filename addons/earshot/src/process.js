@@ -125,6 +125,16 @@ function by(kind, line, tool) {
   return kind === "tool" ? tool : line;
 }
 
+// Choosing a sound, --method, is the Python edition's in 0.8.0 for all but fsk.
+export const METHODS = ["fsk", "chirp", "afsk", "ook"];
+export const METHODS_ELSEWHERE = "The methods chirp, afsk and ook are in the Python edition of aamio-earshot 0.8.0 only. Here use fsk, the default, or run this in the Python edition.";
+
+function methodOf(value) {
+  if (!given(value) || value === "fsk") return "fsk";
+  if (METHODS.includes(value)) throw new card.Refused("method_python_only", METHODS_ELSEWHERE);
+  throw new card.Refused("invalid_method", "Use fsk, chirp, afsk or ook on both sides. Morse and DTMF cannot preserve a card.");
+}
+
 function engineOf(value) {
   if (!given(value)) return "aisense";
   if (typeof value === "string" && ENGINES.includes(value)) return value;
@@ -384,6 +394,7 @@ export async function broadcast(args, kind, encode, play, pause, now, write = nu
     mode = modeOf(args.mode, service.MODES, "audible");
     repeat = whole(args.repeat, 1, REPEAT_MAX, 1, "repeat");
     engine = engineOf(args.engine);
+    methodOf(args.method);
     out = outFile(args.out);
   } catch (error) {
     if (!(error instanceof card.Refused)) throw error;
@@ -462,6 +473,7 @@ export async function broadcastSigned(args, kind, play, pause, now, write = null
     mode = modeOf(args.mode, ["audible", "high"], "audible");
     repeat = whole(args.repeat, 1, REPEAT_MAX, 1, "repeat");
     out = outFile(args.out);
+    methodOf(args.method);
   } catch (error) {
     if (!(error instanceof card.Refused)) throw error;
     return refused(error.reason, error.fix);
@@ -796,6 +808,7 @@ export async function listen(args, kind, decode, record, clock, media = null, co
     // never opens the microphone for it.
     if (args.engine === "live") throw new card.Refused("live_python_only", LIVE_ELSEWHERE);
     engine = engineOf(args.engine);
+    methodOf(args.method);
   } catch (error) {
     if (!(error instanceof card.Refused)) throw error;
     return refused(error.reason, error.fix);
@@ -838,6 +851,7 @@ export async function decodeFile(args, kind, decode, clock, media = null, core =
   try {
     mode = modeOf(args.mode, service.DECODE_MODES, "auto");
     engine = engineOf(args.engine);
+    methodOf(args.method);
   } catch (error) {
     if (!(error instanceof card.Refused)) throw error;
     return refused(error.reason, error.fix);
