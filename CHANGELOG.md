@@ -4,6 +4,13 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.12 - 2026-12-16
+
+- A transport whose last partner is unbound in the pause after a stop is no longer started again. A retry one second
+  after the stop came before the next reading of the bindings, every two seconds, and started the process with nothing to
+  carry. A retry now reads the bindings first, drops the transport when none is left, and waits for the next reading when
+  they cannot be read. The same as aamio 0.7.18 for Python; found there on 16 December 2026.
+
 ## 0.8.11 - 2026-12-16
 
 - A transport that runs and says its medium is gone, as a serial port unplugged or a network away, is started again
