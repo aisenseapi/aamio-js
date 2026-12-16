@@ -6,6 +6,11 @@ aisenseapi/aamio-earshot, whose changelogs say what each version changed.
 Dates are the day the version was committed. Every entry says what changed for
 somebody using it.
 
+## 0.9.1 - 2026-12-16
+
+- Nothing changes in this edition: the number follows Earshot 0.9.1 in Python, where earshot-link now gives
+  `pw-play` raw PCM. Here `pw-play` plays a WAV file with its header, as before.
+
 ## 0.9.0 - 2026-12-15
 
 - The manifest is the same as the Python edition's, which in 0.9.0 has the method hop: a card and its proof in

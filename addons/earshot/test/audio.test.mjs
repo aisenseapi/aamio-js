@@ -36,6 +36,9 @@ test("a player is the first the system has", async () => {
   assert.equal(await audio.play("/tmp/card.wav", { find: m.find, start: m.start, system: "linux" }), "aplay");
   assert.deepEqual(m.ran, [[["aplay", "-q", "/tmp/card.wav"], 60, "/usr/bin/aplay"]], "started by its full path, and given a minute");
   assert.deepEqual(audio.players("/tmp/card.wav", "linux").map((command) => command[0]), ["paplay", "pw-play", "aplay", "ffplay"]);
+  m = machine("pw-play");
+  assert.equal(await audio.play("/tmp/card.wav", { find: m.find, start: m.start, system: "linux" }), "pw-play");
+  assert.deepEqual(m.ran[0][0], ["pw-play", "/tmp/card.wav"], "the WAV file includes its header");
   m = machine("afplay");
   assert.equal(await audio.play("/tmp/card.wav", { find: m.find, start: m.start, system: "darwin" }), "afplay");
   assert.deepEqual(m.ran[0][0], ["afplay", "/tmp/card.wav"]);
