@@ -132,3 +132,41 @@ test("an earlier silent stall and three unanswered frames still count against th
   await f.step(60);
   assert.equal(f.entry.crashes.length, 2);
 });
+
+// A retry one second after a stop came before the next reading of the bindings, every two seconds: a transport whose last
+// partner was unbound in the pause was started again with nothing to carry (found in Python 16 December 2026).
+for (const bound of [false, true]) {
+  test("a retry reads the bindings first: " + (bound ? "still bound, started again" : "unbound in the pause, not started"), async (t) => {
+    const f = await setup(t);
+    await f.step(0, down);
+    await f.step(59.75, down);
+    await f.step(0.25);                   // stopped: the first retry in one second
+    assert.equal(f.entry.process, null);
+    const before = f.starts.length;
+    if (!bound) f.owner.wanted = () => [];  // unbound in the pause, before the bindings are read again
+    await f.step(1);
+    if (bound) {
+      assert.equal(f.starts.length, before + 1);
+    } else {
+      assert.equal(f.starts.length, before, "started again with no partner bound to it");
+      assert.equal(f.owner.running.has("lan"), false);
+      assert.ok(f.logs.some((line) => line === "transport lan: retry cancelled, no longer bound"), f.logs.join("\n"));
+    }
+  });
+}
+
+test("a retry waits for the next reading when the bindings cannot be read, and starts nothing before it", async (t) => {
+  const f = await setup(t);
+  await f.step(0, down);
+  await f.step(59.75, down);
+  await f.step(0.25);
+  const before = f.starts.length;
+  const wanted = f.owner.wanted;
+  f.owner.wanted = () => { throw new Error("bindings.json cannot be read"); };
+  await f.step(1);
+  assert.equal(f.starts.length, before, "started without readable bindings");
+  assert.equal(f.entry.down, null);
+  f.owner.wanted = wanted;
+  await f.step(2);
+  assert.equal(f.starts.length, before + 1);
+});

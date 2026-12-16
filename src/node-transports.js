@@ -491,8 +491,9 @@ export class Service {
   async #start() {
     // Read first, so a contact on the local network knows the transport that carries lan.
     await this.manifests();
-    await this.#add(this.wanted());
-    await this.#startDue();
+    const wanted = this.wanted();
+    await this.#add(wanted);
+    await this.#startDue(wanted);
     if (!this.stopping && !this.loop && this.running.size) this.loop = this.#run();
   }
 
@@ -791,13 +792,36 @@ export class Service {
     return [...manifests.keys()].sort().map((name) => ({ transport: name, medium: manifests.get(name).medium }));
   }
 
-  async #startDue() {
+  async #startDue(wanted = null) {
     const at = now();
+    let unreadable = false;
     for (const [name, entry] of this.running) {
       if (this.stopping) return;
       if (entry.carrier || entry.starting || !entry.manifest || entry.down !== null || at < entry.next) continue;
       // Started for a moment just now, to say where it is reached: the ordinary start waits for that one to end.
       if (this.learning.has(name)) continue;
+      if (entry.next > 0) {
+        // A retry one second after a stop can come before the next reading of the bindings: read them first, once
+        // a round. A transport no partner is bound to any more is not started again, and while the bindings cannot
+        // be read, it waits for the next reading (found in Python, 16 December 2026).
+        if (wanted === null && !unreadable) {
+          try {
+            wanted = this.wanted();
+          } catch (error) {
+            this.runtime.log?.(`transports: ${error.message}`);
+            unreadable = true;
+          }
+        }
+        if (unreadable) {
+          entry.next = at + KNOWN_REFRESH;
+          continue;
+        }
+        if (!wanted.includes(name)) {
+          this.running.delete(name);
+          this.runtime.log?.(`transport ${name}: retry cancelled, no longer bound`);
+          continue;
+        }
+      }
       const folder = workingFolder(this.runtime.home, name);
       const transport = new TransportProcess(name, entry.manifest.version, [process.execPath, entry.manifest.entry], folder,
         environmentFor(entry.manifest, { base: this.environ ?? process.env }), { log: (line) => this.runtime.log?.(line) });
