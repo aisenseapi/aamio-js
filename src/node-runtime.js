@@ -442,8 +442,11 @@ export function unfitText([path, what]) {
   return `${where} is nested deeper than ${BODY_MAX_DEPTH}: a reader hands a message nested that deep over as text`;
 }
 
-/** A body's JSON as { value }, or null when it is to be read as text: not JSON, a number that is not finite, or too deep. */
-function bodyJson(text) {
+/**
+ * A body's JSON as { value }, or null when it is to be read as text: not JSON, a number that is not finite, or too deep.
+ * Exported for a program that takes its own messages from the transport service's entries, as aamio-files does.
+ */
+export function bodyJson(text) {
   let value;
   try {
     value = JSON.parse(text);
@@ -2035,7 +2038,12 @@ export class NodeRuntime {
    * One message written to w: sealed to key, or readable when key is null. partner is the one presence is asked again
    * for when that address has gone, and null for an address given as it is, as a contact's.
    */
-  async sendTo({ w, key, partner }, { text = null, data = null, re = null, archivedData = null, allowSecret = false, outboxExtra = null } = {}) {
+  async sendTo({ w, key, partner }, { text = null, data = null, re = null, archivedData = null, allowSecret = false, outboxExtra = null, replyTo = null } = {}) {
+    // Where the answer is asked to come: this home's inbox, or a channel of its own a program reads, as aamio-files does
+    // with a channel opened for one partner. Always a write address.
+    if (replyTo !== null && (typeof replyTo !== "string" || !ADDRESS.test(replyTo))) {
+      throw runtimeError("invalid_arguments", "replyTo is a write address, 20 characters of a to z and 2 to 7");
+    }
     // What the inbox asks of writers is read before anything is stored: a
     // requirement this client cannot meet stops here, as a GateStop.
     let advice = await this.client.planFor(w);
@@ -2043,7 +2051,7 @@ export class NodeRuntime {
     // The answer comes to reply_to, and the partner finds the sender there
     // through presence, which lives two minutes: a send refreshes it.
     await this.publishPresence();
-    const body = { from: this.keys.hash.slice(0, 8), reply_to: inbox.w };
+    const body = { from: this.keys.hash.slice(0, 8), reply_to: replyTo ?? inbox.w };
     if (text !== null && text !== undefined) body.text = String(text);
     if (data !== null && data !== undefined) body.data = data;
     Object.assign(body, this.conversation(key, re));

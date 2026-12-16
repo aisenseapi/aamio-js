@@ -25,7 +25,7 @@ import fs from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { isKey } from "./aamio.js";
-import { CarryRefused, MAGIC, MAX_CONTENT, SEALED } from "./carry.js";
+import { CarryRefused, FRAME_HEADER, INNER_HEAD, MAC, MAGIC, MAX_CONTENT, MOST_FRAMES, READABLE_HEAD, SEALED, SEALED_OUTER, SIGNATURE } from "./carry.js";
 import { NO_CURRENT_DIRECTORY } from "./node-addon-process.js";
 import { AddonError, CORE_VERSION, TransportManifest, loaded } from "./node-addons.js";
 import { Carrier } from "./node-carrier.js";
@@ -968,6 +968,46 @@ export class Service {
       if (child?.afterDown) return [name, "down: waiting for ready after reconnect"];
       return [name, child?.readied ? "up" : "down: waiting for first ready"];
     }));
+  }
+
+  /**
+   * What the route to pk takes, for an add-on that sends over it: the transport and profile, whether a message goes
+   * sealed, the most content one message carries, the transport's largest frame, how long a send of size bytes of
+   * content waits when nothing is lost (seconds), and the time the frames of that message take on the medium at the rate
+   * the transport gave and nothing more (least). seconds is what a wait is set by, and least what a transfer cannot be
+   * quicker than. The most is the least of the profile's max_content and what carry splits into its most frames of the
+   * largest frame, after each frame's header and the envelope's own bytes. Frame and rate are what the transport says
+   * when it comes up, so it is started here as a send starts it: transport_down when it is not up within wait. The same
+   * as aamio-python's limits, which aamio-files uses.
+   */
+  async limits(pk, size = 0, wait = timing.waitDefault) {
+    const route = this.routeOf(pk);
+    if (!route) throw coded("transport_unbound", "that partner has no transport");
+    const name = route.transport;
+    const profile = this.profileFor(pk);
+    const began = now();
+    await this.start();
+    if (!(await this.wait(() => this.#carrierOf(name) !== null, began + wait))) {
+      throw coded("transport_down", `${name} did not come up within ${Math.floor(wait)} seconds, so what it carries is not known${this.#transportSaid(name, 0)}`);
+    }
+    const sealed = profile.mode === "sealed";
+    const overhead = sealed ? SEALED_OUTER + INNER_HEAD + SIGNATURE + MAC : READABLE_HEAD + SIGNATURE;
+    const carrier = this.#carrierOf(name);
+    const most = MOST_FRAMES * (carrier.frameLimit - FRAME_HEADER) - overhead;
+    return { via: name, profile: route.profile, sealed, max_content: Math.max(0, Math.min(profile.maxContent, most)), frame: carrier.frameLimit,
+      seconds: carrier.patience(size), least: carrier.bare(size + overhead) };
+  }
+
+  /**
+   * What this process turned away of what a partner sent over a transport, each once: session, code, and answered,
+   * whether a receipt of kind 3 or 4 went back for it (contract 3, A7.1). The user is told in attention; this is for a
+   * program that waits for the partner's message, which was refused here and never comes. The same as aamio-python's.
+   */
+  refused(pk) {
+    const found = [];
+    for (const entry of this.running.values()) if (entry.carrier) found.push(...entry.carrier.refusalsFrom(pk));
+    const order = (one, other) => (one < other ? -1 : one > other ? 1 : 0);
+    return found.sort((one, other) => order(one.session, other.session) || order(one.code, other.code));
   }
 
   /** The carrier of a transport now, or null while it waits to start again; transport_down when it will not run here. */

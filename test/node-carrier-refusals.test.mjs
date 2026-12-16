@@ -84,6 +84,8 @@ test("a message in a session that expired with a restart goes to attention once,
   await hear(at, envelope);
 
   assert.deepEqual(at.carrier.refused, ["carry_session_expired"]);
+  assert.deepEqual(at.carrier.refusalsFrom(pk("A")), [{ session: hexOf(session), code: "carry_session_expired", answered: true }],
+    "a program that waits for alice's message is told it was refused and answered not stored");
   assert.deepEqual(at.notes.map(([state]) => state), ["session_expired"]);
   const said = at.notes[0][1];
   assert.ok(said.includes("alice") && said.includes("not stored") && said.includes("sent again") && said.includes("A6.8") && said.includes("queued to go back"), said);
@@ -131,6 +133,8 @@ test("another refusal from a known partner is logged once, with its kind and cod
   await hear(at, opening);
 
   assert.deepEqual(at.carrier.refused, ["carry_nonce_unknown", "carry_nonce_unknown"]);
+  assert.deepEqual(at.carrier.refusalsFrom(pk("A")).map(({ code, answered }) => [code, answered]), [["carry_nonce_unknown", false]],
+    "once, and nothing went back for it");
   const said = at.lines.filter((line) => line.includes("carry_nonce_unknown"));
   assert.equal(said.length, 1, at.lines.join("\n"));
   assert.ok(said[0].includes("an open from alice") && said[0].includes("nothing went back over the medium") && said[0].includes("transport stub"), said[0]);

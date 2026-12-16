@@ -4,6 +4,17 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.13 - 2026-12-17
+
+- What a program built on this runtime needs to send files, as aamio-files for Node does. The runtime and the add-on
+  list can be imported as `aamio/runtime` and `aamio/addons`. A send can name a reply address of the program's own,
+  `replyTo`, a write address such as a channel it reads, where it was always the inbox. The transport service says what
+  a partner's route takes, `limits`: the transport and profile, whether a message goes sealed, the most content one
+  message carries, the largest frame, how long a send of a size waits, and the least its frames take on the medium. And
+  it says what was turned away from a partner, `refused`, with whether a receipt went back. The same as aamio-python's
+  since 0.7.10. `bodyJson` is exported for a program that takes its own messages from the service's entries. Nothing
+  changes for the commands.
+
 ## 0.8.12 - 2026-12-16
 
 - A transport whose last partner is unbound in the pause after a stop is no longer started again. A retry one second

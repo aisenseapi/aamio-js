@@ -119,6 +119,7 @@ export class Carrier {
     this.addresses = new Map(addresses ?? []);
     this.refused = [];               // the newest codes, for a test or a log to read
     this.refusalsSaid = new Set();   // partner, session and code of the refusals said once
+    this.refusalsAnswered = new Set(); // those of them a receipt of kind 3 or 4 went back for (A7.1)
     this.unverified = new Map();     // code -> how many were turned away before a sender was known, not said yet
     this.unverifiedSaidAt = null;
     this.budget = UNVERIFIED_PER_SECOND;
@@ -208,6 +209,31 @@ export class Carrier {
   }
 
   /**
+   * The time an envelope of size bytes takes on this medium at the rate the transport gave, its frames' headers counted
+   * and nothing else: no ask, no answer, no wait for a turn, and no frame sent again. Nothing on a fast medium. patience
+   * is how long a send waits, with slack; this is the least a message takes, as aamio-python's carrier gives it to an
+   * add-on that says how long a transfer takes.
+   */
+  bare(size) {
+    return this.frameSeconds * (size + carry.FRAME_HEADER * this.#frames(size)) / this.frameLimit;
+  }
+
+  /**
+   * What this process turned away of what a partner sent, once its sender was verified: session, code, and whether a
+   * receipt of kind 3 or 4 went back for it (A7.1), each once, in no order. For a program that waits for the partner's
+   * message and would otherwise hear nothing: the user is told in attention, which such a program does not read.
+   */
+  refusalsFrom(partnerPk) {
+    const sender = toHex(partnerPk);
+    const found = [];
+    for (const said of this.refusalsSaid) {
+      const [pk, session, ...code] = said.split(":");
+      if (pk === sender) found.push({ session, code: code.join(":"), answered: this.refusalsAnswered.has(said) });
+    }
+    return found;
+  }
+
+  /**
    * A challenge or an open, sent again with the same bytes one turn after it went, as long as it can still arrive in the
    * challenge window: a try that began later would come after the window, and be turned down, so it is left out.
    *
@@ -249,8 +275,12 @@ export class Carrier {
     }
     const said = `${toHex(reading.sender)}:${toHex(reading.session)}:${code}`;
     if (this.refusalsSaid.has(said)) return;
-    if (this.refusalsSaid.size >= SAID_KEPT) this.refusalsSaid.clear();
+    if (this.refusalsSaid.size >= SAID_KEPT) {
+      this.refusalsSaid.clear();
+      this.refusalsAnswered.clear();
+    }
     this.refusalsSaid.add(said);
+    if (answered) this.refusalsAnswered.add(said);
     const who = this.nameOf(reading.sender);
     if (code === "carry_session_expired" && answered) {
       this.attention("session_expired", `a message from ${who} came in a session this aamio can no longer take messages in, and was refused, so it `

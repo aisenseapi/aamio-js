@@ -181,11 +181,14 @@ export function write(keys, recipientPk, mode, kind, flags, session, counter, de
 }
 
 /** The frames of A8 for a medium whose largest frame is frameLimit bytes. */
+/** The most frames one envelope is split into (A8). */
+export const MOST_FRAMES = 255;
+
 export function split(envelope, frameLimit) {
   const part = frameLimit - FRAME_HEADER;
   if (part < 1) throw new CarryRefused("frame_too_small", `a frame of ${frameLimit} bytes has no room after its 9-byte header`);
   const count = Math.ceil(envelope.length / part);
-  if (count > 255) throw new CarryRefused("carry_too_large", `${envelope.length} bytes need ${count} frames of ${frameLimit} bytes, and the most is 255`);
+  if (count > MOST_FRAMES) throw new CarryRefused("carry_too_large", `${envelope.length} bytes need ${count} frames of ${frameLimit} bytes, and the most is ${MOST_FRAMES}`);
   const tag = sha256(envelope).slice(0, 4);
   const frames = [];
   for (let index = 0; index < count; index++) {
