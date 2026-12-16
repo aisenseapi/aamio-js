@@ -1,0 +1,237 @@
+// Whole transfers with the program aamio-files, each side a process of its own, against the fake aamio from aamio-js's
+// tests over HTTP on the loopback. Node to Node always; Node to Python and Python to Node with AAMIO_TEST_PYTHON and
+// AAMIO_PYTHON_CHECKOUT, a checkout of aamio-python whose src and addons/files/python/src the Python side runs from.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createSocket } from "node:dgram";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { FakeAamio } from "../../../test/fake-aamio.mjs";
+import { serveFake } from "../../../test/serve-fake.mjs";
+
+const CORE = fileURLToPath(new URL("../../../", import.meta.url));
+const ADDON = fileURLToPath(new URL("../", import.meta.url));
+const PROGRAM = join(ADDON, "bin", "aamio-files.js");
+const PYTHON = process.env.AAMIO_TEST_PYTHON;
+const CHECKOUT = process.env.AAMIO_PYTHON_CHECKOUT;
+
+/** This add-on in the home, as npm install --prefix leaves it, without running npm. */
+function install(home) {
+  const root = join(home, "addon-packages", "npm");
+  const dir = join(root, "node_modules", "aamio-files");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["package.json", "aamio-addon.json", "process.js", "src"]) cpSync(join(ADDON, name), join(dir, name), { recursive: true });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.4.4" } }));
+}
+
+/** The lan transport from aamio-js in the home as well, as npm install --prefix leaves it. */
+function installLan(home) {
+  const root = join(home, "addon-packages", "npm");
+  const dir = join(root, "node_modules", "aamio-lan");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["package.json", "aamio-addon.json", "transport.js"]) cpSync(join(CORE, "addons", "lan", name), join(dir, name));
+  const top = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  top.dependencies["aamio-lan"] = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
+  writeFileSync(join(root, "package.json"), JSON.stringify(top));
+}
+
+/** A UDP port on 127.0.0.1 that nothing holds now, as the system gives one. */
+function freeUdpPort() {
+  return new Promise((resolve, reject) => {
+    const socket = createSocket("udp4");
+    socket.once("error", reject);
+    socket.bind(0, "127.0.0.1", () => {
+      const { port } = socket.address();
+      socket.close(() => resolve(port));
+    });
+  });
+}
+
+/** A process that runs to its end: its exit code and what it wrote. */
+function finished(child) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+/** The first line of a process's output that has text in it, or what it wrote by the time it ended. */
+function lineWith(child, text, seconds = 40) {
+  return new Promise((resolve, reject) => {
+    let seen = "";
+    const timer = setTimeout(() => reject(new Error(`no line with ${text} in ${seconds} s: ${seen}`)), seconds * 1000);
+    const look = (chunk) => {
+      seen += chunk;
+      if (seen.includes(text)) {
+        clearTimeout(timer);
+        child.stdout.off("data", look);
+        resolve(seen);
+      }
+    };
+    child.stdout.on("data", look);
+  });
+}
+
+async function world(t) {
+  const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+  const { env, cli } = await serveFake(t, fake);
+  const root = mkdtempSync(join(tmpdir(), "aamio-files-roundtrip-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const nodeEnv = { ...env, AAMIO_FILES_CORE: CORE, NO_PROXY: "127.0.0.1,localhost" };
+  const pythonEnv = PYTHON && CHECKOUT ? {
+    ...env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1", NO_PROXY: "127.0.0.1,localhost", AAMIO_ADDONS: "aamio_files,aamio_lan",
+    PYTHONPATH: [join(CHECKOUT, "src"), join(CHECKOUT, "addons", "files", "python", "src"), join(CHECKOUT, "addons", "lan", "src")].join(delimiter),
+  } : null;
+  const node = async (home, ...words) => {
+    const done = await cli(home, ...words);
+    assert.equal(done.status, 0, done.stderr + done.stdout);
+    return JSON.parse(done.stdout);
+  };
+  // Never spawnSync: the fake answers from this process, and a blocked loop would leave the command waiting for it.
+  const python = async (home, ...words) => {
+    const done = await finished(spawn(PYTHON, ["-m", "aamio", "--home", home, ...words], { env: pythonEnv, stdio: ["ignore", "pipe", "pipe"] }));
+    assert.equal(done.status, 0, done.stderr + done.stdout);
+    return JSON.parse(done.stdout);
+  };
+  /** A home of the runtime's kind, with this add-on in it and enabled. */
+  const home = async (name, kind = "node", env = {}) => {
+    const dir = join(root, name);
+    if (kind === "node") {
+      const made = await node(dir, "init");
+      install(dir);
+      await node(dir, "addon", "enable", "files");
+      return { dir, kind, env, key: made.key, cli: (...words) => node(dir, ...words) };
+    }
+    const made = await python(dir, "init");
+    return { dir, kind, env, key: made.key, cli: (...words) => python(dir, ...words) };
+  };
+  const files = (at, ...words) => {
+    const [command, args, environment] = at.kind === "node"
+      ? [process.execPath, [PROGRAM, "--home", at.dir, "--timeout", "25", ...words], nodeEnv]
+      : [PYTHON, ["-u", "-m", "aamio_files", "--home", at.dir, "--timeout", "25", ...words], pythonEnv];
+    return spawn(command, args, { env: { ...environment, ...at.env }, stdio: ["pipe", "pipe", "pipe"] });
+  };
+  return { root, home, files };
+}
+
+/** card sends a file of 16 KiB to pc, which takes it by a rule, or answers the question with consent. */
+async function transfer(t, senderKind, receiverKind, { consent = null } = {}) {
+  const { root, home, files } = await world(t);
+  const card = await home("card", senderKind);
+  const pc = await home("pc", receiverKind);
+  await pc.cli("partner", "add", "card", card.key);
+  await card.cli("partner", "add", "pc", pc.key);
+  const source = join(root, "måling.bin");
+  writeFileSync(source, Buffer.from(Array.from({ length: 16384 }, (_, i) => i % 256)));
+  const folder = join(root, "out");
+  mkdirSync(folder);
+  const rule = consent === null ? ["--accept-if", "name=måling.bin,max-bytes=16384"] : [];
+  const receive = files(pc, "receive", "card", folder, ...rule);
+  const received = finished(receive);
+  await lineWith(receive, "Venter");
+  const send = files(card, "send", "pc", source);
+  const sent = finished(send);
+  if (consent !== null) {
+    await lineWith(receive, "Lagre filen?");
+    receive.stdin.write(consent + "\n");
+  }
+  receive.stdin.end();
+  const [from, to] = await Promise.all([sent, received]);
+  return { from, to, source, folder };
+}
+
+test("a file of 16 KiB goes from Node to Node, taken by the owner's rule, checked and saved", async (t) => {
+  const { from, to, source, folder } = await transfer(t, "node", "node");
+  assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
+  assert.equal(to.status, 0, to.stdout + to.stderr);
+  assert.match(from.stdout, /Tilbud sendt til pc: måling\.bin \(16384 byte\)/);
+  assert.match(from.stdout, /Mottatt av pc: måling\.bin {2}SHA-256 [0-9a-f]{64}/);
+  assert.match(to.stdout, /Godtatt: regel 1 passet/);
+  assert.match(to.stdout, /Lagret og kontrollert:/);
+  assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+});
+
+test("a no on the terminal declines, both ends say so with code 2, and nothing is saved", async (t) => {
+  const { from, to, folder } = await transfer(t, "node", "node", { consent: "nei" });
+  assert.equal(from.status, 2, from.stdout + from.stderr);
+  assert.equal(to.status, 2, to.stdout + to.stderr);
+  assert.match(from.stdout, /Mottakeren avslo\. Ingen filinnhold sendt\./);
+  assert.match(to.stdout, /Avslått\./);
+  assert.deepEqual(readdirSync(folder), []);
+});
+
+test("a yes on the terminal takes the file", async (t) => {
+  const { from, to, source, folder } = await transfer(t, "node", "node", { consent: "ja" });
+  assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
+  assert.equal(to.status, 0, to.stdout + to.stderr);
+  assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+});
+
+const python = !(PYTHON && CHECKOUT) && "AAMIO_TEST_PYTHON and AAMIO_PYTHON_CHECKOUT name the Python edition";
+
+test("a file goes from Node to Python's aamio-files, and is saved there", { skip: python }, async (t) => {
+  const { from, to, source, folder } = await transfer(t, "node", "python");
+  assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
+  assert.equal(to.status, 0, to.stdout + to.stderr);
+  assert.match(from.stdout, /Mottatt av pc/);
+  assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+});
+
+test("a file goes from Python's aamio-files to Node, and is saved here", { skip: python }, async (t) => {
+  const { from, to, source, folder } = await transfer(t, "python", "node");
+  assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
+  assert.equal(to.status, 0, to.stdout + to.stderr);
+  assert.match(from.stdout, /Mottatt av pc/);
+  assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+});
+
+/** card sends a file to pc over the lan transport on 127.0.0.1, each home of its runtime's kind. */
+async function overLan(t, senderKind, receiverKind) {
+  const { root, home, files } = await world(t);
+  const [atCard, atPc] = [await freeUdpPort(), await freeUdpPort()];
+  const lan = (own, peer) => ({ AAMIO_LAN_PORT: String(own), AAMIO_LAN_BIND: "127.0.0.1", AAMIO_LAN_BROADCAST: "none", AAMIO_LAN_PEERS: `127.0.0.1:${peer}` });
+  const card = await home("card", senderKind, lan(atCard, atPc));
+  const pc = await home("pc", receiverKind, lan(atPc, atCard));
+  for (const at of [card, pc]) {
+    if (at.kind !== "node") continue;
+    installLan(at.dir);
+    await at.cli("addon", "enable", "lan");
+  }
+  await pc.cli("partner", "add", "card", card.key);
+  await card.cli("partner", "add", "pc", pc.key);
+  await pc.cli("transport", "bind", "card", "lan");
+  await card.cli("transport", "bind", "pc", "lan");
+  const source = join(root, "rapport.txt");
+  writeFileSync(source, "over lokalnettet\n".repeat(400));
+  const folder = join(root, "out");
+  mkdirSync(folder);
+  const receive = files(pc, "receive", "card", folder, "--accept-if", "name=rapport.txt");
+  const received = finished(receive);
+  await lineWith(receive, "Venter");
+  const send = files(card, "send", "pc", source);
+  const [from, to] = await Promise.all([finished(send), received]);
+  receive.stdin.end();
+  return { from, to, source, folder };
+}
+
+for (const [senderKind, receiverKind] of [["node", "node"], ["node", "python"], ["python", "node"]]) {
+  const named = { node: "Node", python: "Python" };
+  const between = senderKind === receiverKind ? "two Node homes" : `${named[senderKind]} and ${named[receiverKind]}`;
+  test(`a file goes over the local network from ${named[senderKind]} to ${named[receiverKind]}, ${between} bound to the lan transport`,
+    { skip: (senderKind === "python" || receiverKind === "python") && python }, async (t) => {
+      const { from, to, source, folder } = await overLan(t, senderKind, receiverKind);
+      assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
+      assert.equal(to.status, 0, to.stdout + to.stderr);
+      assert.match(from.stdout, /Over lan: rammene bruker under ett sekund på mediet/);
+      assert.match(from.stdout, /Mottatt av pc: rapport\.txt/);
+      assert.match(to.stdout, /Via: lan, under ett sekund på mediet/);
+      assert.match(to.stdout, /card har kvittert for beskjeden om at fila er lagret\./);
+      assert.deepEqual(readFileSync(join(folder, "rapport.txt")), readFileSync(source));
+    });
+}

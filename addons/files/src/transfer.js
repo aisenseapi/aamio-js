@@ -1,0 +1,1022 @@
+/*
+ * Terminal host for one file transfer. All wire traffic goes through the normal aamio runtime.
+ *
+ * The program aamio-files: send one small file to a confirmed partner, or wait for one offer and take it after the
+ * owner's yes or a rule the owner wrote. The same as aamio-python's aamio_files.transfer in aamio-files 0.4.4: the same
+ * frames in the same order, the same words on the terminal and the same exit codes, so a sender of one edition and a
+ * receiver of the other make one transfer. It needs the runtime of aamio 0.8.13 or later, and calls this add-on through
+ * the core, as aamio addon files does, so the add-on runs as it is enabled in the home.
+ */
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as acceptRules from "./accept-rules.js";
+import { compact } from "./json.js";
+import { NO_LOG, TransferLog } from "./translog.js";
+
+export const ADDRESS = /^[a-z2-7]{20}$/;
+// Over a transport: the most content counted for each of the small messages (offer, accept, saved) where a wait is
+// worked out, the least where the time their frames take is, and the most seconds those frames may take there unless the
+// owner gives more with --max-seconds.
+export const SMALL_CONTENT = 512;
+export const SMALL_LEAST = 200;
+export const MAX_SECONDS = 600;
+// Why a frame is over before its receipt, as the core's ended says it when a receipt of the partner's aamio ended it
+// (contract 3, A7.1). Either way the core sends it no more, and a frame of a transfer may come twice: the other side
+// takes each kind once.
+export const ENDED = ["not_stored", "session_unknown", "session_unknown_other"];
+// What the core here turned away of the partner's, where it cost a message, as the terminal says it.
+export const TURNED_AWAY = {
+  carry_session_expired: "samtalen den kom i, var utløpt her: den ble åpnet før dette programmet startet, eller har levd lenger enn profilen gir",
+  carry_session_unknown: "aamio her kjenner ikke samtalen den kom i",
+  carry_too_large: "den var større enn profilen for partneren tar",
+  carry_rate_limited: "partneren har sendt mer på ett minutt enn aamio tar imot",
+};
+// The add-on's refusals, by reason, as the terminal says them.
+export const REFUSED = {
+  file_limit: "Velg en vanlig fil på høyst 16384 byte.",
+  invalid_name: "Bruk et kort filnavn med bokstaver, sifre, mellomrom, punktum, bindestrek eller understrek.",
+  invalid_offer: "Tilbudet er ikke et gyldig tilbud i versjon 1 på høyst 16384 byte.",
+  content_changed: "Innholdet stemmer ikke med tilbudet som ble godtatt. Lag et nytt tilbud.",
+  wrong_transfer: "Datapakken hører ikke til tilbudet som ble godtatt.",
+  bad_length: "Datapakken er ikke hel. Be om den på nytt.",
+  bad_encoding: "Datapakken er ikke gyldig base64. Be om den på nytt.",
+  name_in_use: "Sjekk fila i mottaksmappa, eller velg en annen mappe. Ingen fil ble overskrevet.",
+};
+// The refusals of an offer that are about the file chosen: the send stops before anything is sent, with code 2.
+export const NOT_OFFERED = ["file_limit", "invalid_name"];
+// The core's codes for a partner no route reaches, which aamio-python raises as LookupError.
+const NO_ROUTE = ["partner_offline", "unknown_partner", "transport_unbound"];
+
+export class TransferError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = this.constructor.name;
+  }
+}
+
+/** The channel read here has ended at the service: expired, swept, or replaced by another thread. Exit code 3. */
+export class ChannelGone extends TransferError {}
+
+/** Stopped before anything was sent, as the medium, the owner's limit or the add-on's own limits on a file say. Exit code 2. */
+export class Refused extends TransferError {}
+
+/** The file is saved and checked here, and the sender has no receipt for the word that says so. Exit code 4. */
+export class Unconfirmed extends TransferError {}
+
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const sleep = (seconds) => new Promise((done) => setTimeout(done, Math.max(0, seconds) * 1000));
+const monotonic = () => performance.now() / 1000;
+const say = (text) => process.stdout.write(text + "\n");
+const warn = (text) => process.stderr.write(text + "\n");
+// What may stop a send or a wait: the host's own errors and the core's, never a fault in this program.
+const stopped = (error) => error instanceof Error && !(error instanceof TypeError || error instanceof ReferenceError || error instanceof SyntaxError);
+
+let held = null;
+/**
+ * The core this program runs on: aamio's runtime and add-on list, its client, and the command that runs the add-on. From
+ * the aamio package beside this one, or with AAMIO_FILES_CORE from a checkout of aamio-js, as a test runs it.
+ */
+export async function core() {
+  if (held) return held;
+  const dir = process.env.AAMIO_FILES_CORE;
+  const from = (name) => pathToFileURL(join(dir, "src", name)).href;
+  const runtime = await import(dir ? from("node-runtime.js") : "aamio/runtime");
+  const addons = await import(dir ? from("node-addons.js") : "aamio/addons");
+  const client = await import(dir ? from("aamio.js") : "aamio");
+  const bin = dir ? join(dir, "bin", "aamio.js") : join(dirname(dirname(fileURLToPath(import.meta.resolve("aamio")))), "bin", "aamio.js");
+  held = { runtime, addons, client, bin };
+  return held;
+}
+
+/**
+ * The time frames take on a medium, as the terminal says it: whole seconds they have used for certain, so never more than
+ * they take, and never at least 0 s.
+ */
+export function spoken(seconds) {
+  return seconds < 1 ? "under ett sekund" : `minst ${Math.floor(seconds)} s`;
+}
+
+/** The bytes of content the data message of a file of size bytes takes over a transport: its body as the core sends it. */
+export function carriedSize(size) {
+  const packet = { v: 1, kind: "data", id: "0".repeat(32), sha256: "0".repeat(64), base64: "A".repeat(4 * Math.ceil(size / 3)) };
+  const body = { from: "0".repeat(8), text: "aamio-files data", data: { files: packet }, seen: "0".repeat(64) };
+  return Buffer.byteLength(JSON.stringify(body), "utf8");
+}
+
+/**
+ * The files frame a message carries when it is one this transfer waits for: sealed, signed, verified, from the partner's
+ * key, of one of kinds and, with an agreement, of the same transfer. null otherwise.
+ */
+export function frameOf(entry, key, kinds, agreement) {
+  if (entry.verified !== true || entry.encrypted !== true || entry.signed !== true || entry.replay || entry.replay_unknown || entry.from_key !== key) {
+    return null;
+  }
+  const body = entry.body;
+  const data = isObject(body) ? body.data : undefined;
+  const frame = isObject(data) ? data.files : undefined;
+  if (!isObject(frame) || !Number.isInteger(frame.v) || frame.v !== 1 || !kinds.includes(frame.kind)) return null;
+  if (agreement && (frame.id !== agreement.id || frame.sha256 !== agreement.sha256)) return null;
+  const keys = Object.keys(frame);
+  if (frame.kind !== "offer" && frame.kind !== "data" && !(keys.length === 4 && ["v", "kind", "id", "sha256"].every((k) => keys.includes(k)))) return null;
+  return frame;
+}
+
+/** One channel the link reads, with a cursor of its own. */
+class Reader {
+  constructor(channel, after, instance) {
+    this.channel = channel;
+    this.after = after;
+    this.instance = instance;
+    // The newest message there when the receiver started: an offer at or below it came before, and is passed over.
+    this.floor = null;
+  }
+}
+
+function passedOver(frame) {
+  say(`Hoppet over et tilbud som kom før mottaket startet: overføring ${frame.id}. Avsenderen kan sende det på nytt.`);
+}
+
+export function response(kind, agreement) {
+  return { v: 1, kind, id: agreement.id, sha256: agreement.sha256 };
+}
+
+/** Invoke the enabled contract-2 add-on through the core, with its normal argument parsing and deadline. */
+export class Addon {
+  constructor(home, bin) {
+    this.home = String(home);
+    this.bin = bin;
+  }
+
+  call(command, ...args) {
+    const child = spawnSync(process.execPath, [this.bin, "--home", this.home, "addon", "files", command, ...args.map(String)], { encoding: "utf8", timeout: 40_000, maxBuffer: 1 << 24 });
+    if (child.error) throw new TransferError(`Tillegget svarte ikke: ${child.error.message}`);
+    let answer;
+    try {
+      answer = JSON.parse(child.stdout);
+    } catch {
+      throw new TransferError((child.stderr || "").trim() || "Fikk ikke JSON fra tillegget. Er files aktivert?");
+    }
+    if (child.status) {
+      // The add-on answers agents in English, over MCP too; on the terminal its refusals are said in Norwegian.
+      const reason = isObject(answer) ? answer.reason : undefined;
+      const said = Object.hasOwn(REFUSED, reason ?? "") ? REFUSED[reason] : null;
+      // Only for the offer: the same answer to a later call comes after the partner has heard of the file.
+      const Kind = command === "offer" && NOT_OFFERED.includes(reason) ? Refused : TransferError;
+      throw new Kind(said || (isObject(answer) && (answer.fix || answer.error)) || "Tillegget avslo kallet.");
+    }
+    return answer;
+  }
+}
+
+/** Whether the partner is reached over a transport bound to it, as aamio send reaches it, and never over HTTPS. */
+function boundPartner(runtime, key) {
+  return runtime.transportService().config.routes(key).length > 0;
+}
+
+/** One read of a channel at the service, with this reader's own cursor: [status, page]. */
+async function rawRead(runtime, AamioError, channel, after, wait, limit) {
+  let path = "/" + channel.w;
+  if (after > 0 || wait > 0) path += "/after/" + after;
+  if (wait > 0) path += "/wait/" + wait;
+  try {
+    return [200, await runtime.client.request("GET", path, { headers: { "X-Read": channel.read_key, "X-Limit": String(limit) }, expect: [200] })];
+  } catch (error) {
+    if (error instanceof AamioError) return [error.status, error.body ?? null];
+    throw error;
+  }
+}
+
+/** A partner reached through inboxes over HTTPS: the frames go to the partner's address, and come to a channel read here. */
+export class Link {
+  constructor(runtime, AamioError, partner, channel, timeout, address = null) {
+    const peer = runtime.partnerByKey(partner) ?? runtime.partnerByName(partner);
+    if (!peer) throw new TransferError("Ukjent partner. Registrer den bekreftede offentlige nøkkelen med aamio partner add.");
+    this.runtime = runtime;
+    this.AamioError = AamioError;
+    this.partner = peer.name;
+    this.key = peer.key;
+    if (boundPartner(runtime, this.key)) throw new TransferError("Partneren bruker en lokal transport. Denne versjonen støtter AAMIO-innbokser over HTTP(S).");
+    if (address && runtime.state.peers[address] !== this.key) {
+      throw new TransferError("Svaradressen er ikke bekreftet for denne partneren. Les først det signerte svaret fra poken.");
+    }
+    this.address = address;
+    this.timeout = timeout;
+    this.pending = [];
+    this.heldByOthers = new Set();
+    // The inbox is the runtime's, and the runtime renews it before it expires: a new address, while the old one is read
+    // on until it ends, since a partner may have written there already.
+    this.followsInbox = channel.label === "inbox";
+    let after = channel.after ?? 0;
+    let instance = channel.instance ?? null;
+    // A file reader has its own cursor. Chat and other add-ons keep theirs.
+    const slot = createHash("sha256").update(this.key + "\n" + channel.label).digest("hex");
+    this.checkpoint = "files-received-" + slot + ".json";
+    const path = join(runtime.home, this.checkpoint);
+    if (existsSync(path) && statSync(path).isFile()) {
+      const saved = JSON.parse(readFileSync(path, "utf8").replace(/^﻿/, ""));
+      if (saved.w === channel.w && (instance === null || saved.instance === instance)) {
+        instance = saved.instance;
+        after = Math.max(after, saved.seq);
+      }
+    }
+    this.readers = [new Reader(channel, after, instance)];
+  }
+
+  /** The newest channel read: the one answers are asked to come to. */
+  get channel() {
+    return this.readers[this.readers.length - 1].channel;
+  }
+
+  /** Follows the runtime's inbox when it renews it, and reads the old one beside it until it ends. */
+  async keepInbox() {
+    if (!this.followsInbox) return;
+    const current = await this.runtime.ensureInbox();
+    if (current.w === this.channel.w) return;
+    this.readers.push(new Reader(current, current.after ?? 0, current.instance ?? null));
+    await this.runtime.publishPresence(true);
+    warn(`Innboksen er fornyet, med ny adresse ${current.w}. Den gamle leses til den går ut.`);
+  }
+
+  /** What to tell the owner when the service says the channel has ended, or null while it holds. */
+  static ended(reader, status, page) {
+    const channel = reader.channel;
+    let why;
+    if (status === 410) {
+      why = "er utløpt";
+    } else if (status === 200 && isObject(page) && (page.exists === false || page.reset
+        || (reader.instance && page.instance !== reader.instance)
+        || (channel.created_at && page.created_at !== channel.created_at))) {
+      why = "finnes ikke lenger hos tjenesten, eller er erstattet av en annen tråd";
+    } else {
+      return null;
+    }
+    if (channel.label === "inbox") return `Innboksen (${channel.w}) ${why}. Start på nytt, så får du en ny innboks.`;
+    return `Kanalen ${channel.label} (${channel.w}) ${why}. Åpne en ny med receive --open-channel, og gi partneren den nye adressen.`;
+  }
+
+  async send(frame) {
+    if (this.address === null) {
+      // The selected full key, even if an alias looks like another address.
+      try {
+        this.address = await this.runtime.addressFor(this.runtime.partnerByKey(this.key));
+      } catch (error) {
+        if (NO_ROUTE.includes(error?.code)) throw Object.assign(error, { lookup: true });
+        throw error;
+      }
+    }
+    await this.runtime.sendTo({ w: this.address, key: this.key, partner: null }, { text: "aamio-files " + frame.kind, data: { files: frame }, replyTo: this.channel.w });
+  }
+
+  async readBatch(end) {
+    let outcome = "empty";
+    for (const reader of [...this.readers]) {
+      const newest = reader === this.readers[this.readers.length - 1];
+      // Only the newest channel is waited on; an older one is looked at in passing.
+      const wait = newest ? Math.min(3, Math.max(0, Math.floor(end - monotonic()))) : 0;
+      const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, 32);
+      if (status === 429) return "limit";
+      const why = Link.ended(reader, status, page);
+      if (why !== null) {
+        if (!newest) {
+          // A renewed inbox's old address has run out: nothing more can come there.
+          this.readers.splice(this.readers.indexOf(reader), 1);
+          continue;
+        }
+        throw new ChannelGone(why);
+      }
+      if (status !== 200 || !isObject(page) || !Array.isArray(page.messages)) throw new TransferError(`Kunne ikke lese filkanalen (HTTP ${status}).`);
+      reader.instance = page.instance ?? null;
+      for (const raw of page.messages) {
+        if (!isObject(raw)) continue;
+        const seq = raw.seq;
+        if (!Number.isInteger(seq) || seq <= reader.after) continue;
+        reader.after = seq;
+        if (raw.from === this.key && raw.verified === true) this.pending.push({ ...this.runtime.readEntry(reader.channel, raw), _reader: reader });
+      }
+      if (page.messages.length) outcome = "messages";
+    }
+    return outcome;
+  }
+
+  async wait(kinds, seconds, agreement = null) {
+    const end = monotonic() + seconds;
+    let backoff = 0.5;
+    while (monotonic() < end) {
+      if (!this.pending.length) {
+        await this.keepInbox();
+        // The runtime handles the refresh interval and backs off on refusal.
+        if (kinds.includes("offer") && this.followsInbox) await this.runtime.publishPresence();
+        const outcome = await this.readBatch(end);
+        if (outcome !== "messages") await sleep(Math.min(outcome === "limit" ? backoff : 0.25, Math.max(0, end - monotonic())));
+        backoff = outcome === "limit" ? Math.min(8, backoff * 2) : 0.5;
+        continue;
+      }
+      const entry = this.pending.shift();
+      const reader = entry._reader ?? this.readers[this.readers.length - 1];
+      const frame = frameOf(entry, this.key, kinds, agreement);
+      if (frame === null) continue;
+      if (frame.kind === "offer" && reader.floor !== null && (entry.seq ?? 0) <= reader.floor) {
+        passedOver(frame);
+        continue;
+      }
+      const reply = isObject(entry.body) ? entry.body.reply_to : undefined;
+      if (typeof reply !== "string" || !ADDRESS.test(reply)) continue;
+      const peers = this.runtime.state.peers;
+      if ((peers[reply] ?? this.key) !== this.key) {
+        // The signature proves who names the address, not who holds it: an address another key is bound to is not
+        // answered and not rebound, as in a read. Said once for the address.
+        if (!this.heldByOthers.has(reply)) {
+          this.heldByOthers.add(reply);
+          warn(`Hoppet over en melding fra ${this.partner}: den oppgir svaradressen ${reply}, som dette hjemmet har bundet til en annen nøkkel. `
+            + "Ingenting er sendt dit. Partneren kan sende fra en annen kanal.");
+        }
+        continue;
+      }
+      this.address = reply;
+      if (peers[reply] === undefined) {
+        // The address a verified frame of the partner's names is the partner's from now on, written down as a read binds
+        // it, so a send --reply-to to it after this receive is taken.
+        peers[reply] = this.key;
+        try {
+          await this.runtime.saveState();
+        } catch (error) {
+          warn(`Svaradressen fra ${this.partner} er ikke skrevet ned i dette hjemmet (${error.message}). Overføringen fortsetter. `
+            + "Før en send --reply-to til den adressen binder aamio read den.");
+        }
+      }
+      if (frame.kind === "offer") await this.runtime.saveJson(this.checkpoint, { w: reader.channel.w, instance: reader.instance, seq: entry.seq });
+      return frame;
+    }
+    throw new TransferError("Tidsavbrudd i påvente av " + kinds.join("/") + ". Kontroller begge terminalene.");
+  }
+
+  /**
+   * What the channels hold now came before this receive started: an offer among it is passed over, as one a sender gave
+   * up on may be. The service's count of the thread marks it, so no clock is asked.
+   */
+  async startFresh() {
+    for (const reader of this.readers) {
+      const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, 0, 1);
+      const why = Link.ended(reader, status, page);
+      if (why !== null) throw new ChannelGone(why);
+      if (status === 200 && isObject(page) && Number.isInteger(page.count)) reader.floor = page.count;
+    }
+  }
+
+  // Over HTTPS the service carries a file at once: nothing to check before the offer, and no wait longer than asked.
+  async beforeOffer() {}
+
+  async phaseSeconds(timeout) {
+    return timeout;
+  }
+
+  async describe() {
+    return null;
+  }
+
+  /** The address this side's frames go to: in a receive the one the partner's verified offer named. */
+  replyAddress() {
+    return this.address;
+  }
+
+  // And the service has a message when send returns: no receipt to wait for before the program leaves.
+  async answerSeconds(timeout) {
+    return timeout;
+  }
+
+  async settle() {
+    return [];
+  }
+}
+
+function coreTooOld() {
+  return "aamio-files krever en kjerne med det tillegget bruker for filer over en lokal transport (aamio 0.8.13 eller nyere i 0.8-serien). "
+    + "Installer aamio-files på nytt med npm. Ingenting er sendt eller tatt imot.";
+}
+
+/**
+ * A partner bound to a transport: every frame goes as a message over it, and never over HTTPS instead. What comes over
+ * the transport waits in the home. This takes only the partner's sealed frames of this transfer and leaves the rest, a
+ * chat message too, to aamio read. There is no reply address on a transport: the binding is the route both ways.
+ */
+export class CarriedLink {
+  static async open(runtime, bodyJson, peer, timeout, maxSeconds = MAX_SECONDS) {
+    const link = new CarriedLink(runtime, bodyJson, peer, timeout, maxSeconds);
+    if (!["limits", "outcome", "refused", "drain", "entries", "taken"].every((name) => typeof link.service[name] === "function")) {
+      throw new TransferError(coreTooOld());
+    }
+    // The transport runs while this process holds the home, so the partner's frames have somewhere to come.
+    await link.service.start();
+    return link;
+  }
+
+  constructor(runtime, bodyJson, peer, timeout, maxSeconds) {
+    this.runtime = runtime;
+    this.bodyJson = bodyJson;
+    this.partner = peer.name;
+    this.key = peer.key;
+    this.pk = new Uint8Array(Buffer.from(this.key, "base64url"));
+    this.timeout = timeout;
+    this.maxSeconds = maxSeconds;
+    this.service = runtime.transportService();
+    this.stale = new Set();
+    this.said = new Set();
+    // What this transfer sent that has no receipt yet, by the core's mark; the frames sent a second time, each once; and
+    // what the core turned away of the partner's, said once.
+    this.sent = new Map();
+    this.again = new Set();
+    this.turned = new Set();
+    // A receipt is the partner's core saying it has the message: over a transport the host waits for it and says so.
+    this.confirms = true;
+  }
+
+  /** What waits in the home now came before this receive started: an offer among it is passed over. */
+  async startFresh() {
+    this.stale = new Set(this.service.entries(this.bodyJson).map((entry) => entry.mark));
+  }
+
+  limits(size = 0) {
+    return this.service.limits(this.pk, size);
+  }
+
+  async send(frame) {
+    let sent;
+    try {
+      sent = await this.runtime.send(this.key, { text: "aamio-files " + frame.kind, data: { files: frame } });
+    } catch (error) {
+      if (NO_ROUTE.includes(error?.code)) throw Object.assign(error, { lookup: true });
+      throw error;
+    }
+    if (sent.status === "unknown") {
+      if (ENDED.includes(sent.ended)) return this.sendAgain(frame, sent.ended);
+      throw new TransferError(`${sent.via} fikk ingen kvittering for ${frame.kind}, og partneren kan ha fått det eller ikke. Se aamio transport list før nytt forsøk.`);
+    }
+    // The core goes on sending it while this program runs: what becomes of it is looked at in watch.
+    if (sent.status !== "confirmed" && sent.mark) this.sent.set(sent.mark, frame);
+  }
+
+  /**
+   * A frame the partner's aamio answered that it did not store, or whose session that aamio does not know: it goes once
+   * more, and the core takes a new session for it. A second such answer for the same frame ends the transfer.
+   */
+  async sendAgain(frame, ended) {
+    const what = `${frame.kind}:${frame.id}`;
+    if (this.again.has(what)) {
+      throw new TransferError(`${this.partner}s aamio tok ikke imot ${frame.kind} i en ny samtale heller. Start begge sider på nytt, og prøv igjen.`);
+    }
+    this.again.add(what);
+    const why = ended === "not_stored"
+      ? `${this.partner}s aamio tok ikke imot ${frame.kind}, fordi samtalen den gikk i, var utløpt der.`
+      : `${this.partner}s aamio kjenner ikke samtalen ${frame.kind} gikk i, og kan ha fått den eller ikke.`;
+    warn(why + " Sender på nytt i en ny samtale.");
+    await this.send(frame);
+  }
+
+  /**
+   * What has happened meanwhile to what this transfer sent, and to what the partner sent: a frame the partner's aamio did
+   * not store goes again, one whose tries are used ends the transfer, and a message of the partner's that the core here
+   * turned away is said, once.
+   */
+  async watch() {
+    for (const [mark, frame] of [...this.sent]) {
+      const now = this.service.outcome(mark);
+      if (now.status === "confirmed") {
+        this.sent.delete(mark);
+      } else if (now.status === "unknown") {
+        this.sent.delete(mark);
+        if (ENDED.includes(now.ended)) {
+          await this.sendAgain(frame, now.ended);
+        } else {
+          throw new TransferError(`Det kom ingen kvittering for ${frame.kind} fra ${this.partner}, og alle forsøkene er brukt. `
+            + "Partneren kan ha fått det eller ikke. Se aamio transport list før nytt forsøk.");
+        }
+      }
+    }
+    for (const refusal of this.service.refused(this.pk)) {
+      const what = `${refusal.session}:${refusal.code}`;
+      if (this.turned.has(what) || !Object.hasOwn(TURNED_AWAY, refusal.code)) continue;
+      this.turned.add(what);
+      const told = refusal.answered ? `${this.partner}s aamio får beskjed om det.` : `${this.partner}s aamio får ikke beskjed om det over transporten.`;
+      warn(`En melding fra ${this.partner} ble avvist her: ${TURNED_AWAY[refusal.code]}. ${told}`);
+    }
+  }
+
+  async wait(kinds, seconds, agreement = null) {
+    const end = monotonic() + seconds;
+    while (monotonic() < end) {
+      await this.watch();
+      for (const entry of this.service.entries(this.bodyJson)) {
+        const frame = frameOf(entry, this.key, kinds, agreement);
+        if (frame === null) continue;
+        if (frame.kind === "offer" && this.stale.has(entry.mark)) {
+          if (!this.said.has(entry.mark)) {
+            this.said.add(entry.mark);
+            passedOver(frame);
+          }
+          continue;
+        }
+        this.service.taken([entry.mark]);
+        // The partner's next frame shows that what went before it arrived: no receipt is waited for any more.
+        this.sent.clear();
+        return frame;
+      }
+      await sleep(Math.min(0.5, Math.max(0, end - monotonic())));
+    }
+    throw new TransferError("Tidsavbrudd i påvente av " + kinds.join("/") + ". Kontroller begge terminalene.");
+  }
+
+  /**
+   * Seconds the frames of the transfer of a file of size bytes take on the medium at the rate the transport gave: the
+   * data, and the three small messages at the least they are. The waits, the core's own answers and frames sent again
+   * come on top.
+   */
+  async least(size) {
+    return (await this.limits(carriedSize(size))).least + 3 * (await this.limits(SMALL_LEAST)).least;
+  }
+
+  /**
+   * Stops before the offer when the medium cannot carry the file in one message, goes readable, or its frames alone would
+   * take longer than the owner allows; else says how long they take.
+   */
+  async beforeOffer(offer) {
+    const need = carriedSize(offer.size);
+    const said = await this.limits(need);
+    const route = `${said.via} (profilen ${said.profile})`;
+    if (!said.sealed) {
+      throw new Refused(`Ruten til ${this.partner} over ${route} er lesbar, og filer sendes bare forseglet. Bind partneren med en forseglet profil.`);
+    }
+    if (need > said.max_content) {
+      const most = Math.max(0, 3 * Math.floor((said.max_content - carriedSize(0)) / 4));
+      throw new Refused(`Fila er for stor for ${route}: ${offer.size} byte, og høyst ${most} byte går i én melding der med rammer på ${said.frame} byte. Ingenting er sendt.`);
+    }
+    // The time the frames take is the least a transfer takes, and what the owner's limit is held against.
+    const seconds = await this.least(offer.size);
+    if (seconds > this.maxSeconds) {
+      throw new Refused(`Rammene bruker ${spoken(seconds)} over ${route}, og grensen er ${this.maxSeconds} s. Hev den med --max-seconds, eller send en mindre fil. Ingenting er sendt.`);
+    }
+    say(`Over ${said.via}: rammene bruker ${spoken(seconds)} på mediet. Venting og rammer som sendes på nytt, kommer i tillegg.`);
+  }
+
+  /** The wait for the file and its receipt: as long as asked, and at least three times what a send of it waits. */
+  async phaseSeconds(timeout, size) {
+    return Math.max(timeout, Math.ceil(3 * (await this.limits(carriedSize(size))).seconds));
+  }
+
+  /** The wait for the receipt of this side's last message: as long as asked, and at least three times a small message's. */
+  async answerSeconds(timeout) {
+    return Math.max(timeout, Math.ceil(3 * (await this.limits(SMALL_CONTENT)).seconds));
+  }
+
+  async describe(offer) {
+    return `Via: ${(await this.service.limits(this.pk)).via}, ${spoken(await this.least(offer.size))} på mediet`;
+  }
+
+  /** null: there is no reply address on a transport, where the binding is the route both ways. */
+  replyAddress() {
+    return null;
+  }
+
+  /**
+   * Before the program leaves. The frames of kinds this transfer sent are waited for until each has its receipt, for
+   * seconds at the most: the core sends them again only while this process runs. Then what the core has queued is let go
+   * out, as the receipt it owes for the partner's last message. Gives the kinds that have no receipt yet.
+   */
+  async settle(kinds, seconds) {
+    const end = monotonic() + seconds;
+    let left;
+    while (true) {
+      await this.watch();
+      left = [...this.sent.values()].map((frame) => frame.kind).filter((kind) => kinds.includes(kind));
+      if (!left.length || monotonic() >= end) break;
+      await sleep(Math.min(0.5, Math.max(0, end - monotonic())));
+    }
+    await this.service.drain(Math.max(1, Math.min(seconds, (await this.limits(SMALL_CONTENT)).seconds)));
+    return left;
+  }
+}
+
+/**
+ * The last wait, after a transfer is decided: the kinds of this side's last word that have no receipt yet, as settle gives
+ * them. What stops the wait is said and changes nothing that was decided before it.
+ */
+async function unconfirmed(link, kinds, timeout) {
+  try {
+    return await link.settle(kinds, await link.answerSeconds(timeout));
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    warn(error.message);
+    return [];
+  }
+}
+
+export async function sendFile(link, addon, path, timeout, log = NO_LOG) {
+  const file = realpathSync.native(String(path));
+  const offer = addon.call("offer", file);
+  await link.beforeOffer(offer);
+  try {
+    await link.send(offer);
+  } catch (error) {
+    if (error?.lookup) throw new TransferError(`Fant ingen bekreftet rute til ${link.partner}. Tilbudet ble ikke sendt. ${error.message}`);
+    throw error;
+  }
+  log.event("offer_sent", offer);
+  say(`Tilbud sendt til ${link.partner}: ${offer.name} (${offer.size} byte), overføring ${offer.id}.`);
+  const decision = await link.wait(["accept", "decline"], timeout, offer);
+  if (decision.kind === "decline") {
+    log.event("declined_by_peer");
+    say("Mottakeren avslo. Ingen filinnhold sendt.");
+    // The receipt the core owes for the answer goes out before the transport stops.
+    await unconfirmed(link, [], timeout);
+    return false;
+  }
+  log.event("accepted");
+  let packet;
+  try {
+    packet = addon.call("pack", file, compact(offer));
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    await link.send(response("cancel", offer));
+    if ((await unconfirmed(link, ["cancel"], timeout)).length) warn(`Avbruddet er ikke kvittert av ${link.partner}, som kan stå og vente på filinnholdet.`);
+    throw error;
+  }
+  await link.send(packet);
+  log.event("data_sent");
+  let result;
+  try {
+    result = await link.wait(["saved", "failed"], await link.phaseSeconds(timeout, offer.size), offer);
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    throw new TransferError(`Filinnholdet ble sendt. Lagring er ubekreftet. ${error.message}`);
+  }
+  // The partner's last word has come. The receipt the core owes for it goes out before the transport stops.
+  await unconfirmed(link, [], timeout);
+  if (result.kind === "failed") {
+    log.event("failed_by_peer");
+    throw new TransferError("Mottakeren klarte ikke å lagre og kontrollere filen.");
+  }
+  log.event("saved_receipt");
+  say(`Mottatt av ${link.partner}: ${offer.name}  SHA-256 ${offer.sha256}`);
+  return true;
+}
+
+/** A line the owner types, or null at the end of input. */
+export function askLine(prompt) {
+  return new Promise((done) => {
+    const lines = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
+    let answered = false;
+    process.stdout.write(prompt);
+    lines.once("line", (line) => {
+      answered = true;
+      lines.close();
+      done(line);
+    });
+    lines.once("close", () => {
+      if (!answered) done(null);
+    });
+  });
+}
+
+export async function receiveFile(link, addon, directory, timeout, { confirm = askLine, rules = [], log = NO_LOG } = {}) {
+  const folder = realpathSync.native(String(directory));
+  if (!statSync(folder).isDirectory()) throw new TransferError("Velg en eksisterende mottaksmappe.");
+  await link.startFresh();
+  say(`Venter på filtilbud fra ${link.partner} ...`);
+  const offer = addon.call("inspect", compact(await link.wait(["offer"], timeout)));
+  log.event("offer_received", offer);
+  const via = await link.describe(offer);
+  // The address the offer asked for answers at is the one a send --reply-to back to this partner takes.
+  const reply = link.replyAddress();
+  say(`Avsender: ${link.partner} (${link.key})\n` + (typeof reply === "string" ? `Svaradresse: ${reply}\n` : "")
+    + `Overføring: ${offer.id}\nFil: ${offer.name} (${offer.size} byte)\n` + (typeof via === "string" ? via + "\n" : "")
+    + `SHA-256: ${offer.sha256}\nMål: ${join(folder, offer.name)}`);
+  let approved;
+  let why;
+  if (rules.length) {
+    // The owner's own rules answer in place of the question; an offer none of them fits is declined.
+    [approved, why] = acceptRules.decide(rules, offer);
+    say((approved ? "Godtatt: " : "Avslått: ") + why);
+  } else {
+    why = "spørsmålet på terminalen";
+    const line = await confirm("Lagre filen? Skriv ja for å godta: ");
+    approved = typeof line === "string" && line.trim().toLowerCase() === "ja";
+  }
+  log.event(approved ? "approved" : "declined", null, { rule: why });
+  if (!approved) {
+    await link.send(response("decline", offer));
+    say("Avslått.");
+    if ((await unconfirmed(link, ["decline"], timeout)).length) {
+      warn(`Avslaget er ikke kvittert av ${link.partner}. Det ligger i utboksen og sendes igjen neste gang aamio kjører i dette hjemmet, `
+        + `og når bare fram mens kommandoen hos ${link.partner} fortsatt venter.`);
+    }
+    return false;
+  }
+  await link.send(response("accept", offer));
+  const packet = await link.wait(["data", "cancel"], await link.phaseSeconds(timeout, offer.size), offer);
+  if (packet.kind === "cancel") {
+    log.event("cancelled_by_peer");
+    await unconfirmed(link, [], timeout);
+    throw new TransferError("Avsenderen avbrøt før filinnholdet ble sendt.");
+  }
+  let stored;
+  try {
+    const scratch = mkdtempSync(join(tmpdir(), "aamio-files-"));
+    try {
+      const local = join(scratch, "packet.json");
+      writeFileSync(local, compact(packet), "utf8");
+      stored = addon.call("save", compact(offer), local, folder);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    await link.send(response("failed", offer));
+    if ((await unconfirmed(link, ["failed"], timeout)).length) warn(`Beskjeden om at lagringen feilet, er ikke kvittert av ${link.partner}, som kan stå og vente.`);
+    throw error;
+  }
+  log.event("saved_local", null, { path: stored.path });
+  say("Lagret og kontrollert: " + stored.path);
+  // The sender waits for this word, and the core sends it again only while this program runs: it stays until the receipt
+  // for it has come. Over HTTPS the service has the message when send returns.
+  let left;
+  let waited;
+  try {
+    await link.send(stored.receipt);
+    log.event("receipt_sent");
+    waited = await link.answerSeconds(timeout);
+    left = await link.settle(["saved"], waited);
+  } catch (error) {
+    if (!stopped(error) || link.confirms !== true) throw error;
+    log.event("receipt_unconfirmed");
+    throw new Unconfirmed(`Fila er lagret og kontrollert her, men det er ikke bekreftet at ${link.partner} har fått beskjeden om det. ${error.message}`);
+  }
+  if (left.length) {
+    log.event("receipt_unconfirmed");
+    throw new Unconfirmed(`Fila er lagret og kontrollert her, men ${link.partner} har ikke kvittert for beskjeden om det etter ${waited} s. `
+      + "Beskjeden ligger i utboksen og sendes igjen neste gang aamio kjører i dette hjemmet, for eksempel med "
+      + `aamio read --wait 25. Den når bare fram mens kommandoen hos ${link.partner} fortsatt venter. Har den `
+      + `sluttet, tar ikke aamio hos ${link.partner} imot beskjeden, og ${link.partner} må få vite på en annen måte at fila er lagret.`);
+  }
+  if (link.confirms === true) say(`${link.partner} har kvittert for beskjeden om at fila er lagret.`);
+  return true;
+}
+
+/** A channel only the partner may write to, its address handed over sealed and signed when handoverTo names where. */
+export async function openChannel(runtime, partner, ttl, handoverTo = null) {
+  const peer = runtime.partnerByKey(partner) ?? runtime.partnerByName(partner);
+  if (!peer) throw new TransferError("Ukjent partner. Registrer den bekreftede offentlige nøkkelen med aamio partner add.");
+  const opened = await runtime.channelOpenWith(peer.key, { ttl, label: `files-${Math.floor(Date.now() / 1000)}`, replyTo: handoverTo });
+  const channel = runtime.channel(opened.label);
+  const until = new Date(channel.expire_at * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+  say(`Kanal åpnet for ${peer.name}: ${channel.label}, adresse ${channel.w}, utløper ${until}.`);
+  if (handoverTo) {
+    say(`Adressen er sendt forseglet og signert til ${handoverTo}.`);
+  } else {
+    say("Adressen er ikke sendt til noen. aamio bruker en adresse bare når den kommer i en signert melding, "
+      + "så gi den med --handover-to, eller på en annen måte partneren kan bruke.");
+  }
+  return channel;
+}
+
+const USAGE = "usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FIL] {send,receive} ...";
+const USAGE_SEND = "usage: aamio-files send [-h] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS] partner file";
+const USAGE_RECEIVE = "usage: aamio-files receive [-h] [--accept-if REGEL] [--open-channel] [--ttl TTL] [--handover-to ADRESSE] partner directory";
+const HELP = `${USAGE}
+
+Send én liten fil eller godkjenn ett filtilbud fra en bekreftet AAMIO-partner.
+
+positional arguments:
+  {send,receive}
+    send                tilby en fil til en partner
+    receive             vent på tilbud og bekreft på terminalen
+
+options:
+  -h, --help            show this help message and exit
+  --home HOME
+  --channel CHANNEL     egen mottakskanal, for eksempel kanalen fra en poke
+  --timeout TIMEOUT     sekunder per ventefase (standard 180)
+  --log FIL             skriv én JSON-linje per hendelse i overføringen til denne fila; uten valget skrives ingen logg
+`;
+const HELP_SEND = `${USAGE_SEND}
+
+positional arguments:
+  partner
+  file
+
+options:
+  -h, --help            show this help message and exit
+  --reply-to REPLY_TO   partnerens kjente skriveadresse: fra et bekreftet poke-svar, eller den receive viser som Svaradresse når partneren har sendt et tilbud
+  --max-seconds MAX_SECONDS
+                        over en lokal transport: stopp før tilbudet når rammene alene ville brukt lenger på mediet (standard 600)
+`;
+const HELP_RECEIVE = `${USAGE_RECEIVE}
+
+positional arguments:
+  partner
+  directory
+
+options:
+  -h, --help            show this help message and exit
+  --accept-if REGEL     godta uten spørsmål når tilbudet passer, for eksempel name=rapport-*.txt,max-bytes=4096 eller sha256=…; kan gis flere ganger, og et tilbud ingen regel passer, avslås
+  --open-channel        åpne en ny kanal bare partneren kan skrive til, og vent på tilbudet der
+  --ttl TTL             levetiden til kanalen fra --open-channel, 30 til 3600 sekunder (standard 1800)
+  --handover-to ADRESSE
+                        med --open-channel: send kanalens adresse forseglet og signert til denne skriveadressen
+`;
+
+/** A wrong command line: said as argparse says it, with exit code 2. */
+export class Usage extends Error {
+  constructor(message, usage = USAGE, prog = "aamio-files") {
+    super(message);
+    this.usage = usage;
+    this.prog = prog;
+  }
+}
+
+/** A help text asked for: printed, and exit code 0. */
+class Help extends Error {
+  constructor(text) {
+    super("help");
+    this.text = text;
+  }
+}
+
+function integer(value, name, usage, prog) {
+  if (value === undefined) throw new Usage(`argument ${name}: expected one argument`, usage, prog);
+  if (!/^[-+]?\d+$/.test(value.trim())) throw new Usage(`argument ${name}: invalid int value: '${value}'`, usage, prog);
+  return Number(value.trim());
+}
+
+/** The command line as aamio-python's argparse reads it. */
+export function parse(argv) {
+  const args = { home: null, channel: "inbox", timeout: 180, log: null, mode: null, partner: null, file: null, directory: null,
+    replyTo: null, maxSeconds: MAX_SECONDS, acceptIf: [], openChannel: false, ttl: null, handoverTo: null };
+  const words = [...argv];
+  const value = (name, usage, prog) => {
+    const next = words.shift();
+    if (next === undefined || (next.startsWith("-") && next !== "-")) throw new Usage(`argument ${name}: expected one argument`, usage, prog);
+    return next;
+  };
+  while (words.length) {
+    const word = words[0];
+    if (word === "-h" || word === "--help") throw new Help(HELP);
+    if (!word.startsWith("-") || word === "-") break;
+    words.shift();
+    const [name, inline] = word.includes("=") ? [word.slice(0, word.indexOf("=")), word.slice(word.indexOf("=") + 1)] : [word, undefined];
+    const take = () => (inline !== undefined ? inline : value(name, USAGE, "aamio-files"));
+    if (name === "--home") args.home = take();
+    else if (name === "--channel") args.channel = take();
+    else if (name === "--timeout") args.timeout = integer(take(), "--timeout", USAGE, "aamio-files");
+    else if (name === "--log") args.log = take();
+    else throw new Usage(`unrecognized arguments: ${word}`);
+  }
+  const mode = words.shift();
+  if (mode === undefined) throw new Usage("the following arguments are required: mode");
+  if (mode !== "send" && mode !== "receive") throw new Usage(`argument mode: invalid choice: '${mode}' (choose from send, receive)`);
+  args.mode = mode;
+  const usage = mode === "send" ? USAGE_SEND : USAGE_RECEIVE;
+  const prog = `aamio-files ${mode}`;
+  const positional = [];
+  while (words.length) {
+    const word = words.shift();
+    if (word === "-h" || word === "--help") throw new Help(mode === "send" ? HELP_SEND : HELP_RECEIVE);
+    if (!word.startsWith("-") || word === "-") {
+      positional.push(word);
+      continue;
+    }
+    const [name, inline] = word.includes("=") ? [word.slice(0, word.indexOf("=")), word.slice(word.indexOf("=") + 1)] : [word, undefined];
+    const take = () => (inline !== undefined ? inline : value(name, usage, prog));
+    if (mode === "send" && name === "--reply-to") args.replyTo = take();
+    else if (mode === "send" && name === "--max-seconds") args.maxSeconds = integer(take(), "--max-seconds", usage, prog);
+    else if (mode === "receive" && name === "--accept-if") args.acceptIf.push(take());
+    else if (mode === "receive" && name === "--open-channel" && inline === undefined) args.openChannel = true;
+    else if (mode === "receive" && name === "--ttl") args.ttl = integer(take(), "--ttl", usage, prog);
+    else if (mode === "receive" && name === "--handover-to") args.handoverTo = take();
+    else throw new Usage(`unrecognized arguments: ${word}`);
+  }
+  const names = mode === "send" ? ["partner", "file"] : ["partner", "directory"];
+  if (positional.length < 2) throw new Usage(`the following arguments are required: ${names.slice(positional.length).join(", ")}`, usage, prog);
+  if (positional.length > 2) throw new Usage(`unrecognized arguments: ${positional.slice(2).join(" ")}`);
+  args.partner = positional[0];
+  args[names[1]] = positional[1];
+  return args;
+}
+
+/** The checks aamio-python makes after argparse, with its words. A Usage when one fails. */
+function check(args) {
+  if (args.timeout < 1 || args.timeout > 3600) throw new Usage("--timeout må være mellom 1 og 3600 sekunder");
+  let rules = [];
+  if (args.mode === "receive") {
+    try {
+      rules = acceptRules.parseRules(args.acceptIf);
+    } catch (error) {
+      throw new Usage(error.message);
+    }
+    if (args.openChannel && args.channel !== "inbox") throw new Usage("--open-channel åpner en kanal selv, så den kan ikke brukes sammen med --channel");
+    if (!args.openChannel && (args.ttl !== null || args.handoverTo !== null)) throw new Usage("--ttl og --handover-to brukes bare sammen med --open-channel");
+    if (args.ttl !== null && !(args.ttl >= 30 && args.ttl <= 3600)) throw new Usage("--ttl må være mellom 30 og 3600 sekunder");
+    if (args.handoverTo !== null && !ADDRESS.test(args.handoverTo)) throw new Usage("--handover-to er en skriveadresse: 20 tegn fra a-z og 2-7");
+  }
+  if (args.mode === "send" && args.maxSeconds < 1) throw new Usage("--max-seconds er et helt antall sekunder, minst 1");
+  return rules;
+}
+
+/** The home as aamio-python takes it: --home, else AAMIO_HOME, else ~/.aamio, with ~ expanded, as an absolute path. */
+function homeOf(given) {
+  const home = given ?? (process.env.AAMIO_HOME || join(homedir(), ".aamio"));
+  return resolve(home === "~" || home.startsWith("~/") || home.startsWith("~\\") ? join(homedir(), home.slice(1)) : home);
+}
+
+let running = null;
+
+export async function run(argv) {
+  const args = parse(argv);
+  const rules = check(args);
+  const home = homeOf(args.home);
+  if (!existsSync(join(home, "key")) || !statSync(join(home, "key")).isFile()) throw new Usage("Velg et eksisterende AAMIO-hjem. Kjør aamio init før første bruk.");
+  const { runtime: runtimeModule, addons, client, bin } = await core();
+  // Where the core runs it: enabled in the home.
+  if (!(await addons.loaded(home)).some((manifest) => manifest.NAME === "files")) throw new Usage("Aktiver først tillegget i dette hjemmet med aamio addon enable files.");
+  const runtime = await runtimeModule.NodeRuntime.open({ home });
+  running = runtime;
+  try {
+    const addon = new Addon(home, bin);
+    const peer = runtime.partnerByKey(args.partner) ?? runtime.partnerByName(args.partner);
+    if (!peer) throw new TransferError("Ukjent partner. Registrer den bekreftede offentlige nøkkelen med aamio partner add.");
+    let link;
+    let where;
+    if (boundPartner(runtime, peer.key)) {
+      // A partner bound to a transport is reached over it, as aamio send reaches it, and never over HTTPS.
+      if (args.channel !== "inbox" || args.openChannel || args.replyTo) {
+        throw new Refused(`${peer.name} er bundet til en lokal transport, og --channel, --open-channel og --reply-to gjelder bare innbokser over HTTPS. Ingenting er sendt.`);
+      }
+      link = await CarriedLink.open(runtime, runtimeModule.bodyJson, peer, args.timeout, args.maxSeconds);
+      where = "transport";
+    } else {
+      let channel;
+      if (args.mode === "receive" && args.openChannel) {
+        channel = await openChannel(runtime, args.partner, args.ttl === null ? 1800 : args.ttl, args.handoverTo);
+      } else if (args.channel === "inbox") {
+        channel = await runtime.ensureInbox();
+        await runtime.publishPresence(true);
+      } else {
+        channel = runtime.channel(args.channel);
+        if (channel === null || channel.gone || channel.muted || !(channel.expire_at > Date.now() / 1000)) throw new TransferError("Den valgte kanalen er ukjent, utløpt eller inaktiv.");
+      }
+      link = new Link(runtime, client.AamioError, args.partner, channel, args.timeout, args.replyTo);
+      where = channel.label;
+    }
+    const log = new TransferLog(args.log, args.mode, link.partner, link.key);
+    log.event("start", null, { channel: where });
+    let ok;
+    try {
+      ok = args.mode === "send"
+        ? await sendFile(link, addon, args.file, args.timeout, log)
+        : await receiveFile(link, addon, args.directory, args.timeout, { rules, log });
+    } catch (error) {
+      log.event("error", null, { error: error?.name ?? "Error", detail: String(error?.message ?? error).slice(0, 300) });
+      throw error;
+    }
+    log.event("end", null, { ok: Boolean(ok) });
+    return ok ? 0 : 2;
+  } finally {
+    running = null;
+    await runtime.close();
+  }
+}
+
+export async function main(argv = process.argv.slice(2)) {
+  const interrupted = async () => {
+    try {
+      await running?.close();
+    } finally {
+      process.stderr.write("Avbrutt.\n");
+      process.exit(130);
+    }
+  };
+  process.once("SIGINT", interrupted);
+  try {
+    return await run(argv);
+  } catch (error) {
+    if (error instanceof Help) {
+      process.stdout.write(error.text);
+      return 0;
+    }
+    if (error instanceof Usage) {
+      process.stderr.write(`${error.usage}\n${error.prog}: error: ${error.message}\n`);
+      return 2;
+    }
+    process.stderr.write(String(error?.message ?? error) + "\n");
+    if (error instanceof ChannelGone) return 3;
+    if (error instanceof Refused) return 2;
+    if (error instanceof Unconfirmed) return 4;
+    if (!stopped(error) && error?.stack) process.stderr.write(error.stack + "\n");
+    return 1;
+  } finally {
+    process.removeListener("SIGINT", interrupted);
+  }
+}

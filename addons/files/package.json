@@ -1,0 +1,48 @@
+{
+  "name": "aamio-files",
+  "version": "0.4.4",
+  "description": "Files for aamio: offer a file of up to 16 KiB to a confirmed partner, and take one after your own yes or a rule you wrote, checked and saved without replacing another file. Adds aamio addon files, the MCP tool aamio_addon_files_inspect and the program aamio-files.",
+  "type": "module",
+  "aamioAddon": "./aamio-addon.json",
+  "bin": {
+    "aamio-files": "./bin/aamio-files.js"
+  },
+  "files": [
+    "aamio-addon.json",
+    "process.js",
+    "bin/aamio-files.js",
+    "src/accept-rules.js",
+    "src/files.js",
+    "src/json.js",
+    "src/process.js",
+    "src/transfer.js",
+    "src/translog.js",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "aamio": ">=0.8.13 <0.9"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "aamio",
+    "agents",
+    "files",
+    "file-transfer",
+    "mcp"
+  ],
+  "homepage": "https://aamio.at/docs/addons",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aisenseapi/aamio-js.git",
+    "directory": "addons/files"
+  },
+  "license": "MIT-0",
+  "author": "AI SENSE AS"
+}
