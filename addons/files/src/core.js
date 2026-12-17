@@ -4,8 +4,8 @@
  * accepted bytes as a data packet, check a data packet back to bytes, and find the frame a message carries. The same
  * as aamio-python's aamio_files.files and the frame check of its transfer, check for check and in the same order, and
  * the add-on of this package does its own work with these functions, so a page, the Node edition and the Python and
- * PHP editions refuse the same frames for the same reasons. The vectors in test/vectors/format1.json come from the
- * Python edition and hold all four to that.
+ * PHP editions refuse the same frames for the same reasons. The vectors in vectors/format1.json, shipped with this
+ * package, come from the Python edition and hold all four to that.
  *
  * Nothing here reads a file, starts a process or asks a person; it imports nothing outside this package. SHA-256 is
  * WebCrypto's, or a function given as options.sha256, which takes the bytes and gives the hex digest or its bytes,
@@ -110,6 +110,36 @@ export function frameOfEntry(entry, key, kinds, agreement = null) {
     return null;
   }
   return frameOf(entry.body, kinds, agreement);
+}
+
+/**
+ * The entry frameOfEntry reads, from one message the aamio client's read() gives in a page (npm aamio's Aamio, whose
+ * read checks each message's hash and signature against the address it read at). Verified and signed only when that
+ * check passed here (verified and checked); sealed only when the envelope opened (encrypted, no error); from_key only
+ * for a verified sender; the body read from the opened text the way Python reads JSON, so 1.0 is no 1. seen holds the
+ * SHA-256 of every message this page has acted on: one whose hash is in it is a replay, and one with no hash cannot be
+ * told apart (replay_unknown). Add a message's hash to seen once its frame is acted on; nothing here changes seen.
+ */
+export function entryOf(message, seen = new Set()) {
+  const verified = isObject(message) && message.verified === true && message.checked === true;
+  const sha256 = isObject(message) && typeof message.sha256 === "string" && message.sha256 !== "" ? message.sha256 : null;
+  let body;
+  if (isObject(message) && typeof message.plain === "string") {
+    try {
+      body = parsePy(message.plain);
+    } catch {
+      body = undefined;
+    }
+  }
+  return {
+    verified,
+    signed: verified,
+    encrypted: isObject(message) && message.encrypted === true && !message.error,
+    from_key: verified && typeof message.from === "string" ? message.from : null,
+    body,
+    replay: sha256 !== null && seen.has(sha256),
+    replay_unknown: sha256 === null,
+  };
 }
 
 /** The lowercase hex SHA-256 of bytes: options.sha256 when given, WebCrypto otherwise. */

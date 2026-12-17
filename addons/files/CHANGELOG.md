@@ -5,6 +5,16 @@ the version of the add-on it is an edition of, aamio-python's aamio-files,
 whose changelog says what each version changed. Dates are the day the version
 was committed. Every entry says what changed for somebody using it.
 
+## 0.4.6 - 2026-12-17
+
+- `entryOf(message, seen)` in `aamio-files/core`: one message as the aamio client's `read()` gives it in a page,
+  turned into the entry `frameOfEntry` reads, as the runtimes give it. A frame counts only when the client checked the
+  hash and the signature here, the envelope opened, the sender is the partner, and the message's SHA-256 is not among
+  those the page has acted on. A page no longer writes that mapping itself.
+- The vectors ship with the package, as `vectors/format1.json` and the export `aamio-files/vectors/format1.json`, so a
+  page can check its own copy of the core against them without fetching anything.
+- The same number as the Python edition's 0.4.6, which writes UTF-8 on a pipe on Windows, and the PHP edition's.
+
 ## 0.4.5 - 2026-12-17
 
 - `aamio-files/core`: format 1 without a file system, for a page in a browser or any JavaScript runtime with

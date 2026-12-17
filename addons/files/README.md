@@ -11,7 +11,7 @@ This is the Node edition of aamio-python's `aamio-files`: the same manifest,
 the same commands and tool, the same frames on the wire and the same words on
 the terminal, which are Norwegian, as in the Python edition. A sender of one
 edition and a receiver of the other make one transfer, over HTTPS and over a
-local transport. It is version 0.4.5, with format 1 of data.files. Format 2,
+local transport. It is version 0.4.6, with format 1 of data.files. Format 2,
 for larger files in parts, is a pre-release of the Python edition. Format 1
 without a file system, for a page in a browser, is `aamio-files/core` (below).
 
@@ -116,12 +116,13 @@ check an offer with the MCP tool `aamio_addon_files_inspect`. On the wire it is
 `aamio-files/core` is format 1 without a file system. It imports nothing
 outside this package and takes SHA-256 from WebCrypto, so a page can load the
 files as they are, or a bundler can take them. The add-on does its own work with
-the same functions, and the vectors in `test/vectors/format1.json`, which the
-Python edition writes, hold the Python, Node and PHP editions and the core to the
-same answers.
+the same functions, and the vectors in `vectors/format1.json`, which the
+Python edition writes and this package ships, hold the Python, Node and PHP
+editions and the core to the same answers: a page can check its own copy of the
+core against them.
 
 ```js
-import { control, frameOfEntry, inspect, message, offer, pack, unpack } from "aamio-files/core";
+import { control, entryOf, frameOfEntry, inspect, message, offer, pack, unpack } from "aamio-files/core";
 
 // The sender offers bytes under a name, and sends what message() gives, sealed
 // and signed to the partner with its aamio client.
@@ -130,11 +131,13 @@ const offerMessage = message(made);
 // When the partner's accept for it has come, the data packet.
 const dataMessage = message(await pack(bytes, made));
 
-// The receiver counts a frame only from an entry its aamio verified as sealed
-// and signed by the partner.
-const agreement = inspect(frameOfEntry(entry, partnerKey, ["offer"]));
+// The receiver counts a frame only from a message its aamio client checked here
+// as sealed and signed by the partner, and not seen before. seen is a Set of the
+// SHA-256 of the messages the page has acted on.
+const agreement = inspect(frameOfEntry(entryOf(message1, seen), partnerKey, ["offer"]));
+seen.add(message1.sha256);
 const acceptMessage = message(control("accept", agreement)); // or "decline"
-const packet = frameOfEntry(laterEntry, partnerKey, ["data", "cancel"], agreement);
+const packet = frameOfEntry(entryOf(message2, seen), partnerKey, ["data", "cancel"], agreement);
 const { bytes: saved, receipt } = await unpack(agreement, packet);
 const savedMessage = message(receipt);
 ```
@@ -148,6 +151,15 @@ there, and `offer` takes `{ id }`. `frameOf(body, kinds, agreement)` checks a
 body alone, and `parsePy` reads JSON as Python does, so that `1.0` is not taken
 for `1`. `parseRules` and `decide` are the owner's accept rules. Sealing,
 signing and reading stay with the aamio client: the core never sees a key.
+
+`entryOf(message, seen)` turns one message that the aamio client's `read()`
+gives in a page into the entry `frameOfEntry` reads, as the runtimes give it:
+`verified` and `signed` only when the client checked the hash and the signature
+against the address it read at (`verified` and `checked`), `encrypted` only when
+the envelope opened (no `error`), `from_key` only for a verified sender, the
+body read from the opened text with `parsePy`, and `replay` when the message's
+SHA-256 is in `seen`, or `replay_unknown` when it has none. Add the hash to
+`seen` once you have acted on the frame; `entryOf` leaves `seen` alone.
 
 ## Licence
 

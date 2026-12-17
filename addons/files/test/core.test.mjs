@@ -1,5 +1,5 @@
 // aamio-files/core, the format without a file system, against the vectors the Python edition writes
-// (test/vectors/format1.json, from aamio-python's addons/files/vectors): names, offers, offers of bytes, answers,
+// (vectors/format1.json, from aamio-python's addons/files/vectors): names, offers, offers of bytes, answers,
 // frames in messages, data packets and the owner's rules. The disk edition in files.js meets the same offers and
 // packets through its own files. And the core stays loadable in a browser: it imports nothing outside this package.
 import { test } from "node:test";
@@ -12,7 +12,7 @@ import * as core from "../src/core.js";
 import * as files from "../src/files.js";
 import { frameOf as transferFrameOf } from "../src/transfer.js";
 
-const VECTORS = new URL("./vectors/format1.json", import.meta.url);
+const VECTORS = new URL("../vectors/format1.json", import.meta.url);
 const vectors = JSON.parse(readFileSync(VECTORS, "utf8"));
 const bytesOf = (content) => content.base64 !== undefined
   ? new Uint8Array(Buffer.from(content.base64, "base64"))
@@ -179,4 +179,26 @@ test("the core loads in a browser: no import outside the package, no Node global
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(pkg.exports["./core"], "./src/core.js");
   for (const name of ["src/core.js", "src/json.js", "src/accept-rules.js"]) assert.ok(pkg.files.includes(name), name);
+});
+
+test("entryOf takes a message as the aamio client's read gives it in a page, and frameOfEntry finds its frame only when it should", () => {
+  const key = "partner-key-as-the-core-gives-it-0000000000";
+  const agreement = vectors.frames[0].agreement;
+  const accept = core.control("accept", agreement);
+  const plain = JSON.stringify({ from: "0".repeat(8), ...core.message(accept), seen: "0".repeat(64) });
+  const good = { seq: 3, verified: true, checked: true, from: key, encrypted: true, plain, error: undefined, sha256: "ab".repeat(32) };
+  const find = (message, seen) => core.frameOfEntry(core.entryOf(message, seen), key, ["accept", "decline"], agreement);
+  assert.deepEqual(find(good), accept);
+  assert.deepEqual(core.entryOf(good), { verified: true, signed: true, encrypted: true, from_key: key, body: core.parsePy(plain), replay: false, replay_unknown: false });
+  assert.equal(find({ ...good, checked: false }), null, "the service's word alone is not a check here");
+  assert.equal(find({ ...good, verified: false, from: null }), null, "not verified");
+  assert.equal(find({ ...good, encrypted: false }), null, "not sealed");
+  assert.equal(find({ ...good, error: "envelope does not open with these keys" }), null, "sealed but not opened");
+  assert.equal(find({ ...good, from: "another-key-000000000000000000000000000000" }), null, "another sender");
+  assert.equal(find(good, new Set([good.sha256])), null, "a message acted on before is a replay");
+  assert.equal(find({ ...good, sha256: undefined }), null, "a message with no hash cannot be told from a replay");
+  assert.equal(find({ ...good, plain: plain.replace('"v":1', '"v":1.0') }), null, "1.0 is no 1, as Python reads it");
+  assert.equal(find({ ...good, plain: "hei" }), null, "text that is no JSON");
+  assert.equal(find(null), null, "no message");
+  assert.equal(find({ ...good, plain: null }), null, "nothing opened");
 });
