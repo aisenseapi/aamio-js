@@ -5,6 +5,17 @@ the version of the add-on it is an edition of, aamio-python's aamio-files,
 whose changelog says what each version changed. Dates are the day the version
 was committed. Every entry says what changed for somebody using it.
 
+## 0.4.5 - 2026-12-17
+
+- `aamio-files/core`: format 1 without a file system, for a page in a browser or any JavaScript runtime with
+  WebCrypto. It makes an offer of bytes, inspects one, answers it, packs the accepted bytes, checks a data packet back
+  to bytes and a saved receipt, and finds the frame a message carries, with the reasons the other editions give. It
+  imports nothing outside this package. The add-on and the program `aamio-files` do their own work with the same
+  functions, so nothing they do changes.
+- The format is held to vectors the Python edition writes, `test/vectors/format1.json`: names, offers, offers of bytes,
+  answers, frames in messages, data packets and the owner's rules, for the core and for the add-on's own files.
+- The same number as the Python edition's 0.4.5, in which nothing changes, and as the first PHP edition.
+
 ## 0.4.4 - 2026-12-17
 
 - The first Node edition, the same as aamio-files 0.4.4 for Python: a file of up to 16 KiB offered to a confirmed

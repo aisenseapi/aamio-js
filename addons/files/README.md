@@ -11,8 +11,9 @@ This is the Node edition of aamio-python's `aamio-files`: the same manifest,
 the same commands and tool, the same frames on the wire and the same words on
 the terminal, which are Norwegian, as in the Python edition. A sender of one
 edition and a receiver of the other make one transfer, over HTTPS and over a
-local transport. It is version 0.4.4, with format 1 of data.files. Format 2,
-for larger files in parts, is a pre-release of the Python edition.
+local transport. It is version 0.4.5, with format 1 of data.files. Format 2,
+for larger files in parts, is a pre-release of the Python edition. Format 1
+without a file system, for a page in a browser, is `aamio-files/core` (below).
 
 ## Install
 
@@ -109,6 +110,44 @@ run as a process of their own for each call, as contract 2 says. An agent can
 check an offer with the MCP tool `aamio_addon_files_inspect`. On the wire it is
 `body.data.files` version 1: `offer → accept → data → saved`, with `decline`,
 `cancel` and `failed`.
+
+## In a browser: aamio-files/core
+
+`aamio-files/core` is format 1 without a file system. It imports nothing
+outside this package and takes SHA-256 from WebCrypto, so a page can load the
+files as they are, or a bundler can take them. The add-on does its own work with
+the same functions, and the vectors in `test/vectors/format1.json`, which the
+Python edition writes, hold the Python, Node and PHP editions and the core to the
+same answers.
+
+```js
+import { control, frameOfEntry, inspect, message, offer, pack, unpack } from "aamio-files/core";
+
+// The sender offers bytes under a name, and sends what message() gives, sealed
+// and signed to the partner with its aamio client.
+const made = await offer("rapport.txt", bytes);
+const offerMessage = message(made);
+// When the partner's accept for it has come, the data packet.
+const dataMessage = message(await pack(bytes, made));
+
+// The receiver counts a frame only from an entry its aamio verified as sealed
+// and signed by the partner.
+const agreement = inspect(frameOfEntry(entry, partnerKey, ["offer"]));
+const acceptMessage = message(control("accept", agreement)); // or "decline"
+const packet = frameOfEntry(laterEntry, partnerKey, ["data", "cancel"], agreement);
+const { bytes: saved, receipt } = await unpack(agreement, packet);
+const savedMessage = message(receipt);
+```
+
+A refusal is an `Invalid` with the `reason` the other editions give
+(`invalid_name`, `invalid_offer`, `file_limit`, `wrong_transfer`,
+`bad_length`, `bad_encoding`, `content_changed`) and the fix as its message.
+`digest`, `offer`, `verify`, `pack` and `unpack` take `{ sha256 }`, a
+function from the bytes to the hex digest or its bytes, where WebCrypto is not
+there, and `offer` takes `{ id }`. `frameOf(body, kinds, agreement)` checks a
+body alone, and `parsePy` reads JSON as Python does, so that `1.0` is not taken
+for `1`. `parseRules` and `decide` are the owner's accept rules. Sealing,
+signing and reading stay with the aamio client: the core never sees a key.
 
 ## Licence
 

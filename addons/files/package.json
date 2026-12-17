@@ -1,9 +1,13 @@
 {
   "name": "aamio-files",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Files for aamio: offer a file of up to 16 KiB to a confirmed partner, and take one after your own yes or a rule you wrote, checked and saved without replacing another file. Adds aamio addon files, the MCP tool aamio_addon_files_inspect and the program aamio-files.",
   "type": "module",
   "aamioAddon": "./aamio-addon.json",
+  "exports": {
+    "./core": "./src/core.js",
+    "./package.json": "./package.json"
+  },
   "bin": {
     "aamio-files": "./bin/aamio-files.js"
   },
@@ -12,6 +16,7 @@
     "process.js",
     "bin/aamio-files.js",
     "src/accept-rules.js",
+    "src/core.js",
     "src/files.js",
     "src/json.js",
     "src/process.js",

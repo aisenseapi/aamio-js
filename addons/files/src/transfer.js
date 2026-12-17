@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acceptRules from "./accept-rules.js";
+import { frameOfEntry } from "./core.js";
 import { compact } from "./json.js";
 import { NO_LOG, TransferLog } from "./translog.js";
 
@@ -110,21 +111,9 @@ export function carriedSize(size) {
 
 /**
  * The files frame a message carries when it is one this transfer waits for: sealed, signed, verified, from the partner's
- * key, of one of kinds and, with an agreement, of the same transfer. null otherwise.
+ * key, of one of kinds and, with an agreement, of the same transfer. null otherwise. The core's, as a page uses it.
  */
-export function frameOf(entry, key, kinds, agreement) {
-  if (entry.verified !== true || entry.encrypted !== true || entry.signed !== true || entry.replay || entry.replay_unknown || entry.from_key !== key) {
-    return null;
-  }
-  const body = entry.body;
-  const data = isObject(body) ? body.data : undefined;
-  const frame = isObject(data) ? data.files : undefined;
-  if (!isObject(frame) || !Number.isInteger(frame.v) || frame.v !== 1 || !kinds.includes(frame.kind)) return null;
-  if (agreement && (frame.id !== agreement.id || frame.sha256 !== agreement.sha256)) return null;
-  const keys = Object.keys(frame);
-  if (frame.kind !== "offer" && frame.kind !== "data" && !(keys.length === 4 && ["v", "kind", "id", "sha256"].every((k) => keys.includes(k)))) return null;
-  return frame;
-}
+export const frameOf = frameOfEntry;
 
 /** One channel the link reads, with a cursor of its own. */
 class Reader {
