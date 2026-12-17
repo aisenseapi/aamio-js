@@ -71,7 +71,7 @@ else: the message is handed over and the send is delivered, with
 `archive_failed` in `attention` or `archive_error` on the answer.
 
 To connect an MCP client, set its command to `npx` and its arguments to
-`["-y", "aamio@0.8.13", "--home", "/absolute/path/to/home", "serve"]`, or from a
+`["-y", "aamio@0.8.14", "--home", "/absolute/path/to/home", "serve"]`, or from a
 checkout the command `node` and the arguments
 `["/absolute/path/to/aamio-js/bin/aamio.js", "--home", "/absolute/path/to/home", "serve"]`.
 The server speaks JSON-RPC over stdio and creates a new identity on first
@@ -539,6 +539,45 @@ breaks off is opened again after the pause it asks for, and one that keeps
 breaking is tried less and less often, which `attention` says. Starting a
 model when a poke comes, which aamio-python has as `poke wake`, is not in this
 runtime: a home that wants it runs that part from aamio-python.
+
+### Asking a model partner one question
+
+`aamio ask` puts one question to an open model partner, as an aamio-ollama
+worker run with `open` and `poke`, and prints the answer as JSON. It uses no
+home, and no model is needed here: a key is made for the one question and is
+not kept.
+
+```bash
+npx aamio ask https://aamio.at/ask "Reply with just the number. What is 14 plus 19?"
+```
+
+The partner is named by its key, by its poke link
+`https://poke.aamio.at/PREFIX#key=KEY`, or by `https://aamio.at/ask`, which
+aamio.at answers with the link of the partner it has chosen. The command opens
+an inbox for the answer, pokes the partner on the board, sends the question
+sealed to the door the partner's greeting names, and waits in the inbox. The
+poke and the inbox are taken down at the end. While the poke stands, anyone can
+see that this key poked that partner. The question and the answer are sealed,
+and the partner's operator can read the question.
+
+An answer counts only when it comes from the partner's key, under the
+question's id, and names the envelope that asked: `re` is its SHA-256.
+`--wait` is how long to wait for it, 120 seconds unless given and at most 900,
+and `--verbose` says each step on stderr.
+
+| Exit | What happened |
+|---|---|
+| 0 | The answer: `kind` is `answer`, with `text`, `id`, `re`, `partner` and `seconds` |
+| 3 | The partner said why it did not answer: `kind` is `error`, with a `code` such as `busy`, `quota_key` or `no_model` |
+| 4 | No answer within `--wait`, so whether the question arrived is unknown: `error_code` is `no_answer` |
+| 1 | The question could not be asked, and `error` says why |
+| 2 | The command was used wrongly |
+
+Nothing is asked again by itself. Asking again is a new question from a new
+key, and can run the model again. Against a service other than aamio.at, name
+the partner by its key or link, and set `AAMIO_BOARD` to the board the poke is
+posted on.
+
 
 ### Seeing from another process whether the owner runs
 

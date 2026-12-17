@@ -10,6 +10,7 @@ import { parseCommand, probe, runCommand, usageOf } from "../src/node-addon-proc
 import { archiveStatus, parsePolicy } from "../src/node-archive.js";
 import { doctor, homeCheck } from "../src/node-doctor.js";
 import { Stop } from "../src/node-pokes.js";
+import { AskFailed, INBOX_TTL as ASK_INBOX_TTL, ask as askPartner } from "../src/node-ask.js";
 import { encodeStatus, readStatus, startMonitor } from "../src/node-local-status.js";
 import { BODY_MAX_DEPTH, CHANNEL_TTL, NodeRuntime, SEND_STOPS, checkChannelTtl, checkGate, checkLabel, checkPartner, checkRe, stopFields, tagsFrom, unfitJson } from "../src/node-runtime.js";
 import { checkAccess, checkScopeAdd, checkScopeName } from "../src/node-scopes.js";
@@ -35,6 +36,10 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                address whose owner holds no key, as an inbox opened through the hosted endpoint:
                                signed and not sealed, so the service can read it. One that carries a scope key, a
                                read key or the private key of this home is refused, unless --allow-secret
+  ask PARTNER QUESTION [--wait SECONDS] [--verbose]
+                               Ask a model partner one question as a key made for it: PARTNER is its key, its
+                               poke link or https://aamio.at/ask. No home is used. Exit 0 with an answer, 3 with
+                               the partner's error, 4 when none came in time, 1 when it could not be asked
   read [--wait SECONDS] [--limit N] [--max-bytes N]
                                Every message on every inbox and transport, checked here first. The messages
                                one read returns are in the order they arrived; what --limit or --max-bytes
@@ -170,6 +175,7 @@ const SPEC = {
   "partner remove": { positional: ["name"] },
   lookup: { positional: [], rest: true, options: ["--wait"] },
   send: { positional: ["to", "text"], options: ["--data", "--re"], switches: ["--readable", "--allow-secret"] },
+  ask: { positional: ["partner", "question"], options: ["--wait"], switches: ["--verbose"] },
   read: { positional: [], options: ["--wait", "--limit", "--max-bytes"] },
   receipt: { positional: [], options: ["--channel"], switches: ["--anchor"] },
   "outbox pending": { positional: [] },
@@ -469,7 +475,12 @@ function plan(command, positional, options) {
       // Without --id, every message worth sending again: a sweep is the command line's to ask for, never a model's.
       const id = options.id ?? null;
       if (id !== null && !id) throw Object.assign(new Error("--id names one message, as outbox pending shows it."), { code: "usage" });
-      return async (runtime) => ({ retried: await runtime.outboxRetry(id) });
+      return async (runtime) => {
+        const retried = await runtime.outboxRetry(id);
+        // Every result in the batch is said, and the exit is 1 when one of them lacks a confirmed delivery, as in
+        // aamio-python and aamio-php: a script reads the code before it reads the rows.
+        return { retried, [EXIT_CODE]: retried.some((row) => row.status !== "delivered") ? 1 : 0 };
+      };
     }
     case "outbox forget":
       if (!first) throw Object.assign(new Error("outbox forget takes the id of one message, as outbox pending shows it."), { code: "usage" });
@@ -727,6 +738,8 @@ const KNOWN = ["home_not_initialized", "key_unreadable", "home_init_failed", "ho
 
 // What a command gives back when it has said everything itself, a line at a time, as poke watch does.
 const SAID = Symbol("said");
+// A command's exit code beside its answer, when it is not 0: a symbol, so JSON.stringify leaves it out of what is printed.
+const EXIT_CODE = Symbol("exit code");
 
 /**
  * Listen for pokes in the foreground until interrupted: the live ones first, then each new one as it comes. One JSON
@@ -765,6 +778,30 @@ function failure(error) {
   return { error: error.message, error_code: error.code, ...(error.fix ? { fix: error.fix } : {}) };
 }
 
+/** aamio ask: the answer as JSON, and an exit code that says which of the four ways it ended, as in the other two. */
+async function askCommand(options) {
+  const given = whole(options.options.wait, "--wait", 1, ASK_INBOX_TTL);
+  const wait = given === undefined ? 120 : given;
+  const notes = [];
+  const log = options.options.verbose ? (line) => process.stderr.write(`aamio: ${line}\n`) : () => {};
+  let reply;
+  try {
+    reply = await askPartner(options.positional[0], options.positional[1], { host: options.host, wait, log, notes });
+  } catch (error) {
+    for (const note of notes) process.stderr.write(`aamio: ${note}\n`);
+    process.stdout.write(JSON.stringify({ error: error?.message ?? String(error), error_code: error instanceof AskFailed ? "ask_failed" : (error?.code ?? "ask_failed") }) + "\n");
+    return 1;
+  }
+  for (const note of notes) process.stderr.write(`aamio: ${note}\n`);
+  if (reply === null) {
+    process.stdout.write(JSON.stringify({ error: `no answer within ${wait} s, so the outcome is unknown`, error_code: "no_answer",
+      fix: "The partner may be offline or busy. Asking again is a new question as a new key, and can run the model again." }) + "\n");
+    return 4;
+  }
+  process.stdout.write(JSON.stringify(reply) + "\n");
+  return reply.kind === "answer" ? 0 : 3;
+}
+
 async function main() {
   let options;
   try {
@@ -778,6 +815,8 @@ async function main() {
   // As aamio-python and aamio-php say it.
   else if (command === "version") process.stdout.write(`aamio ${version}\n`);
   else if (command === "addon") return addon(home, options.words, archive, host);
+  // Before any home: the question is asked as a key made for it, so no home is opened, locked or changed.
+  else if (command === "ask") return askCommand(options);
   else if (command === "status") process.stdout.write(encodeStatus(await readStatus(home)) + "\n");
   else if (command === "serve") {
     // The add-ons enabled in this home, read before the home is taken: one
@@ -878,6 +917,7 @@ async function main() {
       await runtime.close();
     }
     if (result !== SAID) process.stdout.write(JSON.stringify(result) + "\n");
+    if (result && typeof result === "object" && Number.isInteger(result[EXIT_CODE])) return result[EXIT_CODE];
   }
   return 0;
 }

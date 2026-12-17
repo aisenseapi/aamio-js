@@ -1004,3 +1004,26 @@ test("a send over a transport under a readable profile is not said to be sealed"
   assert.ok(!unnamed.includes("every message here is sealed") && unnamed.includes("the envelope a transport carried"), unnamed);
   assert.ok(traceView({ sent: [carried(1)], received: [], last_read: null }, 50).note.includes("every message here is sealed to their key"));
 });
+
+test("on the command line, outbox retry says every result and exits 1 when one of them lacks a confirmed delivery", async (t) => {
+  // As aamio-python and aamio-php: a script reads the exit code before it reads the rows, and a retry the inbox refused
+  // again was exit 0 here while the other two said 1.
+  const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+  const { sender, receiver, homeB } = await pair(t, fake);
+  await sender.close();
+  const { cli } = await serveFake(t, fake);
+  fake.failNext(429);
+  const refused = await cli(homeB, "send", "receiver", "turned away twice");
+  assert.equal(refused.status, 1, refused.stderr);
+  const told = JSON.parse(refused.stdout);
+  fake.failNext(403);
+  const again = await cli(homeB, "outbox", "retry", "--id", told.message_id);
+  assert.equal(again.status, 1, again.stderr);
+  const [row] = JSON.parse(again.stdout).retried;
+  assert.deepEqual([row.id, row.http], [told.message_id, 403]);
+  assert.notEqual(row.status, "delivered");
+  const last = await cli(homeB, "outbox", "retry", "--id", told.message_id);
+  assert.equal(last.status, 0, last.stderr);
+  assert.deepEqual(JSON.parse(last.stdout).retried, [], "refused for good: nothing is sent again, and an empty batch is no failure");
+  assert.deepEqual(await receiver.read(), []);
+});
