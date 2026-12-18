@@ -5845,7 +5845,7 @@ export class NodeRuntime {
       // thread came at the end of its wait.
       const alone = channels.length < 2;
       if (alone) messages.push(...(await this.pollSafely(inbox, wait, limit, maxBytes)));
-      else await this.#wakeOnAny(channels, wait);
+      else await this.#wakeOnAny(channels, wait, { maxBytes });
       for (const channel of channels) {
         if (alone && channel === inbox) continue;
         if (messages.length >= limit) {
@@ -6162,9 +6162,11 @@ export class NodeRuntime {
    * the replay register are moved in one place, and a message that came to a channel while the others were let go is in
    * that answer too. A channel the service answers early for a reason of its own, a full worker or one going away, is
    * asked again after a pause; one it answers early with nothing to say, or with an error, stops waking the read and is
-   * asked with the others at the end. The waits still open are aborted when this returns.
+   * asked with the others at the end. The waits still open are aborted when this returns. A waking read asks with the
+   * read's byte budget, as the read does: a message larger than the budget comes back as too_large, not whole. Gives
+   * "channel" or "transport" for which of them woke it, or null.
    */
-  async #wakeOnAny(channels, seconds, { also = null, waiter = null } = {}) {
+  async #wakeOnAny(channels, seconds, { also = null, waiter = null, maxBytes = null } = {}) {
     const now = () => performance.now() / 1000;
     const until = now() + seconds;
     const controller = new AbortController();
@@ -6191,9 +6193,11 @@ export class NodeRuntime {
         if (left < 0.5) return;
         const step = Math.max(1, Math.min(WAKE_STEP, Math.round(left)));
         const began = now();
+        const headers = { "X-Read": channel.read_key, "X-Limit": "1" };
+        if (maxBytes !== null && maxBytes !== undefined) headers["X-Max-Bytes"] = String(Math.min(maxBytes, MAX_BYTES_HEADER));
         let data;
         try {
-          data = await this.client.request("GET", `/${channel.w}/after/${after}/wait/${step}`, { headers: { "X-Read": channel.read_key, "X-Limit": "1" }, expect: [200], signal });
+          data = await this.client.request("GET", `/${channel.w}/after/${after}/wait/${step}`, { headers, expect: [200], signal });
         } catch {
           return;
         }
@@ -6233,7 +6237,7 @@ export class NodeRuntime {
       controller.abort();
     }
     await Promise.allSettled(watching);
-    return woke || came;
+    return woke ? "channel" : came ? "transport" : null;
   }
 
   /** A read that waits with transports running: the inbox in short waits, and what came over a transport between them. */
@@ -6249,17 +6253,31 @@ export class NodeRuntime {
         return false;
       }
     };
+    const several = Boolean(inbox) && channels.length > 1;
+    let swept = false;
+    let idle = false;
+    const askEvery = async () => {
+      for (const channel of channels) {
+        if (messages.length >= limit) {
+          notAskedAfter.push(channel);
+          continue;
+        }
+        messages.push(...(await this.pollSafely(channel, 0, limit - messages.length, maxBytes)));
+      }
+    };
     while (!messages.length) {
       const left = until - seconds();
       if (left <= 0) break;
       const piece = Math.max(1, Math.min(CARRIED_SLICE, Math.floor(left)));
-      if (inbox && channels.length > 1) {
-        // Every channel at once, and what came over a transport meanwhile.
-        if (await this.#wakeOnAny(channels, piece, { also: somethingCame, waiter: (condition, until) => service.wait(condition, until) })) {
-          for (const channel of channels) {
-            if (messages.length >= limit) break;
-            messages.push(...(await this.pollSafely(channel, 0, limit - messages.length, maxBytes)));
-          }
+      let why = null;
+      if (several) {
+        // Every channel at once, and what came over a transport meanwhile. A transport whose waiting entries were not
+        // ready the last time is no reason to wake again at once: that slice waits on the channels.
+        why = await this.#wakeOnAny(channels, piece, { also: idle ? null : somethingCame, waiter: (condition, until) => service.wait(condition, until), maxBytes });
+        idle = false;
+        if (why === "channel") {
+          await askEvery();
+          swept = true;
         }
       } else {
         const began = seconds();
@@ -6268,13 +6286,23 @@ export class NodeRuntime {
         if (!messages.length && seconds() - began < piece / 2) await service.wait(somethingCame, began + Math.min(left, piece));
       }
       const taken = new Set(messages.filter((message) => message.mark).map((message) => message.mark));
+      const before = messages.length;
       const ready = await this.#carriedReady(this.#carriedEntries(service, taken));
       await this.#carriedTake(ready, messages, limit, carriedBudget);
+      // Every channel was asked once, and the wait ends here, whatever that found: a message too large for the budget
+      // is said once, not asked for again and again with the same cursor and the same budget.
+      if (swept) break;
+      if (why === "transport" && messages.length === before) idle = true;
       // What waits and has no room in this read, as with a limit of none, is not waited on: it would be asked for
       // again at once, for as long as the wait lasts.
       if (ready.length && !messages.length) break;
     }
     if (!inbox) return;
+    if (several) {
+      // The wait ended without a channel waking it: every channel is asked once, the inbox as well.
+      if (!swept) await askEvery();
+      return;
+    }
     for (const channel of channels) {
       if (channel === inbox) continue;
       if (messages.length >= limit) {

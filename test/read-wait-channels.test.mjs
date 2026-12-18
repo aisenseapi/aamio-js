@@ -10,24 +10,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initIdentity } from "../src/node-identity.js";
 import { NodeRuntime } from "../src/node-runtime.js";
+import { Service } from "../src/node-transports.js";
 import { BOARD, FakeAamio } from "./fake-aamio.mjs";
 
 const HOST = "https://fake.aamio";
 const NOTE = "The service is holding as many waits as it can; ask again shortly.";
 
-/** The fake's reads, held as aamio holds them, every wait written down and the ones held counted. */
-function holding(fake, { early = new Set(), fail = new Set() } = {}) {
+/**
+ * The fake's reads, held as aamio holds them, every wait written down and the ones held counted. The fake hands a read
+ * over as the service does, within X-Limit and X-Max-Bytes. An address in hidden shows its messages only from the first
+ * wait on it, as if they were written during it, and found counts the reads of an address that met a message past the
+ * cursor.
+ */
+function holding(fake, { early = new Set(), fail = new Set(), hidden = new Set() } = {}) {
   const waits = [];
+  const found = new Map();
+  // Every read of a thread in the order it was asked, a wait as it begins: one let go before the service answers it
+  // never reaches the fake, so the fake's own list cannot say when it was asked.
+  const log = [];
   let held = 0;
   const fetch = async (url, init = {}) => {
     const where = new URL(url);
     const parts = where.pathname.split("/").filter(Boolean);
     const at = parts.indexOf("wait");
-    if ((init.method || "GET") !== "GET" || at < 0 || where.host !== new URL(HOST).host) return fake.fetch(url, init);
+    const reading = (init.method || "GET") === "GET" && where.host === new URL(HOST).host && parts.length >= 1 && !["gate", "receipt"].includes(parts[1]) && !where.pathname.startsWith("/p/");
     const w = parts[0];
-    const seconds = Number(parts[at + 1]);
     const after = parts[1] === "after" ? Number(parts[2]) : 0;
-    waits.push({ w, wait: seconds, limit: init.headers?.["X-Limit"] ?? null });
+    if (reading) log.push({ w, wait: at < 0 ? 0 : Number(parts[at + 1]) });
+    if (reading && at < 0 && hidden.has(w)) {
+      return new Response(JSON.stringify({ exists: true, messages: [], next: after }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (reading && (fake.threads.get(w)?.messages ?? []).some((m) => m.seq > after) && !hidden.has(w)) found.set(w, (found.get(w) ?? 0) + 1);
+    if (!reading || at < 0) return fake.fetch(url, init);
+    const seconds = Number(parts[at + 1]);
+    hidden.delete(w);
+    waits.push({ w, wait: seconds, limit: init.headers?.["X-Limit"] ?? null, maxBytes: init.headers?.["X-Max-Bytes"] ?? null });
     held++;
     try {
       if (fail.has(w)) throw new TypeError("fetch failed");
@@ -48,7 +65,7 @@ function holding(fake, { early = new Set(), fail = new Set() } = {}) {
       held--;
     }
   };
-  return { fetch, waits, held: () => held };
+  return { fetch, waits, found, log, held: () => held };
 }
 
 /** Two homes that are each other's partners, each with its inbox open, and a private channel from owner to guest. */
@@ -78,6 +95,14 @@ async function pair(t, fake, fetch) {
 }
 
 // Each step run after the seconds have passed, as a partner writing during the wait; settled when the last has run.
+/** A transport bound and running that never has anything to hand over, put where the runtime looks for its own. */
+function idleTransport(runtime) {
+  runtime.transports = {
+    bound: () => true, hasPending: () => false, start: async () => {}, entries: () => [], carry: () => ({ pending: () => [] }),
+    wait: Service.prototype.wait, drain: async () => {}, stop: async () => {},
+  };
+}
+
 const later = (seconds, ...steps) => new Promise((resolve, reject) => setTimeout(async () => {
   try {
     for (const step of steps) await step();
@@ -222,3 +247,59 @@ for (const replyOn of ["inbox", "private"]) {
     assert.deepEqual(texts(await owner.read({ wait: 10 })), ["two"]);
   });
 }
+
+for (const transport of [false, true]) {
+  const how = transport ? "with a transport" : "without a transport";
+  test(`two messages that fit the budget only one at a time come in two reads, ${how}`, async (t) => {
+    const fake = new FakeAamio();
+    const hidden = new Set();
+    const held = holding(fake, { hidden });
+    const { owner, guest, channel } = await pair(t, fake, held.fetch);
+    if (transport) idleTransport(owner);
+    await guest.send(channel, { text: "A".repeat(1800) });
+    await guest.send(channel, { text: "B".repeat(1800) });
+    hidden.add(channel);
+
+    const first = await owner.read({ wait: 5, maxBytes: 4096 });
+    const second = await owner.read({ maxBytes: 4096 });
+
+    assert.deepEqual([texts(first), texts(second)], [["A".repeat(1800)], ["B".repeat(1800)]]);
+    assert.ok(held.waits.length && held.waits.every((x) => x.maxBytes === "4096"), JSON.stringify(held.waits));
+  });
+
+  test(`a message too large for the budget is said once and not asked for again and again, ${how}`, async (t) => {
+    const fake = new FakeAamio();
+    const hidden = new Set();
+    const held = holding(fake, { hidden });
+    const { owner, guest, channel } = await pair(t, fake, held.fetch);
+    if (transport) idleTransport(owner);
+    await guest.send(channel, { text: "X".repeat(2400) });
+    hidden.add(channel);
+
+    const started = Date.now();
+    assert.deepEqual(await owner.read({ wait: 3, maxBytes: 1024 }), []);
+
+    assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`);
+    assert.ok((held.found.get(channel) ?? 0) <= 3, `${held.found.get(channel)} reads met it`);
+    assert.ok(held.waits.length && held.waits.every((x) => x.maxBytes === "1024"), JSON.stringify(held.waits));
+    assert.ok(owner.attention.some((note) => note.w === channel && note.state === "too_large"), JSON.stringify(owner.attention));
+    assert.deepEqual(texts(await owner.read({ maxBytes: 8192 })), ["X".repeat(2400)]);
+    assert.deepEqual(await owner.read({ maxBytes: 8192 }), []);
+  });
+}
+
+test("with a transport, a wait no channel woke asks every channel once at its end, the inbox as well", async (t) => {
+  const fake = new FakeAamio();
+  const held = holding(fake);
+  const { owner, inbox, channel } = await pair(t, fake, held.fetch);
+  idleTransport(owner);
+  const before = held.log.length;
+
+  assert.deepEqual(await owner.read({ wait: 2 }), []);
+
+  const asked = held.log.slice(before);
+  const lastWait = asked.findLastIndex((x) => x.wait > 0);
+  const after = asked.slice(lastWait + 1);
+  assert.ok(lastWait >= 0 && after.every((x) => x.wait === 0), JSON.stringify(asked));
+  assert.deepEqual(after.map((x) => x.w).sort(), [inbox, channel].sort(), JSON.stringify(asked));
+});
