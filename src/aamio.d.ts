@@ -432,7 +432,7 @@ export class Aamio {
    * and next is the last message handed over, so passing it back skips nothing.
    * When one message alone is over budget the answer carries too_large naming it.
    */
-  read(thread: Thread, options?: { after?: number; wait?: number; limit?: number; maxBytes?: number }): Promise<ReadResult>;
+  read(thread: Thread, options?: { after?: number; wait?: number; limit?: number; maxBytes?: number; signal?: AbortSignal }): Promise<ReadResult>;
   /** With w, hash and signature are checked first. Without it checked is false and verified/from are the service's claim. */
   decode(message: StoredMessage, w?: string): DecodedMessage;
   /** decode(), with anything unexpected kept to the one message it came in on. */

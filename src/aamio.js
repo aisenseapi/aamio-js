@@ -1220,12 +1220,14 @@ export class Aamio {
     return this.keys;
   }
 
-  async request(method, path, { body, headers = {}, expect = [200, 201] } = {}) {
+  async request(method, path, { body, headers = {}, expect = [200, 201], signal } = {}) {
     const init = { method, headers: { Accept: "application/json", ...headers } };
     if (body !== undefined) {
       init.body = body;
       if (!init.headers["Content-Type"]) init.headers["Content-Type"] = "application/json";
     }
+    // A read that waits can be let go before the service answers it, as when another channel has something first.
+    if (signal) init.signal = signal;
     const response = await this.fetch(this.base + path, init);
     const text = await response.text();
     let data;
@@ -1424,7 +1426,7 @@ export class Aamio {
    * thread with none. Messages the list does not allow are left out of
    * messages and listed in keptOut, never dropped in silence.
    */
-  async read(thread, { after = 0, wait = 0, limit = null, maxBytes = null } = {}) {
+  async read(thread, { after = 0, wait = 0, limit = null, maxBytes = null, signal } = {}) {
     let path = "/" + thread.w;
     if (after > 0 || wait > 0) path += "/after/" + after;
     if (wait > 0) path += "/wait/" + wait;
@@ -1437,7 +1439,7 @@ export class Aamio {
     const headers = { "X-Read": thread.id };
     if (limit !== null && limit !== undefined) headers["X-Limit"] = String(limit);
     if (maxBytes !== null && maxBytes !== undefined) headers["X-Max-Bytes"] = String(maxBytes);
-    const data = await this.request("GET", path, { headers });
+    const data = await this.request("GET", path, { headers, signal });
     const allow = normalizeAllow(thread.allow);
     const handed = [];
     const keptOut = [];

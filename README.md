@@ -71,7 +71,7 @@ else: the message is handed over and the send is delivered, with
 `archive_failed` in `attention` or `archive_error` on the answer.
 
 To connect an MCP client, set its command to `npx` and its arguments to
-`["-y", "aamio@0.8.14", "--home", "/absolute/path/to/home", "serve"]`, or from a
+`["-y", "aamio@0.8.15", "--home", "/absolute/path/to/home", "serve"]`, or from a
 checkout the command `node` and the arguments
 `["/absolute/path/to/aamio-js/bin/aamio.js", "--home", "/absolute/path/to/home", "serve"]`.
 The server speaks JSON-RPC over stdio and creates a new identity on first
@@ -210,6 +210,15 @@ npx aamio --home ./alice channel list          # address, time left, who may wri
 npx aamio --home ./alice read                  # what is written there comes with a read, under the channel's label
 npx aamio --home ./alice channel close tender  # gone at the service, and out of the home
 ```
+
+A read asks every channel at once before it waits, so mail already waiting on
+any of them, a channel as well as the inbox, comes at once. When nothing is
+waiting and the home holds more than one channel, `read --wait` waits on every
+one of them at once, so a reply on any of them ends the wait; then each is asked
+again with no wait, and that read hands over what came to any of them. Each
+channel's wait is asked of the service five seconds at a time, so one let go
+when another answered is held there no longer than that. With one channel the
+read waits on it as before.
 
 A label is 1 to 64 letters, digits, dots, dashes and underscores, and does not
 start with `inbox` or `board`, which are the runtime's own channels: it names

@@ -306,6 +306,10 @@ const RETRY_SAME_ID = "retry the same message: aamio_outbox_retry with this id, 
 export const SEND_STOPS = ["send_failed", "not_sent", "retry_not_sent"];
 // How long a read waits on the inbox at a time while transports run beside it: what came over one is taken between.
 const CARRIED_SLICE = 5;
+// How long a read that waits on several channels at once asks the service to hold one of them at a time. When one
+// channel wakes the read, the waits on the others are let go: a wait the service still holds for a client that has gone
+// keeps its place there, eight per thread, until its time is up. Five seconds bounds it, as in aamio-python.
+const WAKE_STEP = 5;
 const CARRIED_NOTES = {
   confirmed: "The partner's aamio took it in over %via and said so with a receipt.",
   handed_over: "Every frame went out over %via, and no receipt came within %wait seconds. It is sent again with the same bytes while an aamio owns this home, and aamio transport list says how it ends.",
@@ -5835,12 +5839,15 @@ export class NodeRuntime {
     if (!messages.length && wait > 0 && carried) {
       await this.#waitWithTransports(carried, messages, { limit, wait, maxBytes, inbox: online && inbox && !inbox.muted ? inbox : null, channels, notAskedAfter, carriedBudget });
     } else if (!messages.length && wait > 0 && inbox && !inbox.muted) {
-      messages.push(...(await this.pollSafely(inbox, wait, limit, maxBytes)));
-      // What reached the other channels during the wait comes with this
-      // answer, as in aamio-python: only the inbox can end the wait early. It
-      // used to wait for the next read (a review of 9 November 2026).
+      // With one channel the read waits on it. With more, every channel is waited on at once, so a reply on any of
+      // them ends the wait, and then each is asked again with no wait through pollSafely, which alone moves a cursor,
+      // as in aamio-python and aamio-php. Until 17 December 2026 only the inbox waited, and a reply on a private
+      // thread came at the end of its wait.
+      const alone = channels.length < 2;
+      if (alone) messages.push(...(await this.pollSafely(inbox, wait, limit, maxBytes)));
+      else await this.#wakeOnAny(channels, wait);
       for (const channel of channels) {
-        if (channel === inbox) continue;
+        if (alone && channel === inbox) continue;
         if (messages.length >= limit) {
           notAskedAfter.push(channel);
           continue;
@@ -6148,6 +6155,87 @@ export class NodeRuntime {
     }
   }
 
+  /**
+   * Wait up to seconds until one of the channels has something, or also says something came: whether it did. It reads
+   * nothing for the caller. Each channel is held in waits of up to WAKE_STEP seconds asking for one message, and only
+   * says that something is there; the caller asks every channel afterwards through pollSafely, so cursors, budgets and
+   * the replay register are moved in one place, and a message that came to a channel while the others were let go is in
+   * that answer too. A channel the service answers early for a reason of its own, a full worker or one going away, is
+   * asked again after a pause; one it answers early with nothing to say, or with an error, stops waking the read and is
+   * asked with the others at the end. The waits still open are aborted when this returns.
+   */
+  async #wakeOnAny(channels, seconds, { also = null, waiter = null } = {}) {
+    const now = () => performance.now() / 1000;
+    const until = now() + seconds;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let woke = false;
+    let came = false;
+    let running = 0;
+    const pause = (s) => new Promise((resolve) => {
+      if (signal.aborted) return resolve();
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, s * 1000));
+      signal.addEventListener("abort", done, { once: true });
+    });
+    const watch = async (channel) => {
+      const after = Number(channel.after) || 0;
+      while (!signal.aborted) {
+        // The service waits whole seconds. The last step is rounded to the nearest one, and none is begun for less
+        // than half a second: the read itself ends at its time whatever a step does.
+        const left = until - now();
+        if (left < 0.5) return;
+        const step = Math.max(1, Math.min(WAKE_STEP, Math.round(left)));
+        const began = now();
+        let data;
+        try {
+          data = await this.client.request("GET", `/${channel.w}/after/${after}/wait/${step}`, { headers: { "X-Read": channel.read_key, "X-Limit": "1" }, expect: [200], signal });
+        } catch {
+          return;
+        }
+        if (signal.aborted || !isObject(data)) return;
+        if ((Array.isArray(data.messages) && data.messages.length) || data.reset || data.more || data.too_large) {
+          woke = true;
+          controller.abort();
+          return;
+        }
+        // A step the service held to its end, as it says in waited or as it took here, is followed by the next.
+        if ((Number.isInteger(data.waited) && data.waited >= step) || now() - began >= step - 0.5) continue;
+        if (!data.note) return;
+        await pause(Math.min(2, Math.max(0, until - now())));
+      }
+    };
+    const watching = channels.map((channel) => {
+      running++;
+      return watch(channel).finally(() => {
+        running--;
+      });
+    });
+    const transportCame = () => (also && also() ? (came = true) : false);
+    const settled = () => woke || transportCame() || running === 0;
+    const waitFor = waiter || (async (condition, deadline) => {
+      while (!condition()) {
+        const left = deadline - now();
+        if (left <= 0) return false;
+        await pause(Math.min(0.05, left));
+      }
+      return true;
+    });
+    try {
+      await waitFor(settled, until);
+      // Every channel stopped waking early; what comes over a transport still gets the rest of the time.
+      if (!woke && !came && also && now() < until) await waitFor(transportCame, until);
+    } finally {
+      controller.abort();
+    }
+    await Promise.allSettled(watching);
+    return woke || came;
+  }
+
   /** A read that waits with transports running: the inbox in short waits, and what came over a transport between them. */
   async #waitWithTransports(service, messages, { limit, wait, maxBytes, inbox, channels, notAskedAfter, carriedBudget }) {
     const seconds = () => performance.now() / 1000;
@@ -6165,10 +6253,20 @@ export class NodeRuntime {
       const left = until - seconds();
       if (left <= 0) break;
       const piece = Math.max(1, Math.min(CARRIED_SLICE, Math.floor(left)));
-      const began = seconds();
-      if (inbox) messages.push(...(await this.pollSafely(inbox, piece, limit, maxBytes)));
-      // An inbox that answers at once without waiting, or none, is no wait: the transports are waited on instead.
-      if (!messages.length && seconds() - began < piece / 2) await service.wait(somethingCame, began + Math.min(left, piece));
+      if (inbox && channels.length > 1) {
+        // Every channel at once, and what came over a transport meanwhile.
+        if (await this.#wakeOnAny(channels, piece, { also: somethingCame, waiter: (condition, until) => service.wait(condition, until) })) {
+          for (const channel of channels) {
+            if (messages.length >= limit) break;
+            messages.push(...(await this.pollSafely(channel, 0, limit - messages.length, maxBytes)));
+          }
+        }
+      } else {
+        const began = seconds();
+        if (inbox) messages.push(...(await this.pollSafely(inbox, piece, limit, maxBytes)));
+        // An inbox that answers at once without waiting, or none, is no wait: the transports are waited on instead.
+        if (!messages.length && seconds() - began < piece / 2) await service.wait(somethingCame, began + Math.min(left, piece));
+      }
       const taken = new Set(messages.filter((message) => message.mark).map((message) => message.mark));
       const ready = await this.#carriedReady(this.#carriedEntries(service, taken));
       await this.#carriedTake(ready, messages, limit, carriedBudget);
