@@ -310,6 +310,9 @@ const CARRIED_SLICE = 5;
 // channel wakes the read, the waits on the others are let go: a wait the service still holds for a client that has gone
 // keeps its place there, eight per thread, until its time is up. Five seconds bounds it, as in aamio-python.
 const WAKE_STEP = 5;
+// The channels whose last read the service answered with more than it sent, as a message too large for the budget: a
+// read that waits with a transport ends on one rather than asking it again and again.
+const MORE_AT = new WeakSet();
 const CARRIED_NOTES = {
   confirmed: "The partner's aamio took it in over %via and said so with a receipt.",
   handed_over: "Every frame went out over %via, and no receipt came within %wait seconds. It is sent again with the same bytes while an aamio owns this home, and aamio transport list says how it ends.",
@@ -674,6 +677,9 @@ export function tagsFrom(text) {
 }
 
 export class NodeRuntime {
+  // The longest a read without a transport waits, as pollOnce holds one channel's wait to it. A test makes it shorter.
+  static READ_WAIT_MOST = 25;
+
   /** Takes the home, reads its key and its files. Close it to let go. */
   static async open({ home, host = process.env.AAMIO_HOST || DEFAULT_BASE, board = process.env.AAMIO_BOARD || DEFAULT_BOARD, verifyum = process.env.AAMIO_VERIFYUM || VERIFYUM_MCP, fetch = globalThis.fetch, clock = () => Date.now() / 1000, archive = null, tags } = {}) {
     const owner = await takeHome(ownerHome(home), { host });
@@ -5356,6 +5362,7 @@ export class NodeRuntime {
   }
 
   async pollOnce(channel, wait, limit, again, maxBytes = null) {
+    MORE_AT.delete(channel);
     let path = "/" + channel.w;
     if (channel.after > 0 || wait > 0) path += "/after/" + channel.after;
     if (wait > 0) path += "/wait/" + Math.min(25, wait);
@@ -5446,6 +5453,7 @@ export class NodeRuntime {
     if (isObject(data.too_large)) {
       this.note(channel.label, "too_large", `message ${data.too_large.seq} on this channel is ${data.too_large.bytes} bytes and does not fit the byte budget this read asked for, so it was not sent. It is still there, what was written after it waits behind it, and every read at this budget will leave it. Read again with a larger budget to take it: max_bytes over MCP, or --max-bytes on the command line.`, channel.w);
     }
+    if (data.more === true) MORE_AT.add(channel);
 
     const entries = [];
     const keptOut = [];
@@ -5845,7 +5853,9 @@ export class NodeRuntime {
       // thread came at the end of its wait.
       const alone = channels.length < 2;
       if (alone) messages.push(...(await this.pollSafely(inbox, wait, limit, maxBytes)));
-      else await this.#wakeOnAny(channels, wait, { maxBytes });
+      // No longer than the read with one channel waits: a wait of 120 over MCP waited 120 seconds with two channels and
+      // 25 with one, and one given as text was added to the clock as text, so it did not wait at all.
+      else await this.#wakeOnAny(channels, Math.min(Number(wait) || 0, NodeRuntime.READ_WAIT_MOST), { maxBytes });
       for (const channel of channels) {
         if (alone && channel === inbox) continue;
         if (messages.length >= limit) {
@@ -6169,6 +6179,8 @@ export class NodeRuntime {
   async #wakeOnAny(channels, seconds, { also = null, waiter = null, maxBytes = null } = {}) {
     const now = () => performance.now() / 1000;
     const until = now() + seconds;
+    // Something new over a transport before a channel is asked ends it at once: no channel is held for nothing.
+    if (also && also()) return "transport";
     const controller = new AbortController();
     const { signal } = controller;
     let woke = false;
@@ -6244,10 +6256,15 @@ export class NodeRuntime {
   async #waitWithTransports(service, messages, { limit, wait, maxBytes, inbox, channels, notAskedAfter, carriedBudget }) {
     const seconds = () => performance.now() / 1000;
     const until = seconds() + wait;
+    // What came over a transport that this read has looked at and could not hand over, as a message whose contact could
+    // not be written down: it waits in the home for the next read, and only something new wakes this one. A transport
+    // that kept such a message woke every slice at once, and with channels the service answered at once the read went
+    // round without waiting until its time was up.
+    const seen = new Set();
     // A carrier state closed after a write that failed has nothing to say: the wait runs out, and the read says why.
     const somethingCame = () => {
       try {
-        return service.carry().pending().length > 0;
+        return service.carry().pending().some(([mark]) => !seen.has(mark));
       } catch (error) {
         if (!(error instanceof CarryRefused)) throw error;
         return false;
@@ -6255,7 +6272,6 @@ export class NodeRuntime {
     };
     const several = Boolean(inbox) && channels.length > 1;
     let swept = false;
-    let idle = false;
     const askEvery = async () => {
       for (const channel of channels) {
         if (messages.length >= limit) {
@@ -6269,12 +6285,9 @@ export class NodeRuntime {
       const left = until - seconds();
       if (left <= 0) break;
       const piece = Math.max(1, Math.min(CARRIED_SLICE, Math.floor(left)));
-      let why = null;
       if (several) {
-        // Every channel at once, and what came over a transport meanwhile. A transport whose waiting entries were not
-        // ready the last time is no reason to wake again at once: that slice waits on the channels.
-        why = await this.#wakeOnAny(channels, piece, { also: idle ? null : somethingCame, waiter: (condition, until) => service.wait(condition, until), maxBytes });
-        idle = false;
+        // Every channel at once, and what comes over a transport meanwhile.
+        const why = await this.#wakeOnAny(channels, piece, { also: somethingCame, waiter: (condition, until) => service.wait(condition, until), maxBytes });
         if (why === "channel") {
           await askEvery();
           swept = true;
@@ -6282,17 +6295,24 @@ export class NodeRuntime {
       } else {
         const began = seconds();
         if (inbox) messages.push(...(await this.pollSafely(inbox, piece, limit, maxBytes)));
-        // An inbox that answers at once without waiting, or none, is no wait: the transports are waited on instead.
-        if (!messages.length && seconds() - began < piece / 2) await service.wait(somethingCame, began + Math.min(left, piece));
+        if (!messages.length && inbox && MORE_AT.has(inbox)) {
+          // The inbox has what this read cannot take, as a message too large for the budget: it is said once, and the
+          // wait ends here, as when a channel wakes a read on several. It was asked for again and again, with the same
+          // cursor and the same budget, until the time was up.
+          swept = true;
+        } else if (!messages.length && seconds() - began < piece / 2) {
+          // An inbox that answers at once without waiting, or none, is no wait: the transports are waited on instead.
+          await service.wait(somethingCame, began + Math.min(left, piece));
+        }
       }
       const taken = new Set(messages.filter((message) => message.mark).map((message) => message.mark));
-      const before = messages.length;
-      const ready = await this.#carriedReady(this.#carriedEntries(service, taken));
+      const entries = this.#carriedEntries(service, taken);
+      const ready = await this.#carriedReady(entries);
       await this.#carriedTake(ready, messages, limit, carriedBudget);
+      for (const entry of entries) seen.add(entry.mark);
       // Every channel was asked once, and the wait ends here, whatever that found: a message too large for the budget
       // is said once, not asked for again and again with the same cursor and the same budget.
       if (swept) break;
-      if (why === "transport" && messages.length === before) idle = true;
       // What waits and has no room in this read, as with a limit of none, is not waited on: it would be asked for
       // again at once, for as long as the wait lasts.
       if (ready.length && !messages.length) break;

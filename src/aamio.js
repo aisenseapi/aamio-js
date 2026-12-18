@@ -937,12 +937,14 @@ class Board {
     return this.client.needKeys("the board");
   }
 
-  async request(method, path, { body, headers = {}, expect = [200, 201] } = {}) {
+  async request(method, path, { body, headers = {}, expect = [200, 201], signal } = {}) {
     const init = { method, headers: { Accept: "application/json", ...headers } };
     if (body !== undefined) {
       init.body = body;
       if (!init.headers["Content-Type"]) init.headers["Content-Type"] = "application/json";
     }
+    // A find that waits can be let go before the board answers it, as when its watch is stopped.
+    if (signal) init.signal = signal;
     const response = await this.client.fetch(this.base + path, init);
     const text = await response.text();
     let data;
@@ -1010,12 +1012,12 @@ class Board {
    * key goes in the body and never in a path, and an answer that does not name
    * the scope throws, since it did not read the scope.
    */
-  async find(filter = {}) {
+  async find(filter = {}, { signal } = {}) {
     const { scopeKey, ...rest } = filter;
     if (rest.scope !== undefined) throw new TypeError("reading a scope takes scopeKey, the key, and not scope, the address on a post");
     const key = scopeKey !== undefined ? scopeKey : rest.scope_key;
     const address = key !== undefined ? scopeAddress(key) : null;
-    const page = await this.request("POST", "/find", { body: JSON.stringify(key !== undefined ? { ...rest, scope_key: key } : rest) });
+    const page = await this.request("POST", "/find", { body: JSON.stringify(key !== undefined ? { ...rest, scope_key: key } : rest), signal });
     if (address !== null && (!page || page.scope !== address)) {
       throw new AamioError(200, page, "the board did not say it read that scope, so its answer is not that scope");
     }
@@ -1028,7 +1030,16 @@ class Board {
     // Never zero: a watch with no wait would spin against the board.
     const seconds = Math.min(25, Math.max(1, wait));
     while (!(signal && signal.aborted)) {
-      const page = await this.find({ ...filter, after, wait: seconds });
+      let page;
+      try {
+        // The signal goes with the find, so one the board holds is let go when the watch is stopped, not when the
+        // board answers it, up to the whole wait later.
+        page = await this.find({ ...filter, after, wait: seconds }, { signal });
+      } catch (error) {
+        // Stopped: the watch ends as it always has, without an error.
+        if (signal?.aborted) return;
+        throw error;
+      }
       after = page.next;
       for (const post of page.posts.slice().reverse()) yield post;
     }
@@ -1539,7 +1550,16 @@ export class Aamio {
     return (async function* () {
       let seq = after;
       while (!(signal && signal.aborted)) {
-        const data = await client.read(thread, { after: seq, wait });
+        let data;
+        try {
+          // The signal goes with the read, so one the service holds is let go when the listener is stopped, not when
+          // the service answers it, up to the whole wait later.
+          data = await client.read(thread, { after: seq, wait, signal });
+        } catch (error) {
+          // Stopped: the listener ends as it always has, without an error.
+          if (signal?.aborted) return;
+          throw error;
+        }
         // A thread is known by the instance the service names it by. One opened
         // again at this address, by its owner or by a write after a restart,
         // that already holds as many messages as the cursor is not reset by the

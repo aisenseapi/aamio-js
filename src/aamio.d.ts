@@ -379,7 +379,7 @@ export interface BoardAnswer extends SendResult {
 export interface Board {
   inbox(seconds?: number): Promise<Thread>;
   post(fields: BoardFields, options?: { inbox?: Thread }): Promise<{ post: BoardPost; inbox: Thread }>;
-  find(filter?: BoardFilter): Promise<BoardPage>;
+  find(filter?: BoardFilter, options?: { signal?: AbortSignal }): Promise<BoardPage>;
   /** What this board advises posts to carry, from its descriptor, read once. 0 when none. */
   advisedBits(): Promise<number>;
   watch(filter?: BoardFilter, options?: { wait?: number; signal?: AbortSignal }): AsyncGenerator<BoardPost, void, void>;

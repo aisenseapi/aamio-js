@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Aamio } from "../src/aamio.js";
 import { initIdentity } from "../src/node-identity.js";
 import { NodeRuntime } from "../src/node-runtime.js";
 import { Service } from "../src/node-transports.js";
@@ -101,6 +102,42 @@ function idleTransport(runtime) {
     bound: () => true, hasPending: () => false, start: async () => {}, entries: () => [], carry: () => ({ pending: () => [] }),
     wait: Service.prototype.wait, drain: async () => {}, stop: async () => {},
   };
+}
+
+/**
+ * A transport bound and running that holds one message this read cannot hand over, from a key that has left the book:
+ * it stays in the home read after read, as one whose contact could not be written down does.
+ */
+function stuckTransport(runtime) {
+  idleTransport(runtime);
+  const entry = { mark: "stuck", channel: "lan", from_key: "k".repeat(43), body: { text: "stuck" }, verified: true };
+  runtime.transports.carry = () => ({ pending: () => [["stuck", "k", 0, 0, new Uint8Array()]] });
+  runtime.transports.entries = (body, skip) => (skip?.has?.("stuck") ? [] : [{ ...entry }]);
+  runtime.transports.taken = () => {};
+}
+
+/** Two homes that are each other's partners, each with its inbox open and nothing else. */
+async function alone(t, fake, fetch) {
+  const root = await mkdtemp(join(tmpdir(), "aamio-node-read-wait-alone-"));
+  const opened = [];
+  t.after(async () => {
+    for (const runtime of opened) await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const open = async (name, through) => {
+    const home = join(root, name);
+    await initIdentity(home);
+    const runtime = await NodeRuntime.open({ home, host: HOST, board: BOARD, fetch: through, clock: () => fake.time });
+    opened.push(runtime);
+    return runtime;
+  };
+  const owner = await open("a", fetch);
+  const guest = await open("b", (url, init) => fake.fetch(url, init));
+  await owner.partnerAdd("guest", guest.keys.public);
+  await guest.partnerAdd("owner", owner.keys.public);
+  await owner.read();
+  await guest.read();
+  return { owner, guest, inbox: owner.channel("inbox").w, channel: null };
 }
 
 const later = (seconds, ...steps) => new Promise((resolve, reject) => setTimeout(async () => {
@@ -302,4 +339,136 @@ test("with a transport, a wait no channel woke asks every channel once at its en
   const after = asked.slice(lastWait + 1);
   assert.ok(lastWait >= 0 && after.every((x) => x.wait === 0), JSON.stringify(asked));
   assert.deepEqual(after.map((x) => x.w).sort(), [inbox, channel].sort(), JSON.stringify(asked));
+});
+
+test("without a transport, a read on several channels waits no longer than one channel would", async (t) => {
+  // pollOnce holds one channel's wait to 25 seconds, and a read on several now waits no longer: a wait of 120 over MCP
+  // waited 120 seconds with two channels and 25 with one. Here the most is two seconds, so the check is short. Fails on
+  // the first candidate of 0.8.15, which waited the twenty seconds asked for.
+  const fake = new FakeAamio();
+  const held = holding(fake);
+  const { owner, inbox, channel } = await pair(t, fake, held.fetch);
+  const most = NodeRuntime.READ_WAIT_MOST;
+  NodeRuntime.READ_WAIT_MOST = 2;
+  t.after(() => {
+    NodeRuntime.READ_WAIT_MOST = most;
+  });
+  const before = fake.requests.length;
+
+  const started = Date.now();
+  assert.deepEqual(await owner.read({ wait: 20 }), []);
+  const took = Date.now() - started;
+
+  assert.ok(took >= 1500 && took < 5000, `${took} ms`);
+  const after = fake.requests.slice(before).filter((line) => line.startsWith("GET /") && !line.includes("/wait/"));
+  assert.ok(after.at(-2)?.startsWith(`GET /${inbox}`) && after.at(-1)?.startsWith(`GET /${channel}`), JSON.stringify(after));
+});
+
+test("a wait given as text is waited as the number it says", async (t) => {
+  // Over MCP a client can send wait as "2". It was added to the clock as text, so the read on several channels did not
+  // wait at all, where one channel's read waited. Fails on the first candidate of 0.8.15.
+  const fake = new FakeAamio();
+  const held = holding(fake);
+  const { owner } = await pair(t, fake, held.fetch);
+
+  const started = Date.now();
+  assert.deepEqual(await owner.read({ wait: "2" }), []);
+  const took = Date.now() - started;
+
+  assert.ok(took >= 1500 && took < 5000, `${took} ms`);
+});
+
+for (const several of [false, true]) {
+  test(`a message over a transport that cannot be handed over does not make the read go round, ${several ? "several channels" : "one channel"}`, async (t) => {
+    // It waits in the home, and only something new wakes the read. Here the service fails every wait at once as well:
+    // the read waits out its time and asks each channel a few times, not thousands. Fails on 0.8.14 and on the first
+    // candidates of 0.8.15, which went round without waiting.
+    const fake = new FakeAamio();
+    const fail = new Set();
+    const held = holding(fake, { fail });
+    const { owner, inbox, channel } = several ? await pair(t, fake, held.fetch) : await alone(t, fake, held.fetch);
+    stuckTransport(owner);
+    fail.add(inbox);
+    if (channel) fail.add(channel);
+
+    const started = Date.now();
+    assert.deepEqual(await owner.read({ wait: 3 }), []);
+    const took = Date.now() - started;
+
+    assert.ok(took >= 2500, `${took} ms`);
+    assert.ok(held.waits.length <= 6, `${held.waits.length} waits`);
+  });
+}
+
+test("with one channel and a transport, a message too large for the budget is said once and the read returns", async (t) => {
+  // As with several channels: said in attention once, and not asked for again and again with the same cursor until the
+  // wait is up. Fails on 0.8.14 and on the first candidates of 0.8.15.
+  const fake = new FakeAamio();
+  const hidden = new Set();
+  const held = holding(fake, { hidden });
+  const { owner, guest, inbox } = await alone(t, fake, held.fetch);
+  idleTransport(owner);
+  await guest.send("owner", { text: "X".repeat(2400) });
+  hidden.add(inbox);
+
+  const started = Date.now();
+  assert.deepEqual(await owner.read({ wait: 3, maxBytes: 1024 }), []);
+
+  assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`);
+  assert.ok((held.found.get(inbox) ?? 0) <= 3, `${held.found.get(inbox)} reads met it`);
+  assert.ok(owner.attention.some((note) => note.w === inbox && note.state === "too_large"), JSON.stringify(owner.attention));
+  assert.deepEqual(texts(await owner.read({ maxBytes: 8192 })), ["X".repeat(2400)]);
+});
+
+test("a listener stopped while its read is held lets the read go at once and ends without an error", async () => {
+  // Its read went without the signal, so the listener ended when the service answered it, up to the whole wait later.
+  // Fails on 0.8.14 and on the first candidates of 0.8.15.
+  const fake = new FakeAamio();
+  const held = holding(fake);
+  const client = new Aamio({ base: HOST, board: BOARD, fetch: held.fetch });
+  const thread = await client.open({ ttl: 600 });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 300);
+
+  const started = Date.now();
+  const got = [];
+  for await (const message of client.listen(thread, { wait: 5, signal: controller.signal })) got.push(message);
+  const took = Date.now() - started;
+
+  assert.deepEqual(got, []);
+  assert.ok(took < 2000, `${took} ms`);
+  assert.equal(held.held(), 0);
+});
+
+test("a board watch stopped while its find is held lets it go at once and ends without an error", async () => {
+  // The same for the board: its find went without the signal. Fails on 0.8.14 and on the first candidates of 0.8.15.
+  const fake = new FakeAamio();
+  let finding = 0;
+  const fetch = async (url, init = {}) => {
+    if ((init.method || "GET") === "POST" && new URL(url).pathname.endsWith("/find")) {
+      finding++;
+      try {
+        const started = Date.now();
+        while (Date.now() - started < 5000) {
+          if (init.signal?.aborted) throw new DOMException("This operation was aborted", "AbortError");
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      } finally {
+        finding--;
+      }
+    }
+    return fake.fetch(url, init);
+  };
+  const client = new Aamio({ base: HOST, board: BOARD, fetch });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 300);
+
+  const started = Date.now();
+  const got = [];
+  for await (const post of client.board.watch({}, { wait: 5, signal: controller.signal })) got.push(post);
+  const took = Date.now() - started;
+
+  assert.deepEqual(got, []);
+  assert.ok(took < 2000, `${took} ms`);
+  assert.equal(finding, 0);
 });

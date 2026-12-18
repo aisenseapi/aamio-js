@@ -14,8 +14,17 @@ not what moved in the source.
   than that, and a message too large for the budget is said once as too_large, not asked for again and again. Each
   channel is asked once in a read, with a transport running too, and that wait ends once a channel has woken it. A
   channel the service answers early, as when it is full, is asked again after a pause and never in a loop. With one
-  channel the read waits as before. The same as aamio-python's 0.7.22.
+  channel the read waits as before, and without a transport no read waits longer than 25 seconds, as with one
+  channel. The same as aamio-python's 0.7.22.
   `read` and `request` of the client take an AbortSignal as `signal`.
+- A read that waits with a transport running no longer goes round without waiting. A message over the transport
+  that it has looked at and could not hand over, as one whose contact could not be written down, wakes it no
+  more: it waits in the home for the next read, and only something new wakes this one. And with one channel, a
+  message too large for the budget is said once and the wait ends, as with several. Until now such a read asked
+  again and again until its time was up. The same as aamio-python's 0.7.22.
+- `listen()` and the board's `watch()` let go of a read the service holds as soon as their signal aborts, and end
+  without an error, where they waited for the service to answer it, up to the whole wait. The board's `find()`
+  takes a signal as well.
 
 ## 0.8.14 - 2026-12-17
 
