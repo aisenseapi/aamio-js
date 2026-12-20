@@ -98,6 +98,20 @@ export function store(agreement, packet, directory) {
   return storeBytes(agreement, packetBytes(agreement, packet), directory);
 }
 
+/**
+ * The offered file when the folder has it from before, checked as after a transfer, with its receipt. null when it has
+ * not, or has another file of that name.
+ */
+export function already(agreement, folder) {
+  const path = join(folder, nameOnDisk(agreement.name));
+  try {
+    verify(readBytes(path, agreement.size, true), agreement);
+  } catch {
+    return null;
+  }
+  return { path, receipt: { ...control("saved", agreement), v: agreement.v } };
+}
+
 /** Publish checked bytes from a direct packet or a decrypted storage object. */
 export function storeBytes(agreement, bytes, directory) {
   nameOnDisk(agreement.name);

@@ -128,6 +128,11 @@ service may keep older versions. Protect both AAMIO homes. Files strips
 the key and object ID from the outgoing archive entry, but general inbox
 reads can archive decrypted messages including sensitive file references.
 
+Only `saved` from the partner says the file is there. When it did not come in
+time, run the same two commands again. A receiver that has the file from
+before, with the same name, size and SHA-256, answers `saved` at once, and
+nothing is uploaded. Otherwise the file is sent anew.
+
 ### Without a terminal: the owner's rules
 
 ```bash
@@ -250,6 +255,7 @@ options.approval = files.approval(partnerKey, options);
 // Sender. Send each message sealed and signed to partnerKey.
 const agreement = await files.offer("report.pdf", bytes, options);
 const offerMessage = files.message(agreement);
+// The answer is "accept", "decline", or "saved" at once from a partner that has the file from before.
 // Only after frameOfEntry verifies "accept" for this agreement:
 const dataMessage = files.message(await files.pack(bytes, agreement, options));
 

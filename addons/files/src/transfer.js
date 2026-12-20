@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acceptRules from "./accept-rules.js";
 import { Invalid, LIMIT, frameOfEntry } from "./core.js";
-import { readBytes, storeBytes } from "./files.js";
+import { already, readBytes, storeBytes } from "./files.js";
 import { compact } from "./json.js";
 import { optionsFor } from "./node-storage.js";
 import { secondsFor } from "./storage-http.js";
@@ -673,7 +673,8 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG, options
   say(`Tilbud sendt til ${link.partner}: ${offer.name} (${offer.size} byte), overføring ${offer.id}.`);
   let decision;
   try {
-    decision = await link.wait(["accept", "decline"], timeout, offer);
+    // saved at once: the partner has the file from an offer before this one, whose receipt was lost on the way.
+    decision = await link.wait(large ? ["accept", "decline", "saved"] : ["accept", "decline"], timeout, offer);
   } catch (error) {
     if (!large || !(error instanceof TimedOut)) throw error;
     // An aamio-files from before format 3 passes the offer over without a word on either side.
@@ -685,6 +686,11 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG, options
     // The receipt the core owes for the answer goes out before the transport stops.
     await unconfirmed(link, [], timeout);
     return false;
+  }
+  if (decision.kind === "saved") {
+    await unconfirmed(link, [], timeout);
+    say(`${link.partner} har fila fra før, så den ble ikke lastet opp på nytt.`);
+    return confirmed(link, offer, log);
   }
   log.event("accepted");
   let packet;
@@ -706,7 +712,8 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG, options
     result = await link.wait(["saved", "failed"], await link.phaseSeconds(timeout, offer.size), offer);
   } catch (error) {
     if (!stopped(error)) throw error;
-    throw new TransferError(`Filinnholdet ble sendt. Lagring er ubekreftet. ${error.message}`);
+    throw new TransferError(`Filinnholdet ble sendt. Lagring er ubekreftet. ${error.message}` + (large
+      ? ` Send den samme fila en gang til mens ${link.partner} tar imot. Har ${link.partner} den alt, kommer bekreftelsen uten ny opplasting.` : ""));
   }
   // The partner's last word has come. The receipt the core owes for it goes out before the transport stops.
   await unconfirmed(link, [], timeout);
@@ -714,6 +721,10 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG, options
     log.event("failed_by_peer");
     throw new TransferError("Mottakeren klarte ikke å lagre og kontrollere filen.");
   }
+  return confirmed(link, offer, log);
+}
+
+function confirmed(link, offer, log) {
   log.event("saved_receipt");
   say(`Mottatt av ${link.partner}: ${offer.name}  SHA-256 ${offer.sha256}`);
   return true;
@@ -756,6 +767,8 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
   const other = large && options.provider !== "off" && options.provider !== offer.provider;
   let denied = large && (link instanceof CarriedLink || options.provider !== offer.provider
     || (rules.length ? !options.allowStorage : !process.stdin.isTTY));
+  // The same file offered again, as after a receipt that was lost: it is here, and nothing is fetched.
+  let stored = null;
   if (large && !denied) {
     try {
       if (options.provider === "folder") {
@@ -764,7 +777,9 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
           throw new Refused("Velg en privat mottaksmappe utenfor den delte mappen.");
         }
       }
-      say(storageNotice(link, options));
+      stored = already(offer, folder);
+      const notice = storageNotice(link, options);
+      if (!stored) say(notice);
     } catch (error) {
       if (!stopped(error)) throw error;
       warn(error.message);
@@ -782,7 +797,8 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
     say((approved ? "Godtatt: " : "Avslått: ") + why);
   } else {
     why = "spørsmålet på terminalen";
-    const line = await confirm(large ? "Hente fra ekstern lagring og lagre filen? Skriv ja for å godta: " : "Lagre filen? Skriv ja for å godta: ");
+    const question = stored ? `Fila ligger der fra før. Bekrefte det til ${link.partner}?` : large ? "Hente fra ekstern lagring og lagre filen?" : "Lagre filen?";
+    const line = await confirm(question + " Skriv ja for å godta: ");
     approved = typeof line === "string" && line.trim().toLowerCase() === "ja";
   }
   log.event(approved ? "approved" : "declined", null, { rule: why });
@@ -795,38 +811,14 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
     }
     return false;
   }
-  // The reference comes to the address this answer names, after an upload that may take its time.
-  if (large) await link.keepInbox();
-  await link.send(response("accept", offer));
-  const packet = await link.wait(["data", "cancel"], await link.phaseSeconds(timeout, offer.size), offer);
-  if (packet.kind === "cancel") {
-    log.event("cancelled_by_peer");
-    await unconfirmed(link, [], timeout);
-    throw new TransferError("Avsenderen avbrøt før filinnholdet ble sendt.");
+  if (stored) {
+    log.event("saved_local", null, { path: stored.path, already: true });
+    say("Fila lå der fra før, og er kontrollert: " + stored.path);
+  } else {
+    stored = await fetchFile(link, addon, offer, folder, timeout, log, large ? options : null);
+    log.event("saved_local", null, { path: stored.path });
+    say("Lagret og kontrollert: " + stored.path);
   }
-  let stored;
-  try {
-    if (large) {
-      const bytes = await storage.unpack(offer, packet, approvedStorage(link, options, timeout));
-      stored = storeBytes(offer, bytes, folder);
-    } else {
-      const scratch = mkdtempSync(join(tmpdir(), "aamio-files-"));
-      try {
-        const local = join(scratch, "packet.json");
-        writeFileSync(local, compact(packet), "utf8");
-        stored = addon.call("save", compact(offer), local, folder);
-      } finally {
-        rmSync(scratch, { recursive: true, force: true });
-      }
-    }
-  } catch (error) {
-    if (!stopped(error)) throw error;
-    await link.send(response("failed", offer));
-    if ((await unconfirmed(link, ["failed"], timeout)).length) warn(`Beskjeden om at lagringen feilet, er ikke kvittert av ${link.partner}, som kan stå og vente.`);
-    throw error;
-  }
-  log.event("saved_local", null, { path: stored.path });
-  say("Lagret og kontrollert: " + stored.path);
   // The sender waits for this word, and the core sends it again only while this program runs: it stays until the receipt
   // for it has come. Over HTTPS the service has the message when send returns.
   let left;
@@ -850,6 +842,36 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
   }
   if (link.confirms === true) say(`${link.partner} har kvittert for beskjeden om at fila er lagret.`);
   return true;
+}
+
+/** The accepted file asked for, taken and saved in folder: its path and the receipt to send. options only for a large one. */
+async function fetchFile(link, addon, offer, folder, timeout, log, options) {
+  const large = options !== null;
+  // The reference comes to the address this answer names, after an upload that may take its time.
+  if (large) await link.keepInbox();
+  await link.send(response("accept", offer));
+  const packet = await link.wait(["data", "cancel"], await link.phaseSeconds(timeout, offer.size), offer);
+  if (packet.kind === "cancel") {
+    log.event("cancelled_by_peer");
+    await unconfirmed(link, [], timeout);
+    throw new TransferError("Avsenderen avbrøt før filinnholdet ble sendt.");
+  }
+  try {
+    if (large) return storeBytes(offer, await storage.unpack(offer, packet, approvedStorage(link, options, timeout)), folder);
+    const scratch = mkdtempSync(join(tmpdir(), "aamio-files-"));
+    try {
+      const local = join(scratch, "packet.json");
+      writeFileSync(local, compact(packet), "utf8");
+      return addon.call("save", compact(offer), local, folder);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    await link.send(response("failed", offer));
+    if ((await unconfirmed(link, ["failed"], timeout)).length) warn(`Beskjeden om at lagringen feilet, er ikke kvittert av ${link.partner}, som kan stå og vente.`);
+    throw error;
+  }
 }
 
 /** A channel only the partner may write to, its address handed over sealed and signed when handoverTo names where. */

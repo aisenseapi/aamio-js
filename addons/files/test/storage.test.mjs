@@ -11,7 +11,7 @@ import { parseRules } from "../src/accept-rules.js";
 import { direct, optionsFor } from "../src/node-storage.js";
 import { secondsFor } from "../src/storage-http.js";
 import { CarriedLink, Link, Refused, frameOf, parse, receiveFile, sendFile } from "../src/transfer.js";
-import { storeBytes } from "../src/files.js";
+import { already, storeBytes } from "../src/files.js";
 
 const partnerKey = "P".repeat(43);
 const other = "R".repeat(43);
@@ -305,6 +305,61 @@ test("the inbox is renewed before a message whose answer takes its time, and the
   answers = [() => offer];
   assert.equal(await receiveFile(link, null, folder, 5, { rules, options: { ...options, provider: "webdav" }, log: { event: (...row) => rows.push(row) } }), false);
   assert.match(rows.at(-1)[2].rule, /pc tilbyr fila gjennom aisense, og her er webdav valgt/);
+});
+
+test("the same file offered again is confirmed without a new upload", async (t) => {
+  const dir = temp(t);
+  const folder = join(dir, "out");
+  mkdirSync(folder);
+  const path = join(dir, "large.bin");
+  writeFileSync(path, data);
+  const offer = await storage.offer("large.bin", data);
+  const saved = join(folder, "large.bin");
+  for (const content of [Uint8Array.of(1, ...data.subarray(1)), Uint8Array.of(...data, 1), data.subarray(1), new Uint8Array()]) {
+    writeFileSync(saved, content);
+    assert.equal(already(offer, folder), null);
+  }
+  rmSync(saved);
+  assert.equal(already(offer, folder), null);
+  mkdirSync(saved);
+  assert.equal(already(offer, folder), null);
+  rmSync(saved, { recursive: true });
+  writeFileSync(saved, data);
+  const sent = [];
+  const waited = [];
+  let answers;
+  const link = Object.assign(Object.create(Link.prototype), {
+    key: partnerKey, partner: "pc", followsInbox: true, readers: [], async beforeOffer() {}, async startFresh() {}, async keepInbox() {},
+    async send(frame) { sent.push(frame); }, async settle() { return []; },
+    async wait(kinds, seconds, agreement) { waited.push(kinds); return answers.shift()(agreement); },
+  });
+  const { options, calls } = fake({ provider: "aisense" });
+  options.allowStorage = true;
+  const rules = parseRules(["name=large.bin,max-bytes=20000"], storage.LIMIT);
+  const rows = [];
+  const log = { event: (name, frame, more) => rows.push([name, more?.already]) };
+  answers = [() => offer];
+  assert.equal(await receiveFile(link, null, folder, 5, { rules, options, log }), true);
+  assert.deepEqual(sent.splice(0), [storage.control("saved", offer)]);
+  assert.deepEqual(rows.splice(0), [["offer_received", undefined], ["approved", undefined], ["saved_local", true], ["receipt_sent", undefined]]);
+  answers = [() => offer];
+  assert.equal(await receiveFile(link, null, folder, 5, { rules: parseRules(["name=other.bin"]), options }), false);
+  assert.deepEqual(sent.splice(0), [storage.control("decline", offer)]);
+  // The sender takes that answer to a large offer, with nothing uploaded, and not to a small one.
+  answers = [(made) => storage.control("saved", made)];
+  assert.equal(await sendFile(link, null, path, 5, log, options), true);
+  assert.deepEqual(rows.splice(0), [["offer_sent", undefined], ["saved_receipt", undefined]]);
+  assert.deepEqual(sent.splice(0).map((frame) => frame.kind), ["offer"]);
+  assert.deepEqual(waited.at(-1), ["accept", "decline", "saved"]);
+  assert.equal(calls.length, 0, "the store is not asked for anything");
+  const timesOut = () => Link.prototype.wait.call(link, ["saved"], 0);
+  const small = join(dir, "small.bin");
+  writeFileSync(small, "x");
+  answers = [timesOut];
+  await assert.rejects(sendFile(link, { call: () => ({ ...offer, v: 1 }) }, small, 5, undefined, options));
+  assert.deepEqual(waited.at(-1), ["accept", "decline"]);
+  answers = [(made) => storage.control("accept", made), timesOut];
+  await assert.rejects(sendFile(link, null, path, 5, undefined, options), /Lagring er ubekreftet\..* Send den samme fila en gang til mens pc tar imot\./);
 });
 
 test("a local transport never uses storage or sends a large offer, even when allowed", async (t) => {
