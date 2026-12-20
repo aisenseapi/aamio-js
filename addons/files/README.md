@@ -15,10 +15,10 @@ edition and a receiver of the other make one transfer, over HTTPS and over a
 local transport. Format 1 carries files up to 16 KiB. Format 1 without a file
 system, for a page in a browser, is `aamio-files/core` (below).
 
-This is 0.5.0-alpha.5, a pre-release. It adds format 3: files up to 16 MiB
+This is 0.5.0-alpha.6, a pre-release. It has format 3: files up to 16 MiB
 through encrypted storage both partners approve, in the terminal program and in
-`aamio-files/storage` for a page. The partner needs the same pre-release:
-0.5.0-alpha.5 here, 0.5.0a5 in Python or PHP. Format 2, which resumes a
+`aamio-files/storage` for a page. The partner needs a pre-release too:
+0.5.0-alpha.5 or later here, 0.5.0a5 or later in Python or PHP. Format 2, which resumes a
 transfer over a local transport, is in the Python edition only.
 
 ## Install

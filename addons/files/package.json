@@ -1,6 +1,6 @@
 {
   "name": "aamio-files",
-  "version": "0.5.0-alpha.5",
+  "version": "0.5.0-alpha.6",
   "description": "Offer files to a confirmed aamio partner, directly up to 16 KiB or with optional encrypted storage up to 16 MiB. Includes the aamio-files program and browser APIs.",
   "type": "module",
   "aamioAddon": "./aamio-addon.json",

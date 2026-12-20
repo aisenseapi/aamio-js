@@ -5,11 +5,12 @@ the version of the add-on it is an edition of, aamio-python's aamio-files,
 whose changelog says what each version changed. Dates are the day the version
 was committed. Every entry says what changed for somebody using it.
 
-## Unreleased
+## 0.5.0-alpha.6 - alpha, 2026-12-20
 
 - An offer is declined at once when another file in the folder has its name, and the terminal says why. Before this the
   whole content was sent first, up to 16 MiB through the storage or minutes over a radio, and refused as it was saved.
   Both programs end with 2 now, as for any other no, where they ended with 1. Nothing is overwritten, as before.
+- The same pre-release as the Python and PHP editions' 0.5.0a6.
 
 ## 0.5.0-alpha.5 - alpha, 2026-12-20
 
