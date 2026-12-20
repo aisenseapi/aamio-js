@@ -26,7 +26,7 @@ function install(home) {
   const dir = join(root, "node_modules", "aamio-files");
   mkdirSync(dir, { recursive: true });
   for (const name of ["package.json", "aamio-addon.json", "process.js", "src"]) cpSync(join(ADDON, name), join(dir, name), { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.4.6" } }));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.5.0-alpha.5" } }));
 }
 
 /** The lan transport from aamio-js in the home as well, as npm install --prefix leaves it. */

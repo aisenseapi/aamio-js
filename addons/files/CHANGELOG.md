@@ -5,14 +5,17 @@ the version of the add-on it is an edition of, aamio-python's aamio-files,
 whose changelog says what each version changed. Dates are the day the version
 was committed. Every entry says what changed for somebody using it.
 
-## Unreleased
+## 0.5.0-alpha.5 - alpha, 2026-12-20
 
-- Files above 16 KiB and up to 16 MiB can use external storage after both
-  partners approve. Choose AiSense (default), a compatible API, WebDAV,
-  a synced desktop folder or `off`. A recipient also approves the file.
-  Direct transfers and the add-on process continue using format 1.
-- `aamio-files/storage` provides format 3 for browser clients with an
-  explicit partner and provider approval.
+- A file over 16 KiB and up to 16 MiB can go to a partner through storage both of you approve (format 3). It is
+  encrypted on your computer, and the key goes sealed to the partner. Choose AiSense Storage (the default), a
+  compatible API, WebDAV, a shared folder or `off`.
+- Did the word that the file was saved not come? Send the same file again. A partner that has it answers at once, and
+  nothing is uploaded.
+- `aamio-files/storage`: format 3 for a page in a browser, with an approval for one partner and one provider.
+- The same pre-release as the Python and PHP editions' 0.5.0a5, written as npm writes it. Format 2, for resuming over a
+  local transport, is in the Python edition only.
+- Format 1 is unchanged. `npm install aamio-files` still gives 0.4.6, and `aamio-files@next` this one.
 
 ## 0.4.6 - 2026-12-17
 
