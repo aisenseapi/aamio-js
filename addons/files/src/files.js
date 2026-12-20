@@ -112,6 +112,22 @@ export function already(agreement, folder) {
   return { path, receipt: { ...control("saved", agreement), v: agreement.v } };
 }
 
+/**
+ * Whether something other than the offered file has its name in the folder, so that storeBytes would refuse it. Known
+ * before anything is asked for. False for the file itself, and for one that cannot be read now, as while a sync program
+ * holds it: storeBytes decides that one, as it decides what comes after this.
+ */
+export function occupied(agreement, folder) {
+  const path = join(folder, nameOnDisk(agreement.name));
+  try {
+    if (!lstatSync(path).isFile()) return true;
+    verify(readBytes(path, agreement.size), agreement);
+  } catch (error) {
+    return error instanceof Invalid;
+  }
+  return false;
+}
+
 /** Publish checked bytes from a direct packet or a decrypted storage object. */
 export function storeBytes(agreement, bytes, directory) {
   nameOnDisk(agreement.name);

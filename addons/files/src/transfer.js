@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acceptRules from "./accept-rules.js";
 import { Invalid, LIMIT, frameOfEntry } from "./core.js";
-import { already, readBytes, storeBytes } from "./files.js";
+import { already, occupied, readBytes, storeBytes } from "./files.js";
 import { compact } from "./json.js";
 import { optionsFor } from "./node-storage.js";
 import { secondsFor } from "./storage-http.js";
@@ -769,6 +769,8 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
     || (rules.length ? !options.allowStorage : !process.stdin.isTTY));
   // The same file offered again, as after a receipt that was lost: it is here, and nothing is fetched.
   let stored = null;
+  // Another file has the name, and it is never overwritten: no content is asked for, on any medium.
+  let taken = false;
   if (large && !denied) {
     try {
       if (options.provider === "folder") {
@@ -778,14 +780,16 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
         }
       }
       stored = already(offer, folder);
+      taken = !stored && occupied(offer, folder);
       const notice = storageNotice(link, options);
-      if (!stored) say(notice);
+      if (!stored && !taken) say(notice);
     } catch (error) {
       if (!stopped(error)) throw error;
       warn(error.message);
       denied = true;
     }
   }
+  if (!large) taken = occupied(offer, folder);
   if (denied) {
     approved = false;
     why = other ? `${link.partner} tilbyr fila gjennom ${offer.provider}, og her er ${options.provider} valgt. Velg det samme i begge ender med --big-files-storage`
@@ -794,12 +798,18 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
   } else if (rules.length) {
     // The owner's own rules answer in place of the question; an offer none of them fits is declined.
     [approved, why] = acceptRules.decide(rules, offer);
-    say((approved ? "Godtatt: " : "Avslått: ") + why);
-  } else {
+    if (!approved || !taken) say((approved ? "Godtatt: " : "Avslått: ") + why);
+  } else if (!taken) {
     why = "spørsmålet på terminalen";
     const question = stored ? `Fila ligger der fra før. Bekrefte det til ${link.partner}?` : large ? "Hente fra ekstern lagring og lagre filen?" : "Lagre filen?";
     const line = await confirm(question + " Skriv ja for å godta: ");
     approved = typeof line === "string" && line.trim().toLowerCase() === "ja";
+  }
+  if (taken && !denied && (approved || !rules.length)) {
+    approved = false;
+    why = "navnet er i bruk i mottaksmappa";
+    say(`Avslått: mottaksmappa har en annen fil med navnet ${offer.name}, og den blir ikke overskrevet. `
+      + `Flytt den eller velg en annen mappe, og be ${link.partner} sende på nytt.`);
   }
   log.event(approved ? "approved" : "declined", null, { rule: why });
   if (!approved) {

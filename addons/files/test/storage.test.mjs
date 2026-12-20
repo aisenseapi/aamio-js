@@ -11,7 +11,7 @@ import { parseRules } from "../src/accept-rules.js";
 import { direct, optionsFor } from "../src/node-storage.js";
 import { secondsFor } from "../src/storage-http.js";
 import { CarriedLink, Link, Refused, frameOf, parse, receiveFile, sendFile } from "../src/transfer.js";
-import { already, storeBytes } from "../src/files.js";
+import { already, digest, occupied, storeBytes } from "../src/files.js";
 
 const partnerKey = "P".repeat(43);
 const other = "R".repeat(43);
@@ -360,6 +360,51 @@ test("the same file offered again is confirmed without a new upload", async (t) 
   assert.deepEqual(waited.at(-1), ["accept", "decline"]);
   answers = [(made) => storage.control("accept", made), timesOut];
   await assert.rejects(sendFile(link, null, path, 5, undefined, options), /Lagring er ubekreftet\..* Send den samme fila en gang til mens pc tar imot\./);
+});
+
+test("a name another file has in the folder declines the offer before any content is asked for, small or large", async (t) => {
+  const folder = temp(t);
+  const place = join(folder, "file.bin");
+  const small = Uint8Array.of(1, 2, 3, 4);
+  const offers = [[{ v: 1, kind: "offer", id: "ab".repeat(16), name: "file.bin", size: small.length, sha256: digest(small) }, small], [await storage.offer("file.bin", data), data]];
+  const sent = [];
+  const asked = [];
+  let offer;
+  const link = Object.assign(Object.create(Link.prototype), {
+    key: partnerKey, partner: "pc", followsInbox: true, readers: [], async startFresh() {}, async keepInbox() {}, async describe() { return null; },
+    async send(frame) { sent.push(frame.kind); }, async settle() { return []; }, async wait() { return offer; }, replyAddress() { return null; },
+  });
+  const { options, calls } = fake({ provider: "aisense" });
+  options.allowStorage = true;
+  const addon = { call(command) { asked.push(command); return offer; } };
+  const rules = parseRules(["name=*.bin,max-bytes=20000"], storage.LIMIT);
+  for (const [one, bytes] of offers) {
+    offer = one;
+    assert.equal(occupied(offer, folder), false, "nothing is there");
+    for (const other of [Uint8Array.of(bytes[0] ^ 1, ...bytes.subarray(1)), Uint8Array.of(...bytes, 1), bytes.subarray(1), new Uint8Array(), null]) {
+      if (other) writeFileSync(place, other);
+      else mkdirSync(place);
+      const rows = [];
+      assert.equal(await receiveFile(link, addon, folder, 5, { rules, options, log: { event: (name, frame, more) => rows.push([name, more?.rule]) } }), false);
+      assert.deepEqual(sent.splice(0), ["decline"]);
+      assert.deepEqual(rows, [["offer_received", undefined], ["declined", "navnet er i bruk i mottaksmappa"]]);
+      if (other) assert.deepEqual(new Uint8Array(readFileSync(place)), other);
+      rmSync(place, { recursive: true });
+    }
+    writeFileSync(place, "other");
+    const rows = [];
+    assert.equal(await receiveFile(link, addon, folder, 5, { rules: parseRules(["name=no.bin"]), options, log: { event: (name, frame, more) => rows.push(more?.rule) } }), false);
+    assert.match(rows.at(-1), /^ingen regel passet/, "a rule that does not fit is the reason given");
+    if (one.v === 1) {
+      assert.equal(await receiveFile(link, addon, folder, 5, { confirm: async () => assert.fail("nobody is asked"), options }), false);
+    }
+    sent.length = 0;
+    writeFileSync(place, bytes);
+    assert.equal(occupied(offer, folder), false, "the file itself is not in its own way");
+    rmSync(place);
+  }
+  assert.deepEqual([...new Set(asked)], ["inspect"], "the add-on is never asked to save");
+  assert.equal(calls.length, 0, "the store is not asked for anything");
 });
 
 test("a local transport never uses storage or sends a large offer, even when allowed", async (t) => {
