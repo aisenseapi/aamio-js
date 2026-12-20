@@ -1,7 +1,8 @@
 # aamio-files
 
-Files for [aamio](https://aamio.at), for the Node runtime: send a file of up to
-16 KiB between two confirmed aamio partners. Each transfer has an id of its
+Files for [aamio](https://aamio.at) sends a file between two confirmed partners.
+Up to 16 KiB travels directly. Larger files up to 16 MiB can use encrypted
+external storage with both owners' approval. Each transfer has an id of its
 own. The receiver sees the sender, the file name, the size and the SHA-256, and
 takes the file after a yes on the terminal or a rule the owner wrote. The
 sender gets a sealed, signed receipt from the chosen key once the file is
@@ -14,6 +15,8 @@ edition and a receiver of the other make one transfer, over HTTPS and over a
 local transport. It is version 0.4.6, with format 1 of data.files. Format 2,
 for larger files in parts, is a pre-release of the Python edition. Format 1
 without a file system, for a page in a browser, is `aamio-files/core` (below).
+This checkout also includes format 3 in the terminal program and the separate
+`aamio-files/storage` browser module. Both ends need a build that supports it.
 
 ## Install
 
@@ -60,6 +63,71 @@ of the same name with the same bytes is taken as saved; another file of that
 name is kept, and nothing is overwritten. An offer that came before `receive`
 started is passed over and said.
 
+### Larger files and consent
+
+For 16,385 to 16,777,216 bytes the program proposes the provider chosen
+**locally**, by default [AiSense Storage](https://aisense.no/free-public-api-storage-api-endpoint).
+It asks before offering the file and waits for the other owner to accept
+before uploading. The service sees IP addresses, sizes and times. This
+includes the receiver's IP when fetching. Review the provider and partner on
+each terminal. Type `ja` only if you agree. A partner bound to a local
+transport never switches to this mode. Both ends need the same provider and
+access to the same store. There is no automatic fallback.
+
+For unattended use, grant storage access for this partner on this operation
+with `--allow-storage`. The receiver also needs a matching `--accept-if` rule.
+Without both permissions the program declines. A piped `ja` cannot approve
+external storage.
+
+```bash
+# Kari receives from Ola. Start the receiver first.
+aamio-files receive Ola . --allow-storage --accept-if "name=rapport.pdf,max-bytes=2097152"
+# Ola sends to Kari.
+aamio-files send Kari rapport.pdf --allow-storage
+```
+
+For continuing approval set `AAMIO_STORAGE_PARTNER_KEY` to **one confirmed
+partner's full public key**. This covers the provider set by
+`AAMIO_BIG_FILES_STORAGE` or its default. A command choosing another provider
+needs fresh approval. Unset the partner key to revoke approval for future
+operations. Revoke it before changing the provider or endpoint. Removing a
+grant cannot retract an uploaded object. `--big-files-storage` on either
+command overrides `AAMIO_BIG_FILES_STORAGE`. Choosing `off` disables external
+uploads and downloads even with a grant.
+
+| Choice | Local configuration |
+| --- | --- |
+| `aisense` | Default. Uploads encrypted bytes to a temporary object with up to three downloads and a 24-hour lifetime. Service quotas apply. |
+| `custom` | Set `AAMIO_STORAGE_URL` to the HTTPS base of an AiSense-compatible service. The client posts to `/max_downloads/3` and reads `/{uuid}/sha256/{ciphertext-hash}` under it. |
+| `webdav` | Set `AAMIO_STORAGE_URL` to an existing HTTPS collection supporting conditional PUT and GET. Clean up objects yourself. |
+| `folder` | Set `AAMIO_STORAGE_DIR` on each computer to its own absolute path to the same existing shared directory, for example a Dropbox or Google Drive desktop folder. Use a different, private destination for received files. |
+| `off` | Direct files only. Example: `aamio-files send Kari rapport.pdf --big-files-storage off`. |
+
+For `custom` and `webdav` a local `AAMIO_STORAGE_AUTHORIZATION` may supply
+the Authorization header. Keep it private. The base accepts simple paths
+without credentials, queries or fragments. HTTP is for tests on 127.0.0.1
+only. Redirects and download URLs supplied by others are never followed.
+
+One upload or download may take five sixths of `--timeout`, and 150 seconds at
+most: 150 with the standard 180. A file of 16 MiB needs a line of about 1 Mbit/s
+for that. Use the same `--timeout` at both ends.
+
+AiSense and compatible services receive a single `multipart/form-data`
+field named `file`, always called `blob.bin` with type
+`application/octet-stream`. The returned `bytes` and `sha256_hash` must
+match the encrypted file alone. WebDAV receives those bytes in a raw PUT.
+
+Each object contains a 24-byte nonce followed by a NaCl secretbox with a
+fresh file key. The reference, key and checksums travel within the sealed
+and signed AAMIO exchange. The receiver checks the object, decrypts it,
+checks the agreed digest and verifies the saved file before confirming
+`saved`. An upload alone proves no delivery. A synced folder needs no
+cloud SDK. The receiver waits for the complete encrypted object, for as long as
+a download may take. Remove old objects from this dedicated folder after use. Your sync
+service may keep older versions. Protect both AAMIO homes. Files strips
+the key and object ID from the outgoing archive entry, but general inbox
+reads can archive decrypted messages including sensitive file references.
+
 ### Without a terminal: the owner's rules
 
 ```bash
@@ -67,7 +135,8 @@ aamio-files receive Ola . --accept-if "name=rapport-*.txt,max-bytes=4096"
 aamio-files receive Ola . --accept-if "sha256=<64 hex characters>"
 ```
 
-A rule has `name`, `sha256` or both, and may have `max-bytes` (0 to 16384).
+A rule has `name`, `sha256` or both, and may have `max-bytes` (0 to 16384,
+up to 16777216 with storage approval).
 `name` is a file name, or a pattern with `*` and `?`, case and all. Everything
 in one rule must hold, `--accept-if` may be given more than once, and one rule
 that fits is enough. An offer no rule fits is declined and never saved.
@@ -160,6 +229,38 @@ the envelope opened (no `error`), `from_key` only for a verified sender, the
 body read from the opened text with `parsePy`, and `replay` when the message's
 SHA-256 is in `seen`, or `replay_unknown` when it has none. Add the hash to
 `seen` once you have acted on the frame; `entryOf` leaves `seen` alone.
+
+## Larger files in a browser
+
+Bundle `aamio-files/storage` with TweetNaCl and use WebCrypto in a secure
+context. Only offer HTTPS providers the page is allowed to reach. Decline
+`folder` in a browser. Do not embed credentials in shipped code. The host
+must identify the verified partner, show the chosen provider, explain IP
+disclosure and obtain local permission on each side. Store an approval only
+at the owner's request and remove it to revoke future use. One upload or
+download may take 150 seconds, or `options.seconds`.
+
+```js
+import * as files from "aamio-files/storage";
+
+// In each client, only after consent for this partner and provider.
+const options = { partnerKey, provider: "aisense" };
+options.approval = files.approval(partnerKey, options);
+
+// Sender. Send each message sealed and signed to partnerKey.
+const agreement = await files.offer("report.pdf", bytes, options);
+const offerMessage = files.message(agreement);
+// Only after frameOfEntry verifies "accept" for this agreement:
+const dataMessage = files.message(await files.pack(bytes, agreement, options));
+
+// Receiver. Verify each message using entryOf and frameOfEntry as above.
+const checked = files.inspect(receivedOffer);
+const acceptMessage = files.message(files.control("accept", checked));
+// After receiving the matching data frame:
+const clear = await files.unpack(checked, receivedPacket, options);
+// Save clear without overwriting, then verify the stored bytes before replying.
+const savedMessage = files.message(files.control("saved", checked));
+```
 
 ## Licence
 

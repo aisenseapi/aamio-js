@@ -1,11 +1,12 @@
 {
   "name": "aamio-files",
   "version": "0.4.6",
-  "description": "Files for aamio: offer a file of up to 16 KiB to a confirmed partner, and take one after your own yes or a rule you wrote, checked and saved without replacing another file. Adds aamio addon files, the MCP tool aamio_addon_files_inspect and the program aamio-files.",
+  "description": "Offer files to a confirmed aamio partner, directly up to 16 KiB or with optional encrypted storage up to 16 MiB. Includes the aamio-files program and browser APIs.",
   "type": "module",
   "aamioAddon": "./aamio-addon.json",
   "exports": {
     "./core": "./src/core.js",
+    "./storage": "./src/storage.js",
     "./vectors/format1.json": "./vectors/format1.json",
     "./package.json": "./package.json"
   },
@@ -20,7 +21,10 @@
     "src/core.js",
     "src/files.js",
     "src/json.js",
+    "src/node-storage.js",
     "src/process.js",
+    "src/storage.js",
+    "src/storage-http.js",
     "src/transfer.js",
     "src/translog.js",
     "vectors/format1.json",
@@ -29,7 +33,8 @@
     "LICENSE"
   ],
   "dependencies": {
-    "aamio": ">=0.8.13 <0.9"
+    "aamio": ">=0.8.13 <0.9",
+    "tweetnacl": "^1.0.3"
   },
   "scripts": {
     "test": "node --test"

@@ -105,11 +105,16 @@ export function frameOf(body, kinds, agreement = null) {
 
 /** frameOf for an entry as aamio's read gives it, only when it is verified, sealed, signed, no replay, and from key. */
 export function frameOfEntry(entry, key, kinds, agreement = null) {
+  return frameOf(verifiedBody(entry, key), kinds, agreement);
+}
+
+/** Common sender, signature, encryption and replay checks for all file formats. */
+export function verifiedBody(entry, key) {
   if (!isObject(entry) || entry.verified !== true || entry.encrypted !== true || entry.signed !== true
       || entry.replay || entry.replay_unknown || entry.from_key !== key) {
     return null;
   }
-  return frameOf(entry.body, kinds, agreement);
+  return entry.body;
 }
 
 /**

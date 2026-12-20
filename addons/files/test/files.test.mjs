@@ -30,7 +30,7 @@ test("the manifest is aamio-files 0.4.6's with the Node process beside it, the p
   assert.deepEqual(Object.keys(manifest.commands), ["offer", "inspect", "pack", "save"]);
   assert.deepEqual(manifest.tools.map((tool) => tool.name), ["aamio_addon_files_inspect"]);
   assert.equal(pkg.aamioAddon, "./aamio-addon.json");
-  assert.deepEqual(pkg.exports, { "./core": "./src/core.js", "./vectors/format1.json": "./vectors/format1.json", "./package.json": "./package.json" });
+  assert.deepEqual(pkg.exports, { "./core": "./src/core.js", "./storage": "./src/storage.js", "./vectors/format1.json": "./vectors/format1.json", "./package.json": "./package.json" });
   assert.deepEqual(pkg.bin, { "aamio-files": "./bin/aamio-files.js" });
   for (const file of pkg.files) assert.ok(statSync(new URL("../" + file, import.meta.url)), file);
   assert.deepEqual(handle({ aamio_addon: 2, kind: "probe" }).result, { ok: true, aamio_addon: 2, name: "files", version: "0.4.6" });

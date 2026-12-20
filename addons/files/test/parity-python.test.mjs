@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handle } from "../src/process.js";
@@ -165,8 +165,16 @@ test("this edition answers every request as aamio-python's process does", { skip
       return handle(request);
     });
     const differ = [];
+    const pyVersion = JSON.parse(readFileSync(join(SOURCE, "aamio_files", "aamio-addon.json"), "utf8")).version;
+    const jsVersion = JSON.parse(readFileSync(new URL("../aamio-addon.json", import.meta.url), "utf8")).version;
     for (const [index, [label]] of jsList.entries()) {
       const [one, other] = [comparable(pyAnswers[index], pyRoot), comparable(jsAnswers[index], jsRoot)];
+      // Format 1 is shared. Each independently released package must report its own manifest version.
+      if (label === "probe" || label === "probe 2.0") {
+        assert.equal(one.result.version, pyVersion);
+        assert.equal(other.result.version, jsVersion);
+        one.result.version = jsVersion;
+      }
       try {
         assert.deepEqual(other, one);
       } catch {

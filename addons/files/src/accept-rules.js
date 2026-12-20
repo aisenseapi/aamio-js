@@ -11,7 +11,7 @@ const WILD = "*?";
 const ALNUM = /^[\p{L}\p{N}]$/u;
 
 /** One rule from its text, or an Error saying what is wrong with it. */
-export function parseRule(text) {
+export function parseRule(text, limit = LIMIT) {
   const rule = {};
   for (const part of text.split(",")) {
     const at = part.indexOf("=");
@@ -20,7 +20,8 @@ export function parseRule(text) {
       throw new Error(`«${text}» er ikke en regel. Skriv name=…, max-bytes=… og sha256=…, skilt med komma, hver høyst én gang.`);
     }
     if (key === "max-bytes") {
-      if (!/^[0-9]{1,5}$/.test(value) || Number(value) > LIMIT) throw new Error(`max-bytes er et heltall fra 0 til ${LIMIT}.`);
+      const digits = limit === LIMIT ? /^[0-9]{1,5}$/ : /^[0-9]{1,8}$/;
+      if (!digits.test(value) || Number(value) > limit) throw new Error(`max-bytes er et heltall fra 0 til ${limit}.`);
       rule[key] = Number(value);
     } else if (key === "sha256") {
       if (!/^[0-9a-fA-F]{64}$/.test(value)) throw new Error("sha256 er 64 heksadesimale tegn.");
@@ -41,8 +42,8 @@ export function parseRule(text) {
   return rule;
 }
 
-export function parseRules(texts) {
-  return texts.map(parseRule);
+export function parseRules(texts, limit = LIMIT) {
+  return texts.map((text) => parseRule(text, limit));
 }
 
 /** Whether name matches the pattern of * and ?, case and all, as Python's fnmatch.fnmatchcase. */

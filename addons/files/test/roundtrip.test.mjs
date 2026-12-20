@@ -4,7 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { createSocket } from "node:dgram";
+import { createServer } from "node:http";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -81,12 +83,13 @@ function lineWith(child, text, seconds = 40) {
 async function world(t) {
   const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
   const { env, cli } = await serveFake(t, fake);
+  for (const name of Object.keys(env)) if (/^AAMIO_(STORAGE_|BIG_FILES_STORAGE)/.test(name)) delete env[name];
   const root = mkdtempSync(join(tmpdir(), "aamio-files-roundtrip-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const nodeEnv = { ...env, AAMIO_FILES_CORE: CORE, NO_PROXY: "127.0.0.1,localhost" };
   const pythonEnv = PYTHON && CHECKOUT ? {
     ...env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1", NO_PROXY: "127.0.0.1,localhost", AAMIO_ADDONS: "aamio_files,aamio_lan",
-    PYTHONPATH: [join(CHECKOUT, "src"), join(CHECKOUT, "addons", "files", "python", "src"), join(CHECKOUT, "addons", "lan", "src")].join(delimiter),
+    PYTHONPATH: [join(CHECKOUT, "src"), join(CHECKOUT, "addons", "files", "python", "src"), join(CHECKOUT, "addons", "lan", "src"), env.PYTHONPATH].filter(Boolean).join(delimiter),
   } : null;
   const node = async (home, ...words) => {
     const done = await cli(home, ...words);
@@ -174,6 +177,90 @@ test("a yes on the terminal takes the file", async (t) => {
 });
 
 const python = !(PYTHON && CHECKOUT) && "AAMIO_TEST_PYTHON and AAMIO_PYTHON_CHECKOUT name the Python edition";
+
+/** A storage API on loopback, with no access to the file name, partner, key or plaintext. */
+async function storageHost(t) {
+  const seen = [];
+  const object = randomUUID();
+  let blob, hash;
+  const server = createServer(async (req, res) => {
+    seen.push(req.method);
+    if (req.url === "/files/max_downloads/3" && req.method === "POST") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      try {
+        const form = await new Response(Buffer.concat(chunks), { headers: req.headers }).formData();
+        const file = form.get("file");
+        if ([...form.keys()].length !== 1 || file?.name !== "blob.bin" || file.type !== "application/octet-stream") {
+          return res.writeHead(400).end();
+        }
+        blob = Buffer.from(await file.arrayBuffer());
+      } catch {
+        return res.writeHead(400).end();
+      }
+      hash = createHash("sha256").update(blob).digest("hex");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ storage_id: object, sha256_hash: hash, bytes: blob.length }));
+    } else if (req.method === "GET" && blob && req.url === `/files/${object}/sha256/${hash}`) {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(blob);
+    } else {
+      res.writeHead(400).end();
+    }
+  });
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const env = { AAMIO_BIG_FILES_STORAGE: "custom", AAMIO_STORAGE_URL: `http://127.0.0.1:${server.address().port}/files` };
+  return { env, seen, blob: () => blob };
+}
+
+for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python", "node"]]) {
+  test(`a large file from ${sender} to ${receiver} goes through the selected storage only after consent`,
+    { skip: (sender === "python" || receiver === "python") && python }, async (t) => {
+      const { root, home, files } = await world(t);
+      const store = await storageHost(t);
+      const card = await home("card", sender, { ...store.env });
+      const pc = await home("pc", receiver, { ...store.env });
+      await pc.cli("partner", "add", "card", card.key);
+      await card.cli("partner", "add", "pc", pc.key);
+      const source = join(root, "large.bin");
+      const folder = join(root, "out");
+      mkdirSync(folder);
+      const data = Buffer.alloc(65536, 73);
+      writeFileSync(source, data);
+      const attempt = async (rule = true) => {
+        const receive = files(pc, "receive", "card", folder, ...(rule ? ["--accept-if", "name=large.bin"] : []));
+        const received = finished(receive);
+        await lineWith(receive, "Venter");
+        receive.stdin.end(rule ? "" : "ja\n");
+        const send = files(card, "send", "pc", source, "--allow-storage");
+        send.stdin.end();
+        return Promise.all([finished(send), received]);
+      };
+      if (sender === "node" && receiver === "node") {
+        pc.env.AAMIO_STORAGE_PARTNER_KEY = pc.key;
+        const [from, to] = await attempt();
+        assert.equal(from.status, 2, from.stderr + from.stdout);
+        assert.equal(to.status, 2, to.stderr + to.stdout);
+        assert.deepEqual(store.seen, [], "a rule and a grant for someone else do not authorize fetching");
+        assert.deepEqual(readdirSync(folder), []);
+        pc.env.AAMIO_STORAGE_PARTNER_KEY = card.key;
+        const [pipedSender, pipedReceiver] = await attempt(false);
+        assert.equal(pipedSender.status, 2);
+        assert.equal(pipedReceiver.status, 2);
+        assert.deepEqual(store.seen, [], "a piped answer cannot approve on someone's behalf");
+      }
+      pc.env.AAMIO_STORAGE_PARTNER_KEY = card.key;
+      const [from, to] = await attempt();
+      assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
+      assert.equal(to.status, 0, to.stdout + to.stderr);
+      assert.deepEqual(store.seen, ["POST", "GET"]);
+      assert.equal(store.blob().length, data.length + 40);
+      assert.ok(!store.blob().includes(data.subarray(0, 32)));
+      assert.deepEqual(readFileSync(join(folder, "large.bin")), data);
+      assert.match(from.stdout, /Mottatt av pc/);
+    });
+}
 
 test("a file goes from Node to Python's aamio-files, and is saved there", { skip: python }, async (t) => {
   const { from, to, source, folder } = await transfer(t, "node", "python");

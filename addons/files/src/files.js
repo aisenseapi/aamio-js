@@ -12,24 +12,27 @@ import { Invalid, LIMIT, RESERVED, control, inspect, nameOnDisk, packetBytes } f
 
 export { Invalid, LIMIT, RESERVED, control, inspect, nameOnDisk };
 
-export function readBytes(path) {
+export function readBytes(path, limit = LIMIT, noFollow = false) {
   // Never waits on a pipe that has no writer, where the system can open without waiting.
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const before = noFollow ? lstatSync(path) : null;
+  if (before && !before.isFile()) throw new Invalid("file_limit", "Select a regular file.");
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (noFollow ? constants.O_NOFOLLOW ?? 0 : 0));
   try {
     const info = fstatSync(fd);
+    if (before && (before.ino !== info.ino || before.dev !== info.dev)) throw new Invalid("content_changed", "File replaced.");
     // Windows does not open a folder as a file: Python's open is refused there with PermissionError, and so is this.
     if (process.platform === "win32" && info.isDirectory()) {
       throw Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: "EACCES", syscall: "open", path: String(path) });
     }
-    if (!info.isFile() || info.size > LIMIT) throw new Invalid("file_limit", "Select a regular file of at most 16384 bytes.");
-    const buffer = Buffer.alloc(LIMIT + 1);
+    if (!info.isFile() || info.size > limit) throw new Invalid("file_limit", `Select a regular file of at most ${limit} bytes.`);
+    const buffer = Buffer.alloc(limit + 1);
     let total = 0;
     while (total < buffer.length) {
       const n = readSync(fd, buffer, total, buffer.length - total, null);
       if (n === 0) break;
       total += n;
     }
-    if (total > LIMIT) throw new Invalid("file_limit", "Select a file of at most 16384 bytes.");
+    if (total > limit) throw new Invalid("file_limit", `Select a file of at most ${limit} bytes.`);
     return buffer.subarray(0, total);
   } finally {
     closeSync(fd);
@@ -92,7 +95,12 @@ function publish(stage, destination, data) {
 /** The accepted file saved in directory under its offered name, checked, and never over another file. */
 export function store(agreement, packet, directory) {
   // The packet checked as the core checks it (wrong_transfer, bad_length, bad_encoding), then its digest, here at once.
-  const bytes = packetBytes(agreement, packet);
+  return storeBytes(agreement, packetBytes(agreement, packet), directory);
+}
+
+/** Publish checked bytes from a direct packet or a decrypted storage object. */
+export function storeBytes(agreement, bytes, directory) {
+  nameOnDisk(agreement.name);
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   verify(data, agreement);
   // A folder is a path: Python's Path refuses anything else with a TypeError, here as there.
@@ -120,7 +128,7 @@ export function store(agreement, packet, directory) {
     } catch {
       file = false;
     }
-    if (link || !file || !readBytes(destination).equals(data)) {
+    if (link || !file || !readBytes(destination, Math.max(LIMIT, data.length)).equals(data)) {
       throw new Invalid("name_in_use", "Check the destination file or choose another folder. No file was overwritten.");
     }
     // The directory entry flushed where the system allows it, before a receipt is given.
@@ -140,5 +148,5 @@ export function store(agreement, packet, directory) {
       if (error.code !== "ENOENT") throw error;
     }
   }
-  return { path: destination, receipt: control("saved", agreement) };
+  return { path: destination, receipt: { ...control("saved", agreement), v: agreement.v } };
 }

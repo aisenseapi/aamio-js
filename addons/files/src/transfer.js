@@ -11,12 +11,16 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acceptRules from "./accept-rules.js";
-import { frameOfEntry } from "./core.js";
+import { Invalid, LIMIT, frameOfEntry } from "./core.js";
+import { readBytes, storeBytes } from "./files.js";
 import { compact } from "./json.js";
+import { optionsFor } from "./node-storage.js";
+import { secondsFor } from "./storage-http.js";
+import * as storage from "./storage.js";
 import { NO_LOG, TransferLog } from "./translog.js";
 
 export const ADDRESS = /^[a-z2-7]{20}$/;
@@ -50,6 +54,10 @@ export const REFUSED = {
 };
 // The refusals of an offer that are about the file chosen: the send stops before anything is sent, with code 2.
 export const NOT_OFFERED = ["file_limit", "invalid_name"];
+// A file over 16 KiB is checked here and not by the add-on's process, so its refusals are said here too.
+const REFUSED_LARGE = { ...REFUSED, file_limit: "Velg en vanlig fil på høyst 16 MiB (16777216 byte)." };
+/** What stopped a transfer, as the terminal says it. */
+const said = (error) => (error instanceof Invalid && Object.hasOwn(REFUSED_LARGE, error.reason) ? REFUSED_LARGE[error.reason] : String(error?.message ?? error));
 // The core's codes for a partner no route reaches, which aamio-python raises as LookupError.
 const NO_ROUTE = ["partner_offline", "unknown_partner", "transport_unbound"];
 
@@ -59,6 +67,9 @@ export class TransferError extends Error {
     this.name = this.constructor.name;
   }
 }
+
+/** Nothing the partner sent came within the wait. */
+class TimedOut extends TransferError {}
 
 /** The channel read here has ended at the service: expired, swept, or replaced by another thread. Exit code 3. */
 export class ChannelGone extends TransferError {}
@@ -113,7 +124,12 @@ export function carriedSize(size) {
  * The files frame a message carries when it is one this transfer waits for: sealed, signed, verified, from the partner's
  * key, of one of kinds and, with an agreement, of the same transfer. null otherwise. The core's, as a page uses it.
  */
-export const frameOf = frameOfEntry;
+export function frameOf(entry, key, kinds, agreement = null) {
+  if (agreement?.v === storage.FORMAT || (!agreement && entry?.body?.data?.files?.v === storage.FORMAT)) {
+    return storage.frameOfEntry(entry, key, kinds, agreement);
+  }
+  return frameOfEntry(entry, key, kinds, agreement);
+}
 
 /** One channel the link reads, with a cursor of its own. */
 class Reader {
@@ -131,6 +147,7 @@ function passedOver(frame) {
 }
 
 export function response(kind, agreement) {
+  if (agreement.v === storage.FORMAT) return storage.control(kind, agreement);
   return { v: 1, kind, id: agreement.id, sha256: agreement.sha256 };
 }
 
@@ -258,7 +275,11 @@ export class Link {
         throw error;
       }
     }
-    await this.runtime.sendTo({ w: this.address, key: this.key, partner: null }, { text: "aamio-files " + frame.kind, data: { files: frame }, replyTo: this.channel.w });
+    // Archive the transfer, never the one-time file key or the storage locator.
+    const archivedData = frame.v === storage.FORMAT && frame.kind === "data"
+      ? { files: { v: frame.v, kind: frame.kind, id: frame.id, sha256: frame.sha256 } } : null;
+    await this.runtime.sendTo({ w: this.address, key: this.key, partner: null },
+      { text: "aamio-files " + frame.kind, data: { files: frame }, archivedData, replyTo: this.channel.w });
   }
 
   async readBatch(end) {
@@ -341,7 +362,7 @@ export class Link {
       if (frame.kind === "offer") await this.runtime.saveJson(this.checkpoint, { w: reader.channel.w, instance: reader.instance, seq: entry.seq });
       return frame;
     }
-    throw new TransferError("Tidsavbrudd i påvente av " + kinds.join("/") + ". Kontroller begge terminalene.");
+    throw new TimedOut("Tidsavbrudd i påvente av " + kinds.join("/") + ". Kontroller begge terminalene.");
   }
 
   /**
@@ -603,9 +624,44 @@ async function unconfirmed(link, kinds, timeout) {
   }
 }
 
-export async function sendFile(link, addon, path, timeout, log = NO_LOG) {
+function storageNotice(link, options) {
+  if (options.provider === "folder") {
+    return `Delt mappe for ${link.partner} (${link.key}): ${storage.storageBase(options)}. Synkronisering kan vise IP-adressen din.`;
+  }
+  const host = new URL(storage.storageBase(options)).host;
+  return `Ekstern lagring for ${link.partner} (${link.key}) via ${options.provider} (${host}). `
+    + "Tjenesten ser IP-adressen din og størrelsen på den krypterte fila.";
+}
+
+function approvedStorage(link, options, timeout) {
+  return { ...options, seconds: secondsFor(timeout), partnerKey: link.key, approval: storage.approval(link.key, options) };
+}
+
+async function largeOffer(link, file, options) {
+  if (link instanceof CarriedLink || options.provider === "off") {
+    throw new Refused("Fila er større enn 16 KiB. Ekstern lagring er slått av eller partneren bruker lokal transport.");
+  }
+  let notice;
+  let offer;
+  try {
+    notice = storageNotice(link, options);
+    offer = await storage.offer(basename(file), readBytes(file, storage.LIMIT), options);
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    throw new Refused(said(error));
+  }
+  if (!options.allowStorage && (!process.stdin.isTTY
+      || (await askLine(notice + ` Tillat opplasting av ${offer.name} etter mottakerens ja? Skriv ja: `))?.trim().toLowerCase() !== "ja")) {
+    throw new Refused("Ekstern lagring krever samtykke for denne partneren. Ingenting er sendt.");
+  }
+  if (options.allowStorage) say(notice);
+  return offer;
+}
+
+export async function sendFile(link, addon, path, timeout, log = NO_LOG, options = optionsFor({}, link.key)) {
   const file = realpathSync.native(String(path));
-  const offer = addon.call("offer", file);
+  const large = statSync(file).size > LIMIT;
+  const offer = large ? await largeOffer(link, file, options) : addon.call("offer", file);
   await link.beforeOffer(offer);
   try {
     await link.send(offer);
@@ -615,7 +671,14 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG) {
   }
   log.event("offer_sent", offer);
   say(`Tilbud sendt til ${link.partner}: ${offer.name} (${offer.size} byte), overføring ${offer.id}.`);
-  const decision = await link.wait(["accept", "decline"], timeout, offer);
+  let decision;
+  try {
+    decision = await link.wait(["accept", "decline"], timeout, offer);
+  } catch (error) {
+    if (!large || !(error instanceof TimedOut)) throw error;
+    // An aamio-files from before format 3 passes the offer over without a word on either side.
+    throw new TransferError(`${error.message} Har ${link.partner} en eldre aamio-files, tar den ikke imot filer over 16 KiB.`);
+  }
   if (decision.kind === "decline") {
     log.event("declined_by_peer");
     say("Mottakeren avslo. Ingen filinnhold sendt.");
@@ -626,13 +689,16 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG) {
   log.event("accepted");
   let packet;
   try {
-    packet = addon.call("pack", file, compact(offer));
+    packet = large ? await storage.pack(readBytes(file, storage.LIMIT), offer, approvedStorage(link, options, timeout))
+      : addon.call("pack", file, compact(offer));
   } catch (error) {
     if (!stopped(error)) throw error;
     await link.send(response("cancel", offer));
     if ((await unconfirmed(link, ["cancel"], timeout)).length) warn(`Avbruddet er ikke kvittert av ${link.partner}, som kan stå og vente på filinnholdet.`);
     throw error;
   }
+  // The upload took its time, and the partner answers at the address this message names.
+  if (large) await link.keepInbox();
   await link.send(packet);
   log.event("data_sent");
   let result;
@@ -670,14 +736,16 @@ export function askLine(prompt) {
   });
 }
 
-export async function receiveFile(link, addon, directory, timeout, { confirm = askLine, rules = [], log = NO_LOG } = {}) {
+export async function receiveFile(link, addon, directory, timeout, { confirm = askLine, rules = [], log = NO_LOG, options = optionsFor({}, link.key) } = {}) {
   const folder = realpathSync.native(String(directory));
   if (!statSync(folder).isDirectory()) throw new TransferError("Velg en eksisterende mottaksmappe.");
   await link.startFresh();
   say(`Venter på filtilbud fra ${link.partner} ...`);
-  const offer = addon.call("inspect", compact(await link.wait(["offer"], timeout)));
+  const frame = await link.wait(["offer"], timeout);
+  const large = frame.v === storage.FORMAT;
+  const offer = large ? storage.inspect(frame) : addon.call("inspect", compact(frame));
   log.event("offer_received", offer);
-  const via = await link.describe(offer);
+  const via = large ? "Ekstern lagring: " + offer.provider : await link.describe(offer);
   // The address the offer asked for answers at is the one a send --reply-to back to this partner takes.
   const reply = link.replyAddress();
   say(`Avsender: ${link.partner} (${link.key})\n` + (typeof reply === "string" ? `Svaradresse: ${reply}\n` : "")
@@ -685,13 +753,36 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
     + `SHA-256: ${offer.sha256}\nMål: ${join(folder, offer.name)}`);
   let approved;
   let why;
-  if (rules.length) {
+  const other = large && options.provider !== "off" && options.provider !== offer.provider;
+  let denied = large && (link instanceof CarriedLink || options.provider !== offer.provider
+    || (rules.length ? !options.allowStorage : !process.stdin.isTTY));
+  if (large && !denied) {
+    try {
+      if (options.provider === "folder") {
+        const target = relative(storage.storageBase(options), folder);
+        if (!isAbsolute(target) && target !== ".." && !target.startsWith(".." + sep)) {
+          throw new Refused("Velg en privat mottaksmappe utenfor den delte mappen.");
+        }
+      }
+      say(storageNotice(link, options));
+    } catch (error) {
+      if (!stopped(error)) throw error;
+      warn(error.message);
+      denied = true;
+    }
+  }
+  if (denied) {
+    approved = false;
+    why = other ? `${link.partner} tilbyr fila gjennom ${offer.provider}, og her er ${options.provider} valgt. Velg det samme i begge ender med --big-files-storage`
+      : "ekstern lagring er ikke godkjent for denne partneren, tjenesten eller ruten";
+    say("Avslått: " + why);
+  } else if (rules.length) {
     // The owner's own rules answer in place of the question; an offer none of them fits is declined.
     [approved, why] = acceptRules.decide(rules, offer);
     say((approved ? "Godtatt: " : "Avslått: ") + why);
   } else {
     why = "spørsmålet på terminalen";
-    const line = await confirm("Lagre filen? Skriv ja for å godta: ");
+    const line = await confirm(large ? "Hente fra ekstern lagring og lagre filen? Skriv ja for å godta: " : "Lagre filen? Skriv ja for å godta: ");
     approved = typeof line === "string" && line.trim().toLowerCase() === "ja";
   }
   log.event(approved ? "approved" : "declined", null, { rule: why });
@@ -704,6 +795,8 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
     }
     return false;
   }
+  // The reference comes to the address this answer names, after an upload that may take its time.
+  if (large) await link.keepInbox();
   await link.send(response("accept", offer));
   const packet = await link.wait(["data", "cancel"], await link.phaseSeconds(timeout, offer.size), offer);
   if (packet.kind === "cancel") {
@@ -713,13 +806,18 @@ export async function receiveFile(link, addon, directory, timeout, { confirm = a
   }
   let stored;
   try {
-    const scratch = mkdtempSync(join(tmpdir(), "aamio-files-"));
-    try {
-      const local = join(scratch, "packet.json");
-      writeFileSync(local, compact(packet), "utf8");
-      stored = addon.call("save", compact(offer), local, folder);
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
+    if (large) {
+      const bytes = await storage.unpack(offer, packet, approvedStorage(link, options, timeout));
+      stored = storeBytes(offer, bytes, folder);
+    } else {
+      const scratch = mkdtempSync(join(tmpdir(), "aamio-files-"));
+      try {
+        const local = join(scratch, "packet.json");
+        writeFileSync(local, compact(packet), "utf8");
+        stored = addon.call("save", compact(offer), local, folder);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
     }
   } catch (error) {
     if (!stopped(error)) throw error;
@@ -772,11 +870,15 @@ export async function openChannel(runtime, partner, ttl, handoverTo = null) {
 }
 
 const USAGE = "usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FIL] {send,receive} ...";
-const USAGE_SEND = "usage: aamio-files send [-h] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS] partner file";
-const USAGE_RECEIVE = "usage: aamio-files receive [-h] [--accept-if REGEL] [--open-channel] [--ttl TTL] [--handover-to ADRESSE] partner directory";
+const USAGE_SEND = "usage: aamio-files send [-h] [--big-files-storage VALG] [--allow-storage] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS] partner file";
+const USAGE_RECEIVE = "usage: aamio-files receive [-h] [--big-files-storage VALG] [--allow-storage] [--accept-if REGEL] [--open-channel] [--ttl TTL] [--handover-to ADRESSE] partner directory";
+const STORAGE_HELP = `  --big-files-storage VALG
+                        over 16 KiB til 16 MiB: aisense (standard), custom, webdav, folder eller off
+  --allow-storage       tillat ekstern lagring for denne partneren én gang. Tjenesten ser IP-adressen din.
+                        Mottak krever i tillegg en passende --accept-if-regel eller ja på terminalen.`;
 const HELP = `${USAGE}
 
-Send én liten fil eller godkjenn ett filtilbud fra en bekreftet AAMIO-partner.
+Send én fil eller godkjenn ett filtilbud fra en bekreftet AAMIO-partner.
 
 positional arguments:
   {send,receive}
@@ -789,6 +891,7 @@ options:
   --channel CHANNEL     egen mottakskanal, for eksempel kanalen fra en poke
   --timeout TIMEOUT     sekunder per ventefase (standard 180)
   --log FIL             skriv én JSON-linje per hendelse i overføringen til denne fila; uten valget skrives ingen logg
+${STORAGE_HELP}
 `;
 const HELP_SEND = `${USAGE_SEND}
 
@@ -801,6 +904,7 @@ options:
   --reply-to REPLY_TO   partnerens kjente skriveadresse: fra et bekreftet poke-svar, eller den receive viser som Svaradresse når partneren har sendt et tilbud
   --max-seconds MAX_SECONDS
                         over en lokal transport: stopp før tilbudet når rammene alene ville brukt lenger på mediet (standard 600)
+${STORAGE_HELP}
 `;
 const HELP_RECEIVE = `${USAGE_RECEIVE}
 
@@ -815,6 +919,7 @@ options:
   --ttl TTL             levetiden til kanalen fra --open-channel, 30 til 3600 sekunder (standard 1800)
   --handover-to ADRESSE
                         med --open-channel: send kanalens adresse forseglet og signert til denne skriveadressen
+${STORAGE_HELP}
 `;
 
 /** A wrong command line: said as argparse says it, with exit code 2. */
@@ -843,7 +948,8 @@ function integer(value, name, usage, prog) {
 /** The command line as aamio-python's argparse reads it. */
 export function parse(argv) {
   const args = { home: null, channel: "inbox", timeout: 180, log: null, mode: null, partner: null, file: null, directory: null,
-    replyTo: null, maxSeconds: MAX_SECONDS, acceptIf: [], openChannel: false, ttl: null, handoverTo: null };
+    replyTo: null, maxSeconds: MAX_SECONDS, acceptIf: [], openChannel: false, ttl: null, handoverTo: null,
+    bigFilesStorage: null, allowStorage: false };
   const words = [...argv];
   const value = (name, usage, prog) => {
     const next = words.shift();
@@ -861,6 +967,8 @@ export function parse(argv) {
     else if (name === "--channel") args.channel = take();
     else if (name === "--timeout") args.timeout = integer(take(), "--timeout", USAGE, "aamio-files");
     else if (name === "--log") args.log = take();
+    else if (name === "--big-files-storage") args.bigFilesStorage = take();
+    else if (name === "--allow-storage" && inline === undefined) args.allowStorage = true;
     else throw new Usage(`unrecognized arguments: ${word}`);
   }
   const mode = words.shift();
@@ -879,7 +987,9 @@ export function parse(argv) {
     }
     const [name, inline] = word.includes("=") ? [word.slice(0, word.indexOf("=")), word.slice(word.indexOf("=") + 1)] : [word, undefined];
     const take = () => (inline !== undefined ? inline : value(name, usage, prog));
-    if (mode === "send" && name === "--reply-to") args.replyTo = take();
+    if (name === "--big-files-storage") args.bigFilesStorage = take();
+    else if (name === "--allow-storage" && inline === undefined) args.allowStorage = true;
+    else if (mode === "send" && name === "--reply-to") args.replyTo = take();
     else if (mode === "send" && name === "--max-seconds") args.maxSeconds = integer(take(), "--max-seconds", usage, prog);
     else if (mode === "receive" && name === "--accept-if") args.acceptIf.push(take());
     else if (mode === "receive" && name === "--open-channel" && inline === undefined) args.openChannel = true;
@@ -898,10 +1008,13 @@ export function parse(argv) {
 /** The checks aamio-python makes after argparse, with its words. A Usage when one fails. */
 function check(args) {
   if (args.timeout < 1 || args.timeout > 3600) throw new Usage("--timeout må være mellom 1 og 3600 sekunder");
+  const provider = args.bigFilesStorage ?? process.env.AAMIO_BIG_FILES_STORAGE ?? "aisense";
+  if (provider !== "off" && !storage.PROVIDERS.includes(provider)) throw new Usage("--big-files-storage må være aisense, custom, webdav, folder eller off");
   let rules = [];
   if (args.mode === "receive") {
     try {
-      rules = acceptRules.parseRules(args.acceptIf);
+      const allowLargeRule = provider !== "off" && (args.allowStorage || process.env.AAMIO_STORAGE_PARTNER_KEY);
+      rules = acceptRules.parseRules(args.acceptIf, allowLargeRule ? storage.LIMIT : LIMIT);
     } catch (error) {
       throw new Usage(error.message);
     }
@@ -960,14 +1073,15 @@ export async function run(argv) {
       where = channel.label;
     }
     const log = new TransferLog(args.log, args.mode, link.partner, link.key);
+    const options = optionsFor(args, link.key);
     log.event("start", null, { channel: where });
     let ok;
     try {
       ok = args.mode === "send"
-        ? await sendFile(link, addon, args.file, args.timeout, log)
-        : await receiveFile(link, addon, args.directory, args.timeout, { rules, log });
+        ? await sendFile(link, addon, args.file, args.timeout, log, options)
+        : await receiveFile(link, addon, args.directory, args.timeout, { rules, log, options });
     } catch (error) {
-      log.event("error", null, { error: error?.name ?? "Error", detail: String(error?.message ?? error).slice(0, 300) });
+      log.event("error", null, { error: error?.name ?? "Error", detail: said(error).slice(0, 300) });
       throw error;
     }
     log.event("end", null, { ok: Boolean(ok) });
@@ -999,7 +1113,7 @@ export async function main(argv = process.argv.slice(2)) {
       process.stderr.write(`${error.usage}\n${error.prog}: error: ${error.message}\n`);
       return 2;
     }
-    process.stderr.write(String(error?.message ?? error) + "\n");
+    process.stderr.write(said(error) + "\n");
     if (error instanceof ChannelGone) return 3;
     if (error instanceof Refused) return 2;
     if (error instanceof Unconfirmed) return 4;
