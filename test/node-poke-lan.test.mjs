@@ -122,9 +122,29 @@ async function udpBound(port) {
       }
     });
   }
-  const { stdout } = await runFile("netstat", ["-an", "-p", "udp"], { windowsHide: true, timeout: 30000 });
+  const onWindows = process.platform === "win32";
+  let stdout = null;
+  if (!netstatHangs) {
+    try {
+      ({ stdout } = await runFile("netstat", ["-an", "-p", "udp"], { windowsHide: true, timeout: onWindows ? 3000 : 30000 }));
+    } catch (error) {
+      if (!onWindows) throw error;
+      netstatHangs = true;
+    }
+  }
+  if (stdout === null) {
+    const asked = "[System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveUdpListeners() | ForEach-Object { \"$_ \" }";
+    ({ stdout } = await runFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", asked], { windowsHide: true, timeout: 30000 }));
+  }
   return stdout.split(/\r?\n/).some((line) => line.includes(`127.0.0.1:${port} `) || line.includes(`127.0.0.1.${port} `));
 }
+
+/**
+ * netstat took half a minute to answer on a Windows PC where several suites ran at once (21 December 2026), and by then
+ * the listening it was asked about was over: eleven tests failed with nothing wrong. Past three seconds it is asked no
+ * more, and Windows is asked another way.
+ */
+let netstatHangs = false;
 
 let seesPorts = null;
 

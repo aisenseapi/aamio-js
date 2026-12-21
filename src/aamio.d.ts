@@ -74,6 +74,8 @@ export function presenceDeleteSigningInput(key: string, bodyText: string): strin
 /** One message checked here: the body hashed, the signature verified over the address it was read at. whyNot only when something that should have held did not. */
 export function checkMessage(w: string, message: StoredMessage): { verified: boolean; whyNot?: string; sha256?: string };
 export function verify(key: string, text: string, signature: string): boolean;
+/** The same over bytes, as strictly as libsodium: no key or R of small order, and S below the order. */
+export function strictVerify(pk: Uint8Array, data: Uint8Array, signature: Uint8Array): boolean;
 export function receiptRoot(receipt: Receipt): string;
 export function curvePublic(key: string | Uint8Array): Uint8Array;
 export function isEnvelope(text: string): boolean;

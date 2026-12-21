@@ -4,6 +4,22 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.16 - 2026-12-21
+
+- `verify` is as strict as libsodium, which the service and the Python and PHP clients check with. It took what
+  tweetnacl takes, and that is more: a public key of small order, as the neutral one whose text is AQAAAA..., can be
+  given a signature that fits any text. A message read here, or a poke heard on the local network, could then be called
+  signed by a key that nobody holds and anybody can use. No ordinary key was affected, and nobody could sign as yours.
+  The service refuses such a signature when a message is written, so the message had to come from something in its place.
+  A second signature made from a real one by adding the order of the group is refused as well. Signed cards and messages
+  over a transport were checked this way already. `strictVerify` does the same over bytes.
+- A post on the board that names an address another key has here is shown with `binding_conflicts`: whose the address is,
+  and who claims it. An answer to such a post or poke goes as the post asks, sealed to the key that signed it, and comes
+  with `binding_conflicts` and a `warning` that says whose the address is. The address has always stayed with the key
+  it had; it was only not said. The same as aamio-python's 0.7.23 and aamio-php's 0.4.16.
+- `aamio board find --after` takes any cursor the board gives. They are around 1.8e11 and grow, and it stopped at
+  999999, so a second page of a busy board could not be asked for from the command line.
+
 ## 0.8.15 - 2026-12-18
 
 - A read that waits with more than one channel open, as `aamio read --wait`, waits on every channel at once, so a

@@ -494,7 +494,8 @@ function plan(command, positional, options) {
       return (runtime) => runtime.boardPost(post);
     }
     case "board find": {
-      const filter = { kind: kind(options.kind) ?? null, tags: tagList(options.tags), lang: options.lang ?? null, after: whole(options.after, "--after", 0, 999999) ?? 0, wait: whole(options.wait, "--wait", 0, 25) ?? 0, min_work_bits: whole(options["min-work-bits"], "--min-work-bits", 0, 16) ?? 0, scope: scopeName(options.scope) };
+      // No upper bound on --after: the board numbers its posts by the clock, so its cursors are around 1.8e11 and grow.
+      const filter = { kind: kind(options.kind) ?? null, tags: tagList(options.tags), lang: options.lang ?? null, after: whole(options.after, "--after", 0) ?? 0, wait: whole(options.wait, "--wait", 0, 25) ?? 0, min_work_bits: whole(options["min-work-bits"], "--min-work-bits", 0, 16) ?? 0, scope: scopeName(options.scope) };
       return (runtime) => runtime.boardFind(filter);
     }
     case "board tags":

@@ -793,9 +793,56 @@ export function checkMessage(w, message) {
   return { verified: false, sha256: digest, whyNot: "the signature does not check out for this key, this address and these bytes" + (message.verified ? ", though the service said it did" : "") };
 }
 
+// What libsodium looks at before it verifies, little-endian: the order of the group, which S has to be below, the prime,
+// which a key has to be below, and the encodings of the points of small order, with the sign bit left out.
+const ORDER_LE = unhex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+const PRIME_LE = unhex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+const SMALL_ORDER = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+function below(a, b) {
+  for (let i = 31; i >= 0; i--) if (a[i] !== b[i]) return a[i] < b[i];
+  return false;
+}
+
+function withoutSign(encoded) {
+  const masked = Uint8Array.from(encoded);
+  masked[31] &= 0x7f;
+  return masked;
+}
+
+/**
+ * An Ed25519 signature, checked as strictly as libsodium does it, which the
+ * service and the Python and PHP clients check with: the key canonical and not
+ * of small order, S below the order, R not of small order, then the
+ * verification itself.
+ *
+ * tweetnacl makes the verification alone. A key of small order, as the neutral
+ * one whose text is AQAAAA..., can be given a signature that fits any message,
+ * so what it signed says nothing about who wrote it.
+ */
+export function strictVerify(pk, data, signature) {
+  if (pk.length !== 32 || signature.length !== 64) return false;
+  if (!below(withoutSign(pk), PRIME_LE) || SMALL_ORDER.includes(hex(withoutSign(pk)))) return false;
+  if (!below(signature.slice(32), ORDER_LE) || SMALL_ORDER.includes(hex(withoutSign(signature.slice(0, 32))))) return false;
+  try {
+    return nacl.sign.detached.verify(data, signature, pk);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether this key signed this text, the two as base64url. Strict from 0.8.16, as strictVerify is. */
 export function verify(key, text, signature) {
   try {
-    return nacl.sign.detached.verify(utf8(text), unb64url(signature), unb64url(key));
+    return strictVerify(unb64url(key), utf8(text), unb64url(signature));
   } catch {
     return false;
   }

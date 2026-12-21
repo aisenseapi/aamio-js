@@ -7,12 +7,15 @@
 // node-carry-state.js.
 //
 // tweetnacl verifies an Ed25519 signature without the checks libsodium makes on
-// the key, R and S. They are made here, before its verification, as section A9
-// says: without them, a key of small order in the address book would take R as
-// the neutral point and S as zero as a valid signature on every message.
+// the key, R and S. strictVerify makes them before its verification, as section
+// A9 says: without them, a key of small order in the address book would take R
+// as the neutral point and S as zero as a valid signature on every message. It
+// stood here until 0.8.16, and is in aamio.js now, for every signature.
 
 import nacl from "tweetnacl";
-import { curvePublic, sha256 } from "./aamio.js";
+import { curvePublic, sha256, strictVerify } from "./aamio.js";
+
+export { strictVerify };
 
 const ascii = (text) => Uint8Array.from(text, (character) => character.charCodeAt(0));
 
@@ -52,20 +55,6 @@ export const RECEIPT_BODY = 45;
 export const NONCE_BYTES = 16;
 export const MAX_CONTENT = 65431;
 export const CANDIDATES = 4;
-
-const fromHex = (text) => Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
-const L_LE = fromHex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
-const P_LE = fromHex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
-// Appendix 1: Ed25519 encodings of points of small order, compared with bit 255 cleared.
-const SMALL_ORDER = [
-  "0000000000000000000000000000000000000000000000000000000000000000",
-  "0100000000000000000000000000000000000000000000000000000000000000",
-  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
-  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
-  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-];
 
 /** An envelope, a frame or a write refused, with the code the specification gives for it. */
 export class CarryRefused extends Error {
@@ -110,7 +99,6 @@ const u64 = (value) => {
 };
 const read16 = (bytes, at) => (bytes[at] << 8) | bytes[at + 1];
 const read32 = (bytes, at) => ((bytes[at] << 24) >>> 0) + (bytes[at + 1] << 16) + (bytes[at + 2] << 8) + bytes[at + 3];
-const toHex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
 /** The first 4 bytes of SHA-256 over a key: aamio's hash prefix, as bytes. */
 export function hint(pk) {
@@ -223,31 +211,6 @@ export function reassemble(frames) {
   const envelope = concat(...Array.from({ length: count }, (_, index) => group.get(index)));
   if (!equal(sha256(envelope).slice(0, 4), tag)) throw new CarryRefused("frame_tag_mismatch");
   return envelope;
-}
-
-function below(a, b) {
-  for (let i = 31; i >= 0; i--) if (a[i] !== b[i]) return a[i] < b[i];
-  return false;
-}
-
-function smallOrder(encoded) {
-  const masked = Uint8Array.from(encoded);
-  masked[31] &= 0x7f;
-  return SMALL_ORDER.includes(toHex(masked));
-}
-
-/** A9, step 9: the key canonical and not of small order, S below L, R not of small order, then the verification itself. */
-export function strictVerify(pk, data, signature) {
-  if (pk.length !== 32 || signature.length !== SIGNATURE) return false;
-  const masked = Uint8Array.from(pk);
-  masked[31] &= 0x7f;
-  if (!below(masked, P_LE) || smallOrder(pk)) return false;
-  if (!below(signature.slice(32), L_LE) || smallOrder(signature.slice(0, 32))) return false;
-  try {
-    return nacl.sign.detached.verify(data, signature, pk);
-  } catch {
-    return false;
-  }
 }
 
 function kindAndFlags(kind, flags) {

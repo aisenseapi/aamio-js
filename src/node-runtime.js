@@ -3077,9 +3077,43 @@ export class NodeRuntime {
       page.scope_name = held.name;
     }
     for (const post of page.posts) {
-      if (isObject(post) && typeof post.w === "string" && ADDRESS.test(post.w) && isKey(String(post.key)) && !(post.w in this.state.peers)) this.state.peers[post.w] = post.key;
+      const conflict = isObject(post) ? this.bindPosted(post.w, post.key) : null;
+      if (conflict !== null) post.binding_conflicts = [conflict];
     }
     return page;
+  }
+
+  /**
+   * The address a post on the board names, bound to the key that signed the
+   * post, once. The conflict when another key has it, or null.
+   *
+   * The board checks that a post is signed, and that its key may write to the
+   * address where that inbox has a list of keys. For an inbox open to any key
+   * it cannot, so a post naming somebody else's address says only that its
+   * writer wrote it. The rule is the one for a message: the first is learned,
+   * the same key again changes nothing, and another key leaves the binding as
+   * it is and is said, which it was not here until 0.8.16.
+   */
+  bindPosted(address, key) {
+    if (!isKey(key)) return null;
+    const binding = this.bindingFor("w", address, key);
+    if (binding === null) return null;
+    if (binding.conflict === null) this.state.peers[address] = key;
+    return binding.conflict;
+  }
+
+  /**
+   * Beside an answer that went to an address another key has here.
+   *
+   * It went as the post asked, sealed to the key that signed it. Refusing it
+   * would let anybody stop a real post from being answered, with a post of
+   * their own that names the same address and is read first.
+   */
+  sayConflict(answer, conflict) {
+    if (conflict === null) return;
+    const name = this.nameForKey(conflict.bound_to);
+    answer.binding_conflicts = [conflict];
+    answer.warning = `The address ${conflict.address} belongs to ${name ? `your partner ${name}` : `the key ${conflict.bound_to}`} here, and what you answered is signed by another key. A signature proves who wrote it, not who holds the address it names, so this answer may have reached somebody who cannot open it. Messages to that address go on being sealed to ${name ?? "that key"}.${name ? ` To write to ${name}, send to them by name.` : ""}`;
   }
 
   /** One live post, or null when the board says there is none. Anything else is an error: a board that is down is not a post that is gone. */
@@ -3136,7 +3170,7 @@ export class NodeRuntime {
     const advice = await this.client.planFor(post.w);
     const remaining = Math.max(0, Math.floor(Number(post.expire_at) || 0) - Math.floor(this.now()));
     const channel = await this.ensureBoardInbox(remaining + ANSWER_MARGIN);
-    if (!(post.w in this.state.peers)) this.state.peers[post.w] = post.key;
+    const conflict = this.bindPosted(post.w, post.key);
     const body = { post: post.id, reply_to: channel.w, from: this.keys.hash.slice(0, 8) };
     if (text !== null && text !== undefined) body.text = String(text);
     if (data !== null && data !== undefined) body.data = data;
@@ -3158,6 +3192,7 @@ export class NodeRuntime {
       done.outbox_error = answer.outboxError;
       done.note = "Delivered: aamio stored it. The outbox on this machine could not record that, so it may say sending until the next start, which calls it unknown. Do not answer again.";
     }
+    this.sayConflict(done, conflict);
     if (post.key === this.keys.public) done.warning = "You answered your own post. The answer is sealed to your own key, so it reaches nobody but you.";
     if (answer.traceError) done.trace_error = answer.traceError;
     if (archiveError !== null) done.archive_error = archiveError;
@@ -5054,7 +5089,8 @@ export class NodeRuntime {
         action_key: action, action_kind: "contact_reply", action_fingerprint: contactFingerprint(record, text), request_text_sha256: digest,
         post_id: postId, contact_reply_to: channel.w, contact_reply_expires_at: channel.expire_at, w_seconds_left: remaining,
       });
-      if (!(w in this.state.peers)) this.state.peers[w] = record.key;
+      // A poke is a post, and binds as one.
+      const conflict = this.bindPosted(w, record.key);
       let sent = null;
       let stopped = null;
       try {
@@ -5064,13 +5100,14 @@ export class NodeRuntime {
         // Stopped at the gate before it left: the entry says so, and the answer says why beside its outcome.
         stopped = error.reason ?? error.message;
       }
-      return { entry, body, w, sent, stopped };
+      return { entry, body, w, sent, stopped, conflict };
     });
     if (made.answer) return made.answer;
-    const { entry, body, w, sent, stopped } = made;
+    const { entry, body, w, sent, stopped, conflict } = made;
     const archiveError = await this.archiveSafely("board", { kind: "answered", at: this.now(), post: postId, w, status: sent?.status ?? 0, message_id: entry.id, outcome: entry.status, body, contact: action }, `the answer ${entry.id}`);
     const answer = this.contactOutcome(entry, false);
     if (stopped !== null) answer.stopped = stopped;
+    this.sayConflict(answer, conflict);
     // From the moment the answer has left, the two are in contact. A home that holds eight says so beside the outcome,
     // and the answer stands as it went.
     const [, full] = await this.contactAnswered(entry);
