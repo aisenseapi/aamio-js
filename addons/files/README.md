@@ -15,10 +15,10 @@ edition and a receiver of the other make one transfer, over HTTPS and over a
 local transport. Format 1 carries files up to 16 KiB. Format 1 without a file
 system, for a page in a browser, is `aamio-files/core` (below).
 
-This is 0.5.0-alpha.6, a pre-release. It has format 3: files up to 16 MiB
-through encrypted storage both partners approve, in the terminal program and in
-`aamio-files/storage` for a page. The partner needs a pre-release too:
-0.5.0-alpha.5 or later here, 0.5.0a5 or later in Python or PHP. Format 2, which resumes a
+From 0.5.0 it also has format 3: files up to 16 MiB through encrypted storage
+both partners approve, in the terminal program and in `aamio-files/storage` for
+a page. For those the partner needs 0.5.0-alpha.5 or later here, or 0.5.0a5 or
+later in Python or PHP. Format 2, which resumes a
 transfer over a local transport, is in the Python edition only.
 
 ## Install
@@ -28,11 +28,9 @@ has its identity, and then enabled by name:
 
 ```bash
 aamio init
-npm install --prefix "$HOME/.aamio/addon-packages/npm" --ignore-scripts aamio-files@next
+npm install --prefix "$HOME/.aamio/addon-packages/npm" --ignore-scripts aamio-files
 aamio addon enable files
 ```
-
-`aamio-files` without `@next` installs the stable 0.4.6, for files up to 16 KiB.
 
 The folder is `addon-packages/npm` under the aamio home: `~/.aamio`, or what
 `AAMIO_HOME` or `--home` names. Use the same home to enable it, to send and to
