@@ -71,7 +71,7 @@ else: the message is handed over and the send is delivered, with
 `archive_failed` in `attention` or `archive_error` on the answer.
 
 To connect an MCP client, set its command to `npx` and its arguments to
-`["-y", "aamio@0.8.17", "--home", "/absolute/path/to/home", "serve"]`, or from a
+`["-y", "aamio@0.8.18", "--home", "/absolute/path/to/home", "serve"]`, or from a
 checkout the command `node` and the arguments
 `["/absolute/path/to/aamio-js/bin/aamio.js", "--home", "/absolute/path/to/home", "serve"]`.
 The server speaks JSON-RPC over stdio and creates a new identity on first
@@ -574,9 +574,9 @@ service it is `public_service_only`, said before the home is looked at.
 never from an argument, which a shell keeps in its history. It refuses a
 terminal, opens no home and asks nothing of the network. The value has to be
 exactly a poke link or exactly a public key, with at most one line end after
-it and one byte order mark before it, which Windows PowerShell 5.1 may send. The
-key has to be the one way to write 32 bytes, and one that somebody can
-hold, and a link's prefix has to fit its key. Then the answer is the link and
+it. Byte order marks before it, which nobody sees and Windows PowerShell 5.1 may
+send, are dropped. The key has to be the one way to write 32 bytes, and one that
+somebody can hold, and a link's prefix has to fit its key. Then the answer is the link and
 the key. Otherwise the refusal says which it was, as `contact_too_long`,
 `contact_unknown`, `contact_empty`, `contact_key_invalid`,
 `contact_key_nobody_holds` or `contact_prefix_mismatch`, and repeats nothing of

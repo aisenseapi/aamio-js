@@ -39,7 +39,7 @@ export const SMALL_ORDER = Object.freeze([
 ]);
 
 // Fatal, so that bytes that are not UTF-8 are refused rather than mended. And with a byte order mark kept as the
-// character it is, so that inspectContact takes one away where the contract says, as every other client does.
+// character it is, so that inspectContact takes them away where the contract says, as every other client does.
 const UTF8 = { fatal: true, ignoreBOM: true };
 
 /** What contact show or contact inspect will not answer, with the code it is said by. */
@@ -80,7 +80,7 @@ function nobodyHolds(raw) {
 
 /**
  * What contact inspect answers for these bytes, or the refusal, in the contract's order: the length, then UTF-8, then
- * one byte order mark at the start and one line end at the end taken off and nothing left, then exactly a link or
+ * the byte order marks at the start and one line end at the end taken off and nothing left, then exactly a link or
  * exactly a key; of the key its spelling, then whether anybody can hold it; and of a link, last, its prefix. A refusal
  * repeats nothing of what it was given.
  */
@@ -95,9 +95,9 @@ export function inspectContact(bytes) {
   } catch {
     throw refused("contact_unknown", "The contact is not UTF-8 text, so it is neither a poke link nor a public key.");
   }
-  // One byte order mark, which nobody sees: Windows PowerShell 5.1 sends one before what it pipes when its window is set
-  // to UTF-8, and a file saved as UTF-8 with a mark begins with one.
-  if (text.startsWith("\ufeff")) text = text.slice(1);
+  // The byte order marks at the start, which nobody sees: Windows PowerShell 5.1 sends one before what it pipes when its
+  // window is set to UTF-8 and one more when $OutputEncoding is, and a file saved as UTF-8 with a mark begins with one.
+  text = text.replace(/^\ufeff+/, "");
   // One line end, as printf, echo, a file or a pipe from PowerShell leaves it, and no more than one.
   if (text.endsWith("\r\n")) text = text.slice(0, -2);
   else if (text.endsWith("\n")) text = text.slice(0, -1);

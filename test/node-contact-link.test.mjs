@@ -262,7 +262,7 @@ test("aamio_contact_inspect counts the bytes of the string, says the contract's 
     [{ contact: "A".repeat(4097) }, "contact_too_long", "too long for the schema, and said as the contract says it"],
     [{ contact: "" }, "contact_empty", "too short for the schema, and said as the contract says it"],
     [{ contact: `${text.slice(0, 30)}\u0000${text.slice(30)}` }, "contact_unknown", "a NUL a string can carry here"],
-    [{ contact: `\ufeff\ufeff${text}` }, "contact_unknown", "one byte order mark is dropped, and a second is something before the link"],
+    [{ contact: `${text}\ufeff` }, "contact_unknown", "a byte order mark is dropped before the link and nowhere else"],
     [{ contact: "\ud800" }, "invalid_arguments", "half a surrogate pair is refused before any tool runs, as every argument is"],
     [{}, "invalid_arguments", "no contact"],
     [{ contact: 43 }, "invalid_arguments", "a contact that is no string"],
@@ -305,15 +305,18 @@ test("the table of keys nobody holds is the one strictVerify checks against, and
   }
 });
 
-test("one byte order mark in front of a link is dropped, as Windows PowerShell 5.1 sends it, and two are not", async (t) => {
+test("the byte order marks in front of a link are dropped, one or two of them, as Windows PowerShell 5.1 sends them", async (t) => {
   const root = folder(t);
   const mark = Buffer.from([0xef, 0xbb, 0xbf]);
   const plain = inspectContact(LINK);
-  const marked = Buffer.concat([mark, LINK, Buffer.from("\r\n")]);
-  assert.deepEqual(inspectContact(marked), plain);
-  assert.throws(() => inspectContact(Buffer.concat([mark, mark, LINK])), { code: "contact_unknown" });
-  const said = await run(root, ["--home", join(root, "home"), "contact", "inspect"], { input: marked });
-  assert.deepEqual([said.status, answer(said, "marked")], [0, plain]);
+  // One when its window is UTF-8, and two when $OutputEncoding is as well.
+  for (const marks of [1, 2]) {
+    const marked = Buffer.concat([...Array(marks).fill(mark), LINK, Buffer.from("\r\n")]);
+    assert.deepEqual(inspectContact(marked), plain);
+    const said = await run(root, ["--home", join(root, "home"), "contact", "inspect"], { input: marked });
+    assert.deepEqual([said.status, answer(said, `${marks} marks`)], [0, plain]);
+  }
+  assert.throws(() => inspectContact(Buffer.concat([mark, Buffer.from(" "), mark, LINK])), { code: "contact_unknown" });
 });
 
 test("contact inspect reads at most 4097 bytes: it says too long without waiting for the rest", async (t) => {
