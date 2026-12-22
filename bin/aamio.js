@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { GateStop } from "../src/aamio.js";
-import { initIdentity, ownerHome, readIdentity } from "../src/node-identity.js";
+import { isatty } from "node:tty";
+import { DEFAULT_BASE, DEFAULT_BOARD, GateStop } from "../src/aamio.js";
+import { CONTACT_LIMIT, ContactRefusal, checkPublicService, contactCard, inspectContact } from "../src/node-contact-link.js";
+import { initIdentity, ownerHome, readIdentity, readKeys } from "../src/node-identity.js";
 import { RUNTIME_TOOL_NAMES, serveMcp } from "../src/node-mcp.js";
 import { AddonError, describe, disable, enable, enabledButMissing, installWords, loaded } from "../src/node-addons.js";
 import { parseCommand, probe, runCommand, usageOf } from "../src/node-addon-process.js";
@@ -115,6 +118,12 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
                                digits, and each owner gets the other side's by a way of their own: --code is
                                those digits, and your yes when they are this side's too, with --name, what
                                the partner is called here. --no is your no. A contact has one pairing
+  contact show                 This home's contact link, https://poke.aamio.at/PREFIX#key=KEY, made here from its
+                               key: anyone who has it can ask you to get in touch with a poke. It reads the key file
+                               and nothing else, asks nothing of the network, and is for the public service alone
+  contact inspect              Check a contact link or a public key someone gave you, read from standard input, as
+                               in printf '%s' LINK | aamio contact inspect: whether it is well formed and its key
+                               matches its prefix. It says nothing of who holds the key, and opens no home
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -216,8 +225,11 @@ const SPEC = {
   "poke hear": { positional: [], options: ["--bind", "--broadcast", "--port", "--seconds"], switches: ["--monitor"] },
   "poke answer": { positional: ["id"], options: ["--text"] },
   "poke pair": { positional: ["id"], options: ["--code", "--name"], switches: ["--no"] },
+  // inspect takes the contact on standard input and never as an argument, which a shell keeps in its history.
+  "contact show": { positional: [] },
+  "contact inspect": { positional: [] },
 };
-const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke"];
+const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke", "contact"];
 // Commands one word deeper, as aamio-python and aamio-php have them: transport profile add and transport profile remove.
 const SUBGROUPS = ["transport profile"];
 
@@ -297,6 +309,8 @@ function parse(argv) {
     const named = spec.positional.map((p, i) => (i < fewest ? p.toUpperCase() : `[${p.toUpperCase()}]`)).join(" ");
     throw new Error(`${command} takes ${spec.positional.length ? named : "no arguments"}. Run aamio --help for usage.`);
   }
+  // contact inspect reads standard input and nothing else, so no home is chosen for it, not even by its name.
+  if (command === "contact inspect") return { command, host, positional, options, archive };
   const selected = home ?? (process.env.AAMIO_HOME || join(homedir(), ".aamio"));
   // Keep a POSIX parent step intact until the reader asks the filesystem.
   return { command, home: command === "status" && process.platform !== "win32" ? selected : resolve(ownerHome(selected)), host, positional, options, archive };
@@ -803,6 +817,74 @@ async function askCommand(options) {
   return reply.kind === "answer" ? 0 : 3;
 }
 
+/** A contact command's answer, or its refusal as error and error_code with exit 1, as every other refusal here is said. */
+async function contactAnswer(act) {
+  try {
+    process.stdout.write(JSON.stringify(await act()) + "\n");
+    return 0;
+  } catch (error) {
+    if (!(error instanceof ContactRefusal)) throw error;
+    process.stdout.write(JSON.stringify({ error: error.message, error_code: error.code }) + "\n");
+    return 1;
+  }
+}
+
+/**
+ * aamio contact show: this home's contact link, from its key file and nothing else. No folder, key, lock or file is
+ * made and no runtime is opened, so it answers beside the process that holds the home, and nothing goes to the
+ * network. The service comes first, before the home is looked at: the link is for the public service whatever the
+ * home holds. It is the service and the board as the runtime takes them, with an empty one as none.
+ */
+function contactShow(home, host) {
+  return contactAnswer(async () => {
+    checkPublicService(host || process.env.AAMIO_HOST || DEFAULT_BASE, process.env.AAMIO_BOARD || DEFAULT_BOARD);
+    return contactCard(await homeKey(home));
+  });
+}
+
+/** The public key of a home, from its key file as the runtime reads it. No home, or one with no key yet, has no identity. */
+async function homeKey(home) {
+  const none = () => new ContactRefusal("identity_required", `There is no key in ${home}, so this home has no contact link yet. aamio init with the same home makes the key, `
+    + "and the link lasts as long as the key does.");
+  try {
+    await lstat(join(home, "key"));
+  } catch (error) {
+    // No home, a folder with no key in it, or a file where the home would be. Anything else is the reader's to say.
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") throw none();
+  }
+  try {
+    return (await readKeys(home)).public;
+  } catch (error) {
+    if (error.code === "home_not_initialized") throw none();
+    throw new ContactRefusal("key_unreadable", `The key file in ${home} could not be read as one seed of 64 lowercase hexadecimal characters, so there is no contact link to show.`);
+  }
+}
+
+/**
+ * aamio contact inspect: one contact link or public key from standard input, checked here. It opens no home, makes no
+ * file and asks nothing of the network. A terminal is refused before anything is read: there the command would wait
+ * for an end of input that nobody knows to type.
+ */
+function contactInspect() {
+  if (isatty(0)) {
+    process.stderr.write("contact inspect reads the contact from standard input, through a pipe or a file, as in printf '%s' LINK | aamio contact inspect.\n");
+    return 2;
+  }
+  return contactAnswer(async () => inspectContact(await standardInput(CONTACT_LIMIT + 1)));
+}
+
+/** Standard input to its end, or its first most bytes as soon as that many have come: what is longer is never waited for or held. */
+async function standardInput(most) {
+  const parts = [];
+  let length = 0;
+  for await (const part of process.stdin) {
+    parts.push(part);
+    length += part.length;
+    if (length >= most) break;
+  }
+  return Buffer.concat(parts).subarray(0, most);
+}
+
 async function main() {
   let options;
   try {
@@ -818,6 +900,9 @@ async function main() {
   else if (command === "addon") return addon(home, options.words, archive, host);
   // Before any home: the question is asked as a key made for it, so no home is opened, locked or changed.
   else if (command === "ask") return askCommand(options);
+  // And these: show reads the home's key file and nothing else, and inspect reads standard input alone.
+  else if (command === "contact show") return contactShow(home, host);
+  else if (command === "contact inspect") return contactInspect();
   else if (command === "status") process.stdout.write(encodeStatus(await readStatus(home)) + "\n");
   else if (command === "serve") {
     // The add-ons enabled in this home, read before the home is taken: one

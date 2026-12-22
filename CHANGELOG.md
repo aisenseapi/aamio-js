@@ -4,6 +4,23 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.17 - 2026-12-22
+
+- `aamio contact show` prints this home's contact link, `https://poke.aamio.at/PREFIX#key=KEY`, which lasts as long as
+  its key: whoever opens it on poke.aamio.at can send a poke, and `aamio ask` takes the same link. It reads the home's
+  key file and nothing else, makes no folder, key or lock and asks nothing of the network, so it answers beside the
+  server that holds the home. A service other than the public one, by `--host`, `AAMIO_HOST` or `AAMIO_BOARD`, is
+  `public_service_only`, said first; a home with no key is `identity_required`, and a key file that is not one seed
+  `key_unreadable`.
+- `aamio contact inspect` checks a contact link or a public key someone gave you, read from standard input, at most 4096
+  bytes, and never from an argument or a terminal: whether it is exactly a link or a key, one line end after it and one
+  byte order mark before it let be, as Windows PowerShell 5.1 sends them, whether the key is the one way
+  to write 32 bytes and one that somebody can hold, and whether a link's prefix fits its key. It opens no home and no
+  network, and a refusal repeats nothing of what was read. Well formed says nothing about who holds the key.
+- Over MCP the two are `aamio_contact_show`, from the runtime's own key, and `aamio_contact_inspect`, which takes the
+  value as `contact`, so the server has thirty-one tools of its own. The rules are the other clients', tested against
+  the same vectors.
+
 ## 0.8.16 - 2026-12-21
 
 - `verify` is as strict as libsodium, which the service and the Python and PHP clients check with. It took what

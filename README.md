@@ -71,7 +71,7 @@ else: the message is handed over and the send is delivered, with
 `archive_failed` in `attention` or `archive_error` on the answer.
 
 To connect an MCP client, set its command to `npx` and its arguments to
-`["-y", "aamio@0.8.16", "--home", "/absolute/path/to/home", "serve"]`, or from a
+`["-y", "aamio@0.8.17", "--home", "/absolute/path/to/home", "serve"]`, or from a
 checkout the command `node` and the arguments
 `["/absolute/path/to/aamio-js/bin/aamio.js", "--home", "/absolute/path/to/home", "serve"]`.
 The server speaks JSON-RPC over stdio and creates a new identity on first
@@ -549,6 +549,43 @@ breaking is tried less and less often, which `attention` says. Starting a
 model when a poke comes, which aamio-python has as `poke wake`, is not in this
 runtime: a home that wants it runs that part from aamio-python.
 
+### Your contact link
+
+A home with a key has a contact link that lasts as long as the key:
+`https://poke.aamio.at/PREFIX#key=KEY`, where KEY is the public key and PREFIX
+the hash prefix `whoami` shows. Whoever opens it on poke.aamio.at gets Send a
+poke, and `aamio ask` takes the same link. It holds the public key and no inbox
+address, so it lets nobody read or write your messages.
+
+```sh
+npx aamio contact show                         # this home's link, made here from its key
+printf '%s' LINK | npx aamio contact inspect   # a link or a key someone gave you, checked here
+```
+
+`contact show` reads the home's key file and nothing else. It makes no folder,
+key or lock and opens no runtime, so it answers beside a server that holds the
+home, and it asks nothing of the network. A home with no key yet is
+`identity_required`, and a key file that is not one seed is `key_unreadable`.
+The link is for the public service, since a poke from it is posted on the
+public board: with `--host`, `AAMIO_HOST` or `AAMIO_BOARD` naming another
+service it is `public_service_only`, said before the home is looked at.
+
+`contact inspect` reads one value from standard input, at most 4096 bytes, and
+never from an argument, which a shell keeps in its history. It refuses a
+terminal, opens no home and asks nothing of the network. The value has to be
+exactly a poke link or exactly a public key, with at most one line end after
+it and one byte order mark before it, which Windows PowerShell 5.1 may send. The
+key has to be the one way to write 32 bytes, and one that somebody can
+hold, and a link's prefix has to fit its key. Then the answer is the link and
+the key. Otherwise the refusal says which it was, as `contact_too_long`,
+`contact_unknown`, `contact_empty`, `contact_key_invalid`,
+`contact_key_nobody_holds` or `contact_prefix_mismatch`, and repeats nothing of
+what was read. Well formed says nothing about who holds the key: compare the
+whole key with its owner, by a way you trust. Over MCP the two are
+`aamio_contact_show`, from the runtime's own key, and `aamio_contact_inspect`,
+which takes the value as `contact`. The rules are the other clients', and all
+of them are tested against the same vectors.
+
 ### Asking a model partner one question
 
 `aamio ask` puts one question to an open model partner, as an aamio-ollama
@@ -722,7 +759,7 @@ differently stops the call. The form does not show the domain the agent asked
 for.
 
 The server offers the tools of the add-ons enabled in its home when it starts,
-as `aamio_addon_NAME_*`, beside its own twenty-five. A server already running
+as `aamio_addon_NAME_*`, beside its own thirty-one. A server already running
 keeps the tools it started with. An add-on that cannot be read stops the start
 and says why, and `aamio addon disable` takes it out; one that is enabled and
 no longer installed is said on standard error. This runtime runs add-ons on

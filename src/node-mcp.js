@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { GateStop, isKey } from "./aamio.js";
+import { GateStop, isKey, utf8 } from "./aamio.js";
+import { ContactRefusal, checkPublicService, contactCard, inspectContact } from "./node-contact-link.js";
 import { readIdentity } from "./node-identity.js";
 import { OUTBOX_NOTES, SEND_STOPS, checkGate, outboxOutcome, stopFields, unfitJson, unfitText } from "./node-runtime.js";
 import { toolsOf } from "./node-addons.js";
@@ -153,6 +154,19 @@ const RUNTIME_TOOLS = [
       name: { type: "string", minLength: 1, maxLength: 32, description: "what the partner is to be called here, as the user knows them: letters, digits, dots, dashes and underscores, as bob or arctic-freight. Left out, it is the name they have in the address book already, or the one their card gave" },
     }, ["id"]),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  // The contact link and a check of one, as aamio contact show and aamio contact inspect answer them. The descriptions
+  // are the contract's, word for word, as every client gives them.
+  {
+    name: "aamio_contact_show",
+    description: "This home's contact link, https://poke.aamio.at/PREFIX#key=KEY, made here from its key. Anyone who has it can ask you to get in touch with a poke. Reads nothing but the key and asks nothing of the network; refuses with public_service_only when this runtime uses another service.",
+    inputSchema: schema(), annotations: READ_ONLY,
+  },
+  {
+    name: "aamio_contact_inspect",
+    description: "Check a contact link or a public key someone gave you, here and without the network: whether it is well formed and its key matches its prefix. It does not say who holds the key, opens no inbox, sends nothing and trusts nothing.",
+    inputSchema: schema({ contact: { type: "string", minLength: 1, maxLength: 4096 } }, ["contact"]),
+    annotations: READ_ONLY,
   },
   {
     name: "aamio_receipt",
@@ -794,6 +808,17 @@ function unfit(tool, wrong, args) {
   if (tool.name === "aamio_open_channel" && (wrong.path === "gate" || wrong.path.startsWith("gate."))) {
     return { error: wrong.message, error_code: "invalid_gate", fix: GATE_FIX, given: args.gate };
   }
+  // A contact that is a string the schema finds too short or too long is said as the command line says the same bytes,
+  // contact_empty or contact_too_long, so the two answer alike. One of another type, or beside another argument, is a
+  // call that does not fit.
+  if (tool.name === "aamio_contact_inspect" && wrong.path === "contact" && typeof args.contact === "string" && Object.keys(args).length === 1) {
+    try {
+      inspectContact(utf8(args.contact));
+    } catch (refusal) {
+      if (!(refusal instanceof ContactRefusal)) throw refusal;
+      return { error: refusal.message, error_code: refusal.code };
+    }
+  }
   return { error: wrong.message, error_code: "invalid_arguments", fix: ARGUMENTS_FIX };
 }
 
@@ -918,6 +943,13 @@ async function callRuntimeTool(id, params, session, version, reply, complete) {
         // The answer is the outcome, whatever it is: a send left open is said in it, with the id to settle it by.
         case "aamio_poke_answer": return runtime.pokeAnswer(args.id, args.text);
         case "aamio_poke_send": return runtime.pokeSend({ to: args.to ?? null, scope: args.scope ?? null, door: args.door ?? null, title: args.title ?? null, text: args.text ?? null, lang: args.lang ?? null, card: args.card ?? null, proof: args.proof ?? null, ...(args.ttl ? { ttl: args.ttl } : {}) });
+        // The runtime's own key and the service and board it uses: the key file is not read again, and nothing goes out.
+        case "aamio_contact_show": {
+          checkPublicService(runtime.host, runtime.client.board.base);
+          return contactCard(runtime.keys.public);
+        }
+        // The string's UTF-8 bytes, under the rules the command line applies to standard input, their length among them.
+        case "aamio_contact_inspect": return inspectContact(utf8(args.contact));
         case "aamio_receipt": return runtime.receipt(args.channel ?? "inbox", { anchor: args.anchor === true });
         case "aamio_open_channel": {
           // A wrong gate is worth a refusal rather than a channel that is
