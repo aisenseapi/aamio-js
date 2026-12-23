@@ -46,7 +46,7 @@ export class TransferLog {
       }
     } catch (error) {
       if (!this.written) throw error;
-      process.stderr.write(`Linjen ${event} kom ikke i loggen ${this.path} (${error.message}). Overføringen fortsetter.\n`);
+      process.stderr.write(`The line ${event} did not reach the log ${this.path} (${error.message}). The transfer continues.\n`);
       return null;
     }
     this.written += 1;

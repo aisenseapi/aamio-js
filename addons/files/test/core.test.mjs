@@ -38,7 +38,7 @@ async function outcomeAsync(call) {
 
 test("the vectors are the Python edition's and cover every part of the format", () => {
   assert.equal(vectors.format, 1);
-  assert.match(vectors.edition, /^aamio-files 0\.4\.\d+ \(Python\)$/);
+  assert.match(vectors.edition, /^aamio-files \d+\.\d+\.\d+ \(Python\)$/);
   assert.equal(vectors.limit, core.LIMIT);
   for (const part of ["names", "offers", "offers_from_bytes", "controls", "frames", "packets"]) assert.ok(vectors[part].length > 0, part);
   assert.equal(vectors.rules.texts.length, 26);

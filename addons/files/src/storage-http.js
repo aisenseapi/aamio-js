@@ -23,23 +23,23 @@ export function validObject(provider, object) {
 export function storageBase({ provider = "aisense", url, folder, authorization } = {}) {
   if (provider === "aisense") return AISENSE;
   if (provider === "folder") {
-    if (!folder) throw new Error("Delt mappe krever en lokal klient.");
+    if (!folder) throw new Error("A shared folder needs a local client.");
     return folder.base;
   }
-  if (!PROVIDERS.includes(provider)) throw new Error("Ekstern lagring er avslått eller ukjent.");
+  if (!PROVIDERS.includes(provider)) throw new Error("External storage is off or unknown.");
   if (authorization && (typeof authorization !== "string" || !/^[ -~]+$/.test(authorization))) {
-    throw new Error("Ugyldig AAMIO_STORAGE_AUTHORIZATION.");
+    throw new Error("AAMIO_STORAGE_AUTHORIZATION is not valid.");
   }
   const match = typeof url === "string" && /^(https?):\/\/([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?((?:\/[a-zA-Z0-9._~-]+)*)\/?$/.exec(url);
   if (!match || (match[1] === "http" && match[2] !== "127.0.0.1")
       || match[4].split("/").some((part) => part === "." || part === "..")
       || (match[3] && (+match[3] < 1 || +match[3] > 65535))) {
-    throw new Error("Velg en gyldig HTTPS-adresse for ekstern lagring uten passord eller spørring.");
+    throw new Error("Choose an HTTPS address for external storage, without credentials, a query or a fragment.");
   }
   try {
     return new URL(url).href.replace(/\/$/, "");
   } catch {
-    throw new Error("Ugyldig adresse for ekstern lagring.");
+    throw new Error("The address for external storage is not valid.");
   }
 }
 
@@ -52,7 +52,7 @@ async function readBounded(response, limit) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return bytes.subarray(0, length);
-      if (value.byteLength > limit - length) throw new Error("For stort svar.");
+      if (value.byteLength > limit - length) throw new Error("The answer is too large.");
       bytes.set(value, length);
       length += value.byteLength;
     }
@@ -78,17 +78,17 @@ async function request(options, method, path, limit, body, contentType = "applic
     if (response.redirected || !(method === "GET" ? response.status === 200 : [200, 201, 204].includes(response.status))) {
       if (!response.redirected) status = response.status;
       await response.body?.cancel();
-      throw new Error("Uventet svar.");
+      throw new Error("Unexpected answer.");
     }
     return await readBounded(response, limit);
   } catch {
     // Fetch errors can include credentials or object locators. Only the operation, the time and the HTTP status are public.
-    if (status) throw new Error(`Lagringstjenesten svarte med HTTP ${status}.`);
+    if (status) throw new Error(`The storage service answered with HTTP ${status}.`);
     if (signal.aborted) {
-      throw new Error(`Overføringen til eller fra lagringstjenesten ble ikke ferdig på ${seconds} s.`
-        + (seconds < SECONDS ? " Hev --timeout i begge ender." : ""));
+      throw new Error(`The transfer to or from the storage service did not finish in ${seconds} s.`
+        + (seconds < SECONDS ? " Raise --timeout at both ends." : ""));
     }
-    throw new Error(method === "GET" ? "Kunne ikke hente kryptert fil." : "Kunne ikke laste opp kryptert fil.");
+    throw new Error(method === "GET" ? "Could not fetch the encrypted file." : "Could not upload the encrypted file.");
   }
 }
 
@@ -119,13 +119,13 @@ export async function upload(blob, hash, options) {
   } catch {
     // Never reproduce an untrusted response.
   }
-  throw new Error("Lagringstjenesten bekreftet ikke størrelse, SHA-256 og gyldig lagrings-ID.");
+  throw new Error("The storage service did not confirm the upload.");
 }
 
 export async function download({ object, blob_sha256 }, length, options) {
   const provider = options.provider ?? "aisense";
   if (!validObject(provider, object) || typeof blob_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(blob_sha256)) {
-    throw new Error("Ugyldig filreferanse.");
+    throw new Error("The file reference is not valid.");
   }
   if (provider === "folder") return options.folder.get(object, length, blob_sha256, options.seconds ?? SECONDS);
   const path = "/" + object + (usesApi(provider) ? "/sha256/" + blob_sha256 : "");

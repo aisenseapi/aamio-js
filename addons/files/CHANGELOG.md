@@ -5,6 +5,23 @@ the version of the add-on it is an edition of, aamio-python's aamio-files,
 whose changelog says what each version changed. Dates are the day the version
 was committed. Every entry says what changed for somebody using it.
 
+## 0.5.1 - 2026-12-23
+
+The same number as the Python and PHP editions' 0.5.1.
+
+- The program speaks English. Its questions, messages and help were Norwegian up to 0.5.0. The exit codes, the events in
+  `--log` and what goes on the wire are the same, so a script that reads those needs no change. One that waits for words
+  on the terminal does, and so does one that reads the words in the log's `rule` and `detail`.
+- The questions end with `[y/N]`. Type `y`, `yes` or `ja` and press Enter to accept. An empty line, any other reply or
+  EOF declines. The prompts distinguish saving a file, downloading it from storage, allowing a later upload and sending
+  a receipt for a verified copy. Storage permissions are unchanged.
+- An answer needs its Enter. 0.5.0 also took a `ja` from input that ended right after the word, as `printf ja` gives
+  through a pipe. That is a no now, and `echo ja` is still a yes to an ordinary offer.
+- In a page, the reasons `decide` and `parseRules` give and the errors of `aamio-files/storage` are in English too, and
+  the vectors hold those reasons. A page that keeps its own copy of the core takes the copy and the vectors from the
+  same version.
+- Files go to and come from 0.5.0 and 0.4.6 as before.
+
 ## 0.5.0 - 2026-12-21
 
 The first stable release since 0.4.6, the same number as the Python and PHP editions' 0.5.0.

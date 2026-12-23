@@ -26,7 +26,7 @@ function install(home) {
   const dir = join(root, "node_modules", "aamio-files");
   mkdirSync(dir, { recursive: true });
   for (const name of ["package.json", "aamio-addon.json", "process.js", "src"]) cpSync(join(ADDON, name), join(dir, name), { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.5.0" } }));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.5.1" } }));
 }
 
 /** The lan transport from aamio-js in the home as well, as npm install --prefix leaves it. */
@@ -123,7 +123,7 @@ async function world(t) {
   return { root, home, files };
 }
 
-/** card sends a file of 16 KiB to pc, which takes it by a rule, or answers the question with consent. */
+/** null selects --accept-if. Otherwise consent is exactly what the receiver types, including Enter if present. */
 async function transfer(t, senderKind, receiverKind, { consent = null } = {}) {
   const { root, home, files } = await world(t);
   const card = await home("card", senderKind);
@@ -137,14 +137,11 @@ async function transfer(t, senderKind, receiverKind, { consent = null } = {}) {
   const rule = consent === null ? ["--accept-if", "name=måling.bin,max-bytes=16384"] : [];
   const receive = files(pc, "receive", "card", folder, ...rule);
   const received = finished(receive);
-  await lineWith(receive, "Venter");
+  await lineWith(receive, "Waiting for a file offer from");
   const send = files(card, "send", "pc", source);
   const sent = finished(send);
-  if (consent !== null) {
-    await lineWith(receive, "Lagre filen?");
-    receive.stdin.write(consent + "\n");
-  }
-  receive.stdin.end();
+  if (consent !== null) await lineWith(receive, "Accept and save this file? [y/N]");
+  receive.stdin.end(consent ?? "");
   const [from, to] = await Promise.all([sent, received]);
   return { from, to, source, folder };
 }
@@ -153,28 +150,37 @@ test("a file of 16 KiB goes from Node to Node, taken by the owner's rule, checke
   const { from, to, source, folder } = await transfer(t, "node", "node");
   assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
   assert.equal(to.status, 0, to.stdout + to.stderr);
-  assert.match(from.stdout, /Tilbud sendt til pc: måling\.bin \(16384 byte\)/);
-  assert.match(from.stdout, /Mottatt av pc: måling\.bin {2}SHA-256 [0-9a-f]{64}/);
-  assert.match(to.stdout, /Godtatt: regel 1 passet/);
-  assert.match(to.stdout, /Lagret og kontrollert:/);
+  assert.match(from.stdout, /Offer sent to pc: måling\.bin \(16384 bytes\), transfer [0-9a-f]{32}\./);
+  assert.match(from.stdout, /Received by pc: måling\.bin {2}SHA-256 [0-9a-f]{64}/);
+  assert.match(to.stdout, /Accepted: rule 1 fits/);
+  assert.match(to.stdout, /Saved and checked:/);
   assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
 });
 
 test("a no on the terminal declines, both ends say so with code 2, and nothing is saved", async (t) => {
-  const { from, to, folder } = await transfer(t, "node", "node", { consent: "nei" });
+  const { from, to, folder } = await transfer(t, "node", "node", { consent: "nei\n" });
   assert.equal(from.status, 2, from.stdout + from.stderr);
   assert.equal(to.status, 2, to.stdout + to.stderr);
-  assert.match(from.stdout, /Mottakeren avslo\. Ingen filinnhold sendt\./);
-  assert.match(to.stdout, /Avslått\./);
+  assert.match(from.stdout, /The receiver declined\. No file content was sent\./);
+  assert.match(to.stdout, /Declined\./);
   assert.deepEqual(readdirSync(folder), []);
 });
 
 test("a yes on the terminal takes the file", async (t) => {
-  const { from, to, source, folder } = await transfer(t, "node", "node", { consent: "ja" });
+  const { from, to, source, folder } = await transfer(t, "node", "node", { consent: "ja\n" });
   assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
   assert.equal(to.status, 0, to.stdout + to.stderr);
   assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
 });
+
+for (const [answer, expected] of [["y\n", 0], [" YES \t\r\n", 0], ["\n", 2], ["", 2], ["yes", 2], ["yesterday\n", 2]]) {
+  test(`terminal consent: ${JSON.stringify(answer)}`, async (t) => {
+    const { from, to, folder, source } = await transfer(t, "node", "node", { consent: answer });
+    assert.deepEqual([from.status, to.status], [expected, expected], from.stderr + to.stderr);
+    if (expected === 0) assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+    else assert.deepEqual(readdirSync(folder), []);
+  });
+}
 
 const python = !(PYTHON && CHECKOUT) && "AAMIO_TEST_PYTHON and AAMIO_PYTHON_CHECKOUT name the Python edition";
 
@@ -231,13 +237,19 @@ for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python
       const attempt = async (rule = true) => {
         const receive = files(pc, "receive", "card", folder, ...(rule ? ["--accept-if", "name=large.bin"] : []));
         const received = finished(receive);
-        await lineWith(receive, "Venter");
-        receive.stdin.end(rule ? "" : "ja\n");
+        await lineWith(receive, "Waiting for a file offer from");
+        receive.stdin.end(rule ? "" : "yes\n");
         const send = files(card, "send", "pc", source, "--allow-storage");
         send.stdin.end();
         return Promise.all([finished(send), received]);
       };
       if (sender === "node" && receiver === "node") {
+        const send = files(card, "send", "pc", source);
+        send.stdin.end("y\n");
+        const refused = await finished(send);
+        assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+        assert.doesNotMatch(refused.stdout, /Offer sent/);
+        assert.deepEqual(store.seen, [], "a piped sender cannot approve an upload");
         pc.env.AAMIO_STORAGE_PARTNER_KEY = pc.key;
         const [from, to] = await attempt();
         assert.equal(from.status, 2, from.stderr + from.stdout);
@@ -249,6 +261,7 @@ for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python
         assert.equal(pipedSender.status, 2);
         assert.equal(pipedReceiver.status, 2);
         assert.deepEqual(store.seen, [], "a piped answer cannot approve on someone's behalf");
+        assert.deepEqual(readdirSync(folder), []);
       }
       pc.env.AAMIO_STORAGE_PARTNER_KEY = card.key;
       const [from, to] = await attempt();
@@ -258,7 +271,7 @@ for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python
       assert.equal(store.blob().length, data.length + 40);
       assert.ok(!store.blob().includes(data.subarray(0, 32)));
       assert.deepEqual(readFileSync(join(folder, "large.bin")), data);
-      assert.match(from.stdout, /Mottatt av pc/);
+      assert.match(from.stdout, /Received by pc/);
     });
 }
 
@@ -266,7 +279,7 @@ test("a file goes from Node to Python's aamio-files, and is saved there", { skip
   const { from, to, source, folder } = await transfer(t, "node", "python");
   assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
   assert.equal(to.status, 0, to.stdout + to.stderr);
-  assert.match(from.stdout, /Mottatt av pc/);
+  assert.match(from.stdout, /Received by pc/);
   assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
 });
 
@@ -274,7 +287,7 @@ test("a file goes from Python's aamio-files to Node, and is saved here", { skip:
   const { from, to, source, folder } = await transfer(t, "python", "node");
   assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
   assert.equal(to.status, 0, to.stdout + to.stderr);
-  assert.match(from.stdout, /Mottatt av pc/);
+  assert.match(from.stdout, /Received by pc/);
   assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
 });
 
@@ -300,7 +313,7 @@ async function overLan(t, senderKind, receiverKind) {
   mkdirSync(folder);
   const receive = files(pc, "receive", "card", folder, "--accept-if", "name=rapport.txt");
   const received = finished(receive);
-  await lineWith(receive, "Venter");
+  await lineWith(receive, "Waiting for a file offer from");
   const send = files(card, "send", "pc", source);
   const [from, to] = await Promise.all([finished(send), received]);
   receive.stdin.end();
@@ -315,10 +328,10 @@ for (const [senderKind, receiverKind] of [["node", "node"], ["node", "python"], 
       const { from, to, source, folder } = await overLan(t, senderKind, receiverKind);
       assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
       assert.equal(to.status, 0, to.stdout + to.stderr);
-      assert.match(from.stdout, /Over lan: rammene bruker under ett sekund på mediet/);
-      assert.match(from.stdout, /Mottatt av pc: rapport\.txt/);
-      assert.match(to.stdout, /Via: lan, under ett sekund på mediet/);
-      assert.match(to.stdout, /card har kvittert for beskjeden om at fila er lagret\./);
+      assert.match(from.stdout, /Over lan: the frames take less than one second on the medium/);
+      assert.match(from.stdout, /Received by pc: rapport\.txt/);
+      assert.match(to.stdout, /Via: lan, less than one second on the medium/);
+      assert.match(to.stdout, /card has acknowledged that the file is saved\./);
       assert.deepEqual(readFileSync(join(folder, "rapport.txt")), readFileSync(source));
     });
 }

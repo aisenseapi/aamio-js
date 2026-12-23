@@ -10,9 +10,8 @@ saved.
 
 This is the Node edition of aamio-python's `aamio-files`: the same manifest,
 the same commands and tool, the same frames on the wire and the same words on
-the terminal, which are Norwegian, as in the Python edition. A sender of one
-edition and a receiver of the other make one transfer, over HTTPS and over a
-local transport. Format 1 carries files up to 16 KiB. Format 1 without a file
+the terminal. A sender of one edition and a receiver of the other make one
+transfer, over HTTPS and over a local transport. Format 1 carries files up to 16 KiB. Format 1 without a file
 system, for a page in a browser, is `aamio-files/core` (below).
 
 From 0.5.0 it also has format 3: files up to 16 MiB through encrypted storage
@@ -57,37 +56,46 @@ npx --prefix "$HOME/.aamio/addon-packages/npm" aamio-files receive Ola .
 Ola chooses Kari and a local file:
 
 ```bash
-npx --prefix "$HOME/.aamio/addon-packages/npm" aamio-files send Kari maaling.csv
+npx --prefix "$HOME/.aamio/addon-packages/npm" aamio-files send Kari measurements.csv
 ```
 
-Kari sees the key, the file and where it will be saved, and types `ja` to take
-it; anything else declines. The file goes as one message after the yes. A file
-of the same name with the same bytes is taken as saved. When another file has
-the name, the offer is declined before anything is sent, and the file there is
-kept. An offer that came before `receive`
-started is passed over and said.
+Kari checks the key, file and destination. At `Accept and save this file? [y/N]`,
+type `y`, `yes` or `ja` and press Enter. Uppercase and lowercase letters work,
+and surrounding spaces and tabs are ignored. Enter alone, any other answer
+and end of input without Enter all decline the offer. On a decline, both
+commands exit with code 2. Versions before 0.5.1 ask in Norwegian and say
+`Skriv ja`: answer `ja` there.
+
+The file goes as one message after approval. A file of the same name with the
+same bytes is taken as saved. When another file has the name, the offer is
+declined before anything is sent and the file there is kept. The receiver
+reports and skips offers that arrived before `receive` started.
 
 ### Larger files and consent
 
 For 16,385 to 16,777,216 bytes the program proposes the provider chosen
 **locally**, by default [AiSense Storage](https://aisense.no/free-public-api-storage-api-endpoint).
-It asks before offering the file and waits for the other owner to accept
-before uploading. The service sees IP addresses, sizes and times. This
-includes the receiver's IP when fetching. Review the provider and partner on
-each terminal. Type `ja` only if you agree. A partner bound to a local
+The sender approves an upload to that provider, conditional on the receiver
+accepting the offer. The receiver approves downloading and saving the file.
+If the receiver already has an identical, verified copy, the prompt asks only
+whether to send a receipt. No upload or download is needed in that case.
+
+The service sees IP addresses, sizes and times, including the receiver's IP
+when fetching. Review the provider and partner on each terminal. The same
+`[y/N]` answers apply to each question. A partner bound to a local
 transport never switches to this mode. Both ends need the same provider and
 access to the same store. There is no automatic fallback.
 
 For unattended use, grant storage access for this partner on this operation
 with `--allow-storage`. The receiver also needs a matching `--accept-if` rule.
-Without both permissions the program declines. A piped `ja` cannot approve
+Without both permissions the program declines. A piped `yes` cannot approve
 external storage.
 
 ```bash
 # Kari receives from Ola. Start the receiver first.
-aamio-files receive Ola . --allow-storage --accept-if "name=rapport.pdf,max-bytes=2097152"
+aamio-files receive Ola . --allow-storage --accept-if "name=report.pdf,max-bytes=2097152"
 # Ola sends to Kari.
-aamio-files send Kari rapport.pdf --allow-storage
+aamio-files send Kari report.pdf --allow-storage
 ```
 
 For continuing approval set `AAMIO_STORAGE_PARTNER_KEY` to **one confirmed
@@ -105,7 +113,7 @@ uploads and downloads even with a grant.
 | `custom` | Set `AAMIO_STORAGE_URL` to the HTTPS base of an AiSense-compatible service. The client posts to `/max_downloads/3` and reads `/{uuid}/sha256/{ciphertext-hash}` under it. |
 | `webdav` | Set `AAMIO_STORAGE_URL` to an existing HTTPS collection supporting conditional PUT and GET. Clean up objects yourself. |
 | `folder` | Set `AAMIO_STORAGE_DIR` on each computer to its own absolute path to the same existing shared directory, for example a Dropbox or Google Drive desktop folder. Use a different, private destination for received files. |
-| `off` | Direct files only. Example: `aamio-files send Kari rapport.pdf --big-files-storage off`. |
+| `off` | Direct files only. Example: `aamio-files send Kari report.pdf --big-files-storage off`. |
 
 For `custom` and `webdav` a local `AAMIO_STORAGE_AUTHORIZATION` may supply
 the Authorization header. Keep it private. The base accepts simple paths
@@ -140,7 +148,7 @@ nothing is uploaded. Otherwise the file is sent anew.
 ### Without a terminal: the owner's rules
 
 ```bash
-aamio-files receive Ola . --accept-if "name=rapport-*.txt,max-bytes=4096"
+aamio-files receive Ola . --accept-if "name=report-*.txt,max-bytes=4096"
 aamio-files receive Ola . --accept-if "sha256=<64 hex characters>"
 ```
 
@@ -158,7 +166,7 @@ that fits is enough. An offer no rule fits is declined and never saved.
 address. `--channel LABEL` before `receive` waits on a channel the home has, as
 one from a poke answer, and `send --reply-to ADDRESS` sends to the partner's
 known address there. `receive` says the address the offer asked answers at on
-the line `Svaradresse:`, so a file can go back with `send --reply-to` at once.
+the line `Reply address:`, so a file can go back with `send --reply-to` at once.
 
 ### Over a local transport
 
@@ -204,7 +212,7 @@ import { control, entryOf, frameOfEntry, inspect, message, offer, pack, unpack }
 
 // The sender offers bytes under a name, and sends what message() gives, sealed
 // and signed to the partner with its aamio client.
-const made = await offer("rapport.txt", bytes);
+const made = await offer("report.txt", bytes);
 const offerMessage = message(made);
 // When the partner's accept for it has come, the data packet.
 const dataMessage = message(await pack(bytes, made));

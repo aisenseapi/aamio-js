@@ -22,7 +22,7 @@ function syncedFolder(directory) {
       } catch {
         // Do not copy local paths into failure logs.
       }
-      throw new Error("AAMIO_STORAGE_DIR må være en absolutt sti til en eksisterende mappe uten symbolsk lenke.");
+      throw new Error("Set AAMIO_STORAGE_DIR to the absolute path of an existing folder that is not a symbolic link.");
     },
     put(object, bytes) {
       let path;
@@ -39,7 +39,7 @@ function syncedFolder(directory) {
         if (fd !== undefined) {
           for (const undo of [() => closeSync(fd), () => unlinkSync(path)]) try { undo(); } catch { /* closed, or gone */ }
         }
-        throw new Error("Kunne ikke skrive kryptert fil til delt mappe.");
+        throw new Error("Could not write the encrypted file to the shared folder.");
       }
     },
     /**
@@ -49,7 +49,7 @@ function syncedFolder(directory) {
     async get(object, size, sha256, seconds) {
       const end = performance.now() + seconds * 1000;
       for (;;) {
-        let why = `Filen i delt mappe er ikke ferdig synkronisert etter ${seconds} s.`;
+        let why = `The file in the shared folder was not fully synced after ${seconds} s.`;
         let info;
         try {
           const path = join(this.base, object);
@@ -57,12 +57,12 @@ function syncedFolder(directory) {
           if (info.isFile() && info.size === size) {
             const bytes = readBytes(path, size, true);
             if (digest(bytes) === sha256) return bytes;
-            why = "Feil kontrollsum på den krypterte filen i delt mappe.";
+            why = "The encrypted file in the shared folder has the wrong checksum.";
           }
         } catch (error) {
-          if (error.code !== "ENOENT") why = "Kunne ikke lese kryptert fil fra delt mappe.";
+          if (error.code !== "ENOENT") why = "Could not read the encrypted file from the shared folder.";
         }
-        if (info && (!info.isFile() || info.size > size)) throw new Error("Ugyldig fil i delt mappe.");
+        if (info && (!info.isFile() || info.size > size)) throw new Error("The file in the shared folder is not the one that was uploaded.");
         if (performance.now() >= end) throw new Error(why);
         await pause(250);
       }

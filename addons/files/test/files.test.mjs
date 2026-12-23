@@ -11,7 +11,7 @@ import * as files from "../src/files.js";
 import { asciiJson, compact, parsePy, PyFloat } from "../src/json.js";
 import { handle } from "../src/process.js";
 import { TransferLog } from "../src/translog.js";
-import { Usage, carriedSize, frameOf, parse, spoken } from "../src/transfer.js";
+import { Addon, Refused, Usage, carriedSize, frameOf, parse, spoken } from "../src/transfer.js";
 
 function folder(t) {
   const made = mkdtempSync(join(tmpdir(), "aamio-files-unit-"));
@@ -21,10 +21,10 @@ function folder(t) {
 
 const offerOf = (name, data) => ({ v: 1, kind: "offer", id: "ab".repeat(16), name, size: data.length, sha256: files.digest(data) });
 
-test("the manifest is aamio-files 0.5.0's with the Node process beside it, the package says the same version and exports the core", () => {
+test("the manifest is aamio-files 0.5.1's with the Node process beside it, the package says the same version and exports the core", () => {
   const manifest = JSON.parse(readFileSync(new URL("../aamio-addon.json", import.meta.url), "utf8"));
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "0.5.0");
+  assert.equal(manifest.version, "0.5.1");
   assert.equal(pkg.version, manifest.version);
   assert.deepEqual(manifest.process, { python: "aamio_files.process", node: "process.js" });
   assert.deepEqual(Object.keys(manifest.commands), ["offer", "inspect", "pack", "save"]);
@@ -33,31 +33,55 @@ test("the manifest is aamio-files 0.5.0's with the Node process beside it, the p
   assert.deepEqual(pkg.exports, { "./core": "./src/core.js", "./storage": "./src/storage.js", "./vectors/format1.json": "./vectors/format1.json", "./package.json": "./package.json" });
   assert.deepEqual(pkg.bin, { "aamio-files": "./bin/aamio-files.js" });
   for (const file of pkg.files) assert.ok(statSync(new URL("../" + file, import.meta.url)), file);
-  assert.deepEqual(handle({ aamio_addon: 2, kind: "probe" }).result, { ok: true, aamio_addon: 2, name: "files", version: "0.5.0" });
+  assert.deepEqual(handle({ aamio_addon: 2, kind: "probe" }).result, { ok: true, aamio_addon: 2, name: "files", version: "0.5.1" });
 });
 
-test("a rule names the file or its SHA-256, may bound its size, and is refused in the owner's language when it is not one", () => {
+test("a refusal of the add-on is said in its own words, and stops the send before any offer only for the file chosen", (t) => {
+  const dir = folder(t);
+  const bin = join(dir, "core.mjs");
+  // Stands in for the core: the answer it is handed comes back, with the exit code a refusal has.
+  writeFileSync(bin, "process.stdout.write(process.argv.at(-1));\nprocess.exitCode = 2;\n");
+  const refusal = (command, answer) => {
+    try {
+      new Addon(dir, bin).call(command, JSON.stringify(answer));
+    } catch (error) {
+      return error;
+    }
+    return assert.fail("not refused: " + JSON.stringify(answer));
+  };
+  for (const [answer, said] of [
+    [{ reason: "file_limit", fix: "A fix.", error: "An error." }, "A fix."],
+    [{ reason: "something_new", fix: "A fix the program does not know." }, "A fix the program does not know."],
+    [{ error: "An error." }, "An error."],
+    [{}, "The add-on refused the call."],
+  ]) assert.equal(refusal("offer", answer).message, said);
+  const before = (command, reason) => refusal(command, { reason, fix: "A fix." }) instanceof Refused;
+  assert.ok(before("offer", "file_limit") && before("offer", "invalid_name"));
+  assert.ok(!before("pack", "file_limit") && !before("offer", "content_changed"));
+});
+
+test("a rule names the file or its SHA-256, may bound its size, and is refused with what to write when it is not one", () => {
   assert.deepEqual(rules.parseRule("name=rapport-*.txt,max-bytes=4096"), { name: "rapport-*.txt", "max-bytes": 4096 });
   assert.deepEqual(rules.parseRule("sha256=" + "AB".repeat(32)), { sha256: "ab".repeat(32) });
   const refused = (text, said) => assert.throws(() => rules.parseRule(text), (error) => error.message.includes(said), text);
-  refused("max-bytes=10", "må ha name eller sha256");
-  refused("name=*", "minst ett vanlig tegn");
-  refused("name=a/b", "uten skråstrek");
-  refused("name=[a].txt", "uten skråstrek");
-  refused("name=a,name=b", "er ikke en regel");
-  refused("navn=a", "er ikke en regel");
-  refused("name=", "er ikke en regel");
-  refused("name=a,max-bytes=16385", "fra 0 til 16384");
-  refused("name=a,max-bytes=1e3", "fra 0 til 16384");
-  refused("sha256=abc", "64 heksadesimale tegn");
+  refused("max-bytes=10", "needs name or sha256");
+  refused("name=*", "at least one ordinary character");
+  refused("name=a/b", "no slashes");
+  refused("name=[a].txt", "no slashes");
+  refused("name=a,name=b", "is not a rule. Write name=...");
+  refused("navn=a", "is not a rule. Write name=...");
+  refused("name=", "is not a rule. Write name=...");
+  refused("name=a,max-bytes=16385", "from 0 to 16384");
+  refused("name=a,max-bytes=1e3", "from 0 to 16384");
+  refused("sha256=abc", "64 hexadecimal characters");
 });
 
 test("an offer fits a rule when every condition holds, case and all, and any rule may take it", () => {
   const offer = { name: "Rapport-3.txt", size: 100, sha256: "cd".repeat(32) };
-  assert.deepEqual(rules.decide([rules.parseRule("name=Rapport-?.txt")], offer), [true, "regel 1 passet"]);
-  assert.deepEqual(rules.decide([rules.parseRule("name=rapport-?.txt")], offer), [false, "ingen regel passet (regel 1: navnet Rapport-3.txt passer ikke med rapport-?.txt)"]);
-  assert.deepEqual(rules.decide([rules.parseRule("name=*.txt,max-bytes=10"), rules.parseRule("sha256=" + "cd".repeat(32))], offer), [true, "regel 2 passet"]);
-  assert.deepEqual(rules.decide([rules.parseRule("name=*.txt,max-bytes=10")], offer)[1], "ingen regel passet (regel 1: 100 byte er mer enn 10)");
+  assert.deepEqual(rules.decide([rules.parseRule("name=Rapport-?.txt")], offer), [true, "rule 1 fits"]);
+  assert.deepEqual(rules.decide([rules.parseRule("name=rapport-?.txt")], offer), [false, "no rule fits (rule 1: the name Rapport-3.txt does not fit rapport-?.txt)"]);
+  assert.deepEqual(rules.decide([rules.parseRule("name=*.txt,max-bytes=10"), rules.parseRule("sha256=" + "cd".repeat(32))], offer), [true, "rule 2 fits"]);
+  assert.deepEqual(rules.decide([rules.parseRule("name=*.txt,max-bytes=10")], offer)[1], "no rule fits (rule 1: 100 bytes is more than 10)");
   assert.ok(rules.matches("a.b.txt", "*.txt") && !rules.matches("atxt", "a.txt") && rules.matches("a-b", "a?b"));
 });
 
@@ -117,8 +141,8 @@ test("the command line is read as aamio-python's argparse reads it, and refused 
 });
 
 test("what the terminal says of time on a medium, a carried size and which frames a transfer takes", () => {
-  assert.equal(spoken(0.4), "under ett sekund");
-  assert.equal(spoken(41.9), "minst 41 s");
+  assert.equal(spoken(0.4), "less than one second");
+  assert.equal(spoken(41.9), "at least 41 s");
   assert.equal(carriedSize(0), Buffer.byteLength(JSON.stringify({ from: "0".repeat(8), text: "aamio-files data", data: { files: { v: 1, kind: "data", id: "0".repeat(32), sha256: "0".repeat(64), base64: "" } }, seen: "0".repeat(64) })));
   assert.equal(carriedSize(16384) - carriedSize(0), 4 * Math.ceil(16384 / 3));
   const key = "K".repeat(43);

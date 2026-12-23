@@ -6,6 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, w
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import * as storage from "aamio-files/storage";
 import { parseRules } from "../src/accept-rules.js";
 import { direct, optionsFor } from "../src/node-storage.js";
@@ -216,11 +217,11 @@ test("a synced object may have its size before its bytes, or be held for a momen
     assert.deepEqual(await storage.unpack(offer, packet, options), data);
   }
   writeFileSync(path, new Uint8Array(blob.length));
-  await assert.rejects(storage.unpack(offer, packet, options), /Feil kontrollsum/);
+  await assert.rejects(storage.unpack(offer, packet, options), /has the wrong checksum/);
   rmSync(path);
-  await assert.rejects(storage.unpack(offer, packet, options), /ikke ferdig synkronisert etter 1 s/);
+  await assert.rejects(storage.unpack(offer, packet, options), /was not fully synced after 1 s/);
   // Bytes no file takes stop the write after the file is made, as a full disk does.
-  assert.throws(() => options.folder.put("0".repeat(32), 5), /Kunne ikke skrive/);
+  assert.throws(() => options.folder.put("0".repeat(32), 5), /Could not write/);
   assert.deepEqual(readdirSync(root), []);
 });
 
@@ -257,9 +258,9 @@ test("a slow line has its time, a silent store is given up, and one that refuses
     await assert.rejects(made, why);
     assert.ok(performance.now() - began < most, "given up in time");
   };
-  await stops(storage.unpack(offer, packet, options(10)), /Kunne ikke hente/, 3000);
+  await stops(storage.unpack(offer, packet, options(10)), /Could not fetch/, 3000);
   answer = async (req, res) => { for (;;) { res.write("x"); await pause(50); if (res.destroyed) return; } };
-  await stops(storage.unpack(offer, packet, options(1)), /ikke ferdig på 1 s\. Hev --timeout/, 5000);
+  await stops(storage.unpack(offer, packet, options(1)), /did not finish in 1 s\. Raise --timeout at both ends/, 5000);
   answer = async (req, res) => { req.resume(); await new Promise((done) => req.on("end", done)); res.writeHead(429).end(blob.subarray(0, 100)); };
   await assert.rejects(storage.pack(data, offer, options(10)), /HTTP 429/);
 });
@@ -291,20 +292,75 @@ test("the inbox is renewed before a message whose answer takes its time, and the
   // A partner whose aamio-files has no format 3 passes the offer over without a word.
   const timesOut = () => Link.prototype.wait.call(link, ["accept", "decline"], 0);
   answers = [timesOut];
-  await assert.rejects(sendFile(link, null, path, 5, undefined, options), /Tidsavbrudd .* Har pc en eldre aamio-files, tar den ikke imot filer over 16 KiB\.$/);
+  await assert.rejects(sendFile(link, null, path, 5, undefined, options), /Timed out .* If pc has an older aamio-files, it does not take files over 16 KiB\.$/);
   const small = join(dir, "small.bin");
   writeFileSync(small, "x");
   answers = [timesOut];
-  await assert.rejects(sendFile(link, { call: () => ({ ...offer, v: 1 }) }, small, 5, undefined, options), (error) => /Tidsavbrudd/.test(error.message) && !/eldre/.test(error.message));
+  await assert.rejects(sendFile(link, { call: () => ({ ...offer, v: 1 }) }, small, 5, undefined, options), (error) => /Timed out/.test(error.message) && !/older/.test(error.message));
   const odd = join(dir, "a (1).bin");
   writeFileSync(odd, data);
-  await assert.rejects(sendFile(link, null, odd, 5, undefined, options), (error) => error instanceof Refused && /^Bruk et kort filnavn/.test(error.message));
+  await assert.rejects(sendFile(link, null, odd, 5, undefined, options), (error) => error instanceof Refused && /^Use a short filename/.test(error.message));
   writeFileSync(odd.replace(" (1)", ""), new Uint8Array(storage.LIMIT + 1));
-  await assert.rejects(sendFile(link, null, odd.replace(" (1)", ""), 5, undefined, options), (error) => error instanceof Refused && /høyst 16 MiB/.test(error.message));
+  await assert.rejects(sendFile(link, null, odd.replace(" (1)", ""), 5, undefined, options), (error) => error instanceof Refused && /at most 16777216 bytes/.test(error.message));
   const rows = [];
   answers = [() => offer];
   assert.equal(await receiveFile(link, null, folder, 5, { rules, options: { ...options, provider: "webdav" }, log: { event: (...row) => rows.push(row) } }), false);
-  assert.match(rows.at(-1)[2].rule, /pc tilbyr fila gjennom aisense, og her er webdav valgt/);
+  assert.match(rows.at(-1)[2].rule, /pc offers the file through aisense, and webdav is chosen here/);
+});
+
+test("interactive storage requires a complete yes before an offer, then the recipient's approval before upload", async (t) => {
+  const path = join(temp(t), "large.bin");
+  writeFileSync(path, data);
+  const { options, calls } = fake({ provider: "aisense" });
+  const sent = [];
+  const link = Object.assign(Object.create(Link.prototype), {
+    key: partnerKey, partner: "pc", async beforeOffer() {}, async send(frame) { sent.push(frame.kind); },
+    async wait(kinds, seconds, offer) { return storage.control("decline", offer); },
+  });
+  let terminal;
+  t.mock.getter(process, "stdin", () => terminal);
+  const output = t.mock.method(process.stdout, "write");
+  const accepted = ["Y\n", " \tYeS \r\n", " Ja \n"];
+  const declined = ["", "yes", "\n", "n\n", "no\n", "nei\n", "j\n", "yesterday\n", "yes please\n", "yes\0\n", "yeſ\n"];
+  for (const line of [...accepted, ...declined]) {
+    terminal = Object.assign(Readable.from([line]), { isTTY: true });
+    const attempt = sendFile(link, null, path, 5, undefined, options);
+    if (accepted.includes(line)) {
+      assert.equal(await attempt, false, "the partner declined");
+      assert.deepEqual(sent.splice(0), ["offer"]);
+    } else {
+      await assert.rejects(attempt, Refused, JSON.stringify(line));
+      assert.deepEqual(sent, []);
+    }
+  }
+  assert.ok(output.mock.calls.some(({ arguments: [text] }) => String(text).includes(
+    `Allow upload of large.bin via aisense after pc (${partnerKey}) accepts? [y/N]`)));
+  assert.deepEqual(calls, [], "no upload without the partner's approval");
+});
+
+test("interactive consent distinguishes a download from a receipt for an identical file", async (t) => {
+  const folder = temp(t);
+  const { options, calls } = fake({ provider: "aisense" });
+  const offer = await storage.offer("large.bin", data, options);
+  const packet = await storage.pack(data, offer, options);
+  const sent = [];
+  const link = Object.assign(Object.create(Link.prototype), {
+    key: partnerKey, partner: "pc", async startFresh() {}, async keepInbox() {},
+    async send(frame) { sent.push(frame.kind); }, async wait(kinds) { return kinds.includes("offer") ? offer : packet; },
+  });
+  t.mock.getter(process, "stdin", () => ({ isTTY: true }));
+  const download = "Download via aisense and save this file? [y/N] ";
+  const receipt = "The same file is already here. Send a receipt to pc? [y/N] ";
+  for (const [expected, answer, frames] of [[download, "j", ["decline"]], [download, "y", ["accept", "saved"]],
+    [receipt, null, ["decline"]], [receipt, "yes please", ["decline"]], [receipt, " JA ", ["saved"]]]) {
+    const confirm = t.mock.fn((question) => { assert.equal(question, expected); return answer; });
+    assert.equal(await receiveFile(link, null, folder, 5, { options, confirm }), frames.includes("saved"));
+    assert.equal(confirm.mock.callCount(), 1);
+    assert.deepEqual(sent.splice(0), frames);
+    if (expected === download && frames[0] === "decline") assert.deepEqual(readdirSync(folder), []);
+  }
+  assert.deepEqual(calls.map((c) => c.method), ["POST", "GET"]);
+  assert.deepEqual(new Uint8Array(readFileSync(join(folder, "large.bin"))), data);
 });
 
 test("the same file offered again is confirmed without a new upload", async (t) => {
@@ -359,7 +415,7 @@ test("the same file offered again is confirmed without a new upload", async (t) 
   await assert.rejects(sendFile(link, { call: () => ({ ...offer, v: 1 }) }, small, 5, undefined, options));
   assert.deepEqual(waited.at(-1), ["accept", "decline"]);
   answers = [(made) => storage.control("accept", made), timesOut];
-  await assert.rejects(sendFile(link, null, path, 5, undefined, options), /Lagring er ubekreftet\..* Send den samme fila en gang til mens pc tar imot\./);
+  await assert.rejects(sendFile(link, null, path, 5, undefined, options), /Saving is not confirmed\..* Send the same file again while pc is receiving\./);
 });
 
 test("a name another file has in the folder declines the offer before any content is asked for, small or large", async (t) => {
@@ -387,14 +443,14 @@ test("a name another file has in the folder declines the offer before any conten
       const rows = [];
       assert.equal(await receiveFile(link, addon, folder, 5, { rules, options, log: { event: (name, frame, more) => rows.push([name, more?.rule]) } }), false);
       assert.deepEqual(sent.splice(0), ["decline"]);
-      assert.deepEqual(rows, [["offer_received", undefined], ["declined", "navnet er i bruk i mottaksmappa"]]);
+      assert.deepEqual(rows, [["offer_received", undefined], ["declined", "the name is in use in the receiving folder"]]);
       if (other) assert.deepEqual(new Uint8Array(readFileSync(place)), other);
       rmSync(place, { recursive: true });
     }
     writeFileSync(place, "other");
     const rows = [];
     assert.equal(await receiveFile(link, addon, folder, 5, { rules: parseRules(["name=no.bin"]), options, log: { event: (name, frame, more) => rows.push(more?.rule) } }), false);
-    assert.match(rows.at(-1), /^ingen regel passet/, "a rule that does not fit is the reason given");
+    assert.match(rows.at(-1), /^no rule fits/, "a rule that does not fit is the reason given");
     if (one.v === 1) {
       assert.equal(await receiveFile(link, addon, folder, 5, { confirm: async () => assert.fail("nobody is asked"), options }), false);
     }
