@@ -20,6 +20,8 @@ The same number as the Python and PHP editions' 0.5.1.
 - A break in the connection no longer ends a transfer that is waiting. When the connection fails, or something on the way
   answers with HTTP 5xx, the program says so once, asks again with growing pauses and goes on when the answer comes, until
   `--timeout` runs out. Up to 0.5.0 one such answer stopped the wait at either end, also when the file was already saved.
+- The program ends when it is done, also when whoever answered its question keeps the pipe open. Up to 0.5.0 it stood there
+  until the pipe was closed, with the file saved and the receipt sent.
 - A connection that goes quiet while the program reads is given up after about a minute, and the program asks again. It
   could be held for five minutes.
 - In a page, the reasons `decide` and `parseRules` give and the errors of `aamio-files/storage` are in English too, and

@@ -139,7 +139,7 @@ async function world(t, { broken = false } = {}) {
 }
 
 /** null selects --accept-if. Otherwise consent is exactly what the receiver types, including Enter if present. */
-async function transfer(t, senderKind, receiverKind, { consent = null, broken = false } = {}) {
+async function transfer(t, senderKind, receiverKind, { consent = null, open = false, broken = false } = {}) {
   const { root, home, files, failed } = await world(t, { broken });
   const card = await home("card", senderKind);
   const pc = await home("pc", receiverKind);
@@ -156,7 +156,8 @@ async function transfer(t, senderKind, receiverKind, { consent = null, broken = 
   const send = files(card, "send", "pc", source);
   const sent = finished(send);
   if (consent !== null) await lineWith(receive, "Accept and save this file? [y/N]");
-  receive.stdin.end(consent ?? "");
+  if (open) receive.stdin.write(consent);
+  else receive.stdin.end(consent ?? "");
   const [from, to] = await Promise.all([sent, received]);
   return { from, to, source, folder, failed };
 }
@@ -196,6 +197,14 @@ for (const [answer, expected] of [["y\n", 0], [" YES \t\r\n", 0], ["\ufeffy\r\n"
     else assert.deepEqual(readdirSync(folder), []);
   });
 }
+
+test("a program that answers and keeps the pipe open is not waited for", { timeout: 40_000 }, async (t) => {
+  // Up to 0.5.0 the receiver saved the file, sent the receipt and then stood there until the pipe was closed.
+  for (const [answer, expected] of [["y\n", 0], ["n\n", 2]]) {
+    const { from, to } = await transfer(t, "node", "node", { consent: answer, open: true });
+    assert.deepEqual([from.status, to.status], [expected, expected], from.stderr + to.stderr);
+  }
+});
 
 const python = !(PYTHON && CHECKOUT) && "AAMIO_TEST_PYTHON and AAMIO_PYTHON_CHECKOUT name the Python edition";
 

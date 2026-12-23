@@ -755,12 +755,15 @@ function accepts(line) {
 /** A line the owner types, or null at the end of input. */
 export function askLine(prompt) {
   return new Promise((done) => {
+    // A pipe that whoever answered keeps open does not hold the program back once it has its answer.
+    process.stdin.ref?.();
     const lines = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
     let answered = false;
     process.stdout.write(prompt);
     lines.once("line", (line) => {
       answered = true;
       lines.close();
+      process.stdin.unref?.();
       // readline also emits the unfinished last line at EOF. Require Enter for consent.
       done(process.stdin.readableEnded ? null : line);
     });
