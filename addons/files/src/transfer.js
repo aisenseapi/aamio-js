@@ -168,15 +168,21 @@ function boundPartner(runtime, key) {
   return runtime.transportService().config.routes(key).length > 0;
 }
 
-/** One read of a channel at the service, with this reader's own cursor: [status, page]. */
+/** One read of a channel at the service, with this reader's own cursor: [status, page], and status 0 for no answer. */
 async function rawRead(runtime, AamioError, channel, after, wait, limit) {
   let path = "/" + channel.w;
   if (after > 0 || wait > 0) path += "/after/" + after;
   if (wait > 0) path += "/wait/" + wait;
   try {
-    return [200, await runtime.client.request("GET", path, { headers: { "X-Read": channel.read_key, "X-Limit": String(limit) }, expect: [200] })];
+    // A connection that has gone quiet is let go here, after about the minute the Python and PHP editions give it: fetch
+    // itself waits five. It is the time of the whole answer, which can be a megabyte over a slow line.
+    const signal = AbortSignal.timeout((wait + 60) * 1000);
+    return [200, await runtime.client.request("GET", path, { headers: { "X-Read": channel.read_key, "X-Limit": String(limit) }, expect: [200], signal })];
   } catch (error) {
     if (error instanceof AamioError) return [error.status, error.body ?? null];
+    // What fetch throws when no answer came: the connection was refused or broke, with the cause in the error, or it went
+    // quiet. A TypeError without a cause is a fault in the program, and is said as it is.
+    if ((error instanceof TypeError && error.cause) || error?.name === "TimeoutError" || error?.name === "AbortError") return [0, null];
     throw error;
   }
 }
@@ -198,6 +204,7 @@ export class Link {
     this.timeout = timeout;
     this.pending = [];
     this.heldByOthers = new Set();
+    this.silent = false;
     // The inbox is the runtime's, and the runtime renews it before it expires: a new address, while the old one is read
     // on until it ends, since a partner may have written there already.
     this.followsInbox = channel.label === "inbox";
@@ -266,14 +273,32 @@ export class Link {
       { text: "aamio-files " + frame.kind, data: { files: frame }, archivedData, replyTo: this.channel.w });
   }
 
+  /**
+   * One read of a channel, or null when it says nothing about the channel and is to be asked again: a rate limit, a
+   * connection that broke, a service or a proxy on its way up. Until 0.5.1 one such answer ended a transfer that had
+   * minutes left to wait. Said once for each stretch without an answer.
+   */
+  async ask(reader, wait, limit) {
+    const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, limit);
+    if (status === 429) return null;
+    if (status === 0 || status >= 500) {
+      if (!this.silent) warn(`No answer from aamio (${status ? "HTTP " + status : "no connection"}). Trying again.`);
+      this.silent = true;
+      return null;
+    }
+    this.silent = false;
+    return [status, page];
+  }
+
   async readBatch(end) {
     let outcome = "empty";
     for (const reader of [...this.readers]) {
       const newest = reader === this.readers[this.readers.length - 1];
       // Only the newest channel is waited on; an older one is looked at in passing.
       const wait = newest ? Math.min(3, Math.max(0, Math.floor(end - monotonic()))) : 0;
-      const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, 32);
-      if (status === 429) return "limit";
+      const answer = await this.ask(reader, wait, 32);
+      if (answer === null) return "again";
+      const [status, page] = answer;
       const why = Link.ended(reader, status, page);
       if (why !== null) {
         if (!newest) {
@@ -306,8 +331,8 @@ export class Link {
         // The runtime handles the refresh interval and backs off on refusal.
         if (kinds.includes("offer") && this.followsInbox) await this.runtime.publishPresence();
         const outcome = await this.readBatch(end);
-        if (outcome !== "messages") await sleep(Math.min(outcome === "limit" ? backoff : 0.25, Math.max(0, end - monotonic())));
-        backoff = outcome === "limit" ? Math.min(8, backoff * 2) : 0.5;
+        if (outcome !== "messages") await sleep(Math.min(outcome === "again" ? backoff : 0.25, Math.max(0, end - monotonic())));
+        backoff = outcome === "again" ? Math.min(8, backoff * 2) : 0.5;
         continue;
       }
       const entry = this.pending.shift();
@@ -351,11 +376,20 @@ export class Link {
 
   /**
    * What the channels hold now came before this receive started: an offer among it is passed over, as one a sender gave
-   * up on may be. The service's count of the thread marks it, so no clock is asked.
+   * up on may be. The service's count of the thread marks it, so no clock is asked. Without that count an old offer
+   * would be taken for a new one, so it is asked for until it comes.
    */
   async startFresh() {
+    const end = monotonic() + this.timeout;
+    let backoff = 0.5;
     for (const reader of this.readers) {
-      const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, 0, 1);
+      let answer;
+      while ((answer = await this.ask(reader, 0, 1)) === null) {
+        if (monotonic() >= end) throw new TimedOut("Timed out waiting for aamio to answer.");
+        await sleep(Math.min(backoff, Math.max(0, end - monotonic())));
+        backoff = Math.min(8, backoff * 2);
+      }
+      const [status, page] = answer;
       const why = Link.ended(reader, status, page);
       if (why !== null) throw new ChannelGone(why);
       if (status === 200 && isObject(page) && Number.isInteger(page.count)) reader.floor = page.count;
@@ -712,8 +746,10 @@ function confirmed(link, offer, log) {
   return true;
 }
 
+// Windows PowerShell 5.1 puts a byte order mark before what it pipes when its window is UTF-8, and one more when
+// $OutputEncoding is UTF-8. Nobody typed it.
 function accepts(line) {
-  return typeof line === "string" && /^[ \t\r\n]*(?:y|yes|ja)[ \t\r\n]*$/i.test(line);
+  return typeof line === "string" && /^\ufeff*[ \t\r\n]*(?:y|yes|ja)[ \t\r\n]*$/i.test(line);
 }
 
 /** A line the owner types, or null at the end of input. */

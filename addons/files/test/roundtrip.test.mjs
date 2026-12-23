@@ -80,8 +80,23 @@ function lineWith(child, text, seconds = 40) {
   });
 }
 
-async function world(t) {
+async function world(t, { broken = false } = {}) {
   const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+  const failed = [];
+  if (broken) {
+    // Every other read that waits on a channel fails, the first of them too: dropped, and then a proxy's 502.
+    const answer = fake.answer.bind(fake);
+    const reads = new Map();
+    fake.answer = async (url, init) => {
+      const at = init.method === "GET" && /^\/([a-z2-7]{20})\/.*wait\//.exec(url.pathname)?.[1];
+      if (!at) return answer(url, init);
+      reads.set(at, (reads.get(at) ?? 0) + 1);
+      if (reads.get(at) % 2 === 0) return answer(url, init);
+      failed.push(at);
+      if (reads.get(at) % 4 === 1) throw new Error("the connection is dropped here");
+      return new Response("<html>Bad gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } });
+    };
+  }
   const { env, cli } = await serveFake(t, fake);
   for (const name of Object.keys(env)) if (/^AAMIO_(STORAGE_|BIG_FILES_STORAGE)/.test(name)) delete env[name];
   const root = mkdtempSync(join(tmpdir(), "aamio-files-roundtrip-"));
@@ -120,12 +135,12 @@ async function world(t) {
       : [PYTHON, ["-u", "-m", "aamio_files", "--home", at.dir, "--timeout", "25", ...words], pythonEnv];
     return spawn(command, args, { env: { ...environment, ...at.env }, stdio: ["pipe", "pipe", "pipe"] });
   };
-  return { root, home, files };
+  return { root, home, files, failed };
 }
 
 /** null selects --accept-if. Otherwise consent is exactly what the receiver types, including Enter if present. */
-async function transfer(t, senderKind, receiverKind, { consent = null } = {}) {
-  const { root, home, files } = await world(t);
+async function transfer(t, senderKind, receiverKind, { consent = null, broken = false } = {}) {
+  const { root, home, files, failed } = await world(t, { broken });
   const card = await home("card", senderKind);
   const pc = await home("pc", receiverKind);
   await pc.cli("partner", "add", "card", card.key);
@@ -143,7 +158,7 @@ async function transfer(t, senderKind, receiverKind, { consent = null } = {}) {
   if (consent !== null) await lineWith(receive, "Accept and save this file? [y/N]");
   receive.stdin.end(consent ?? "");
   const [from, to] = await Promise.all([sent, received]);
-  return { from, to, source, folder };
+  return { from, to, source, folder, failed };
 }
 
 test("a file of 16 KiB goes from Node to Node, taken by the owner's rule, checked and saved", async (t) => {
@@ -173,7 +188,7 @@ test("a yes on the terminal takes the file", async (t) => {
   assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
 });
 
-for (const [answer, expected] of [["y\n", 0], [" YES \t\r\n", 0], ["\n", 2], ["", 2], ["yes", 2], ["yesterday\n", 2]]) {
+for (const [answer, expected] of [["y\n", 0], [" YES \t\r\n", 0], ["\ufeffy\r\n", 0], ["\n", 2], ["", 2], ["yes", 2], ["yesterday\n", 2]]) {
   test(`terminal consent: ${JSON.stringify(answer)}`, async (t) => {
     const { from, to, folder, source } = await transfer(t, "node", "node", { consent: answer });
     assert.deepEqual([from.status, to.status], [expected, expected], from.stderr + to.stderr);
@@ -183,6 +198,18 @@ for (const [answer, expected] of [["y\n", 0], [" YES \t\r\n", 0], ["\n", 2], [""
 }
 
 const python = !(PYTHON && CHECKOUT) && "AAMIO_TEST_PYTHON and AAMIO_PYTHON_CHECKOUT name the Python edition";
+
+for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python", "node"]]) {
+  test(`a file from ${sender} to ${receiver} comes through a network that breaks every other read, and both ends are told`,
+    { skip: (sender === "python" || receiver === "python") && python }, async (t) => {
+      const { from, to, source, folder, failed } = await transfer(t, sender, receiver, { broken: true });
+      assert.deepEqual([from.status, to.status], [0, 0], from.stdout + from.stderr + to.stdout + to.stderr);
+      assert.match(from.stdout, /Received by pc: måling\.bin/);
+      assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+      assert.equal(new Set(failed).size, 2, "a read failed on both sides");
+      for (const side of [from, to]) assert.match(side.stderr, /No answer from aamio \(no connection\)\. Trying again\./);
+    });
+}
 
 /** A storage API on loopback, with no access to the file name, partner, key or plaintext. */
 async function storageHost(t) {

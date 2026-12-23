@@ -320,8 +320,10 @@ test("interactive storage requires a complete yes before an offer, then the reci
   let terminal;
   t.mock.getter(process, "stdin", () => terminal);
   const output = t.mock.method(process.stdout, "write");
-  const accepted = ["Y\n", " \tYeS \r\n", " Ja \n"];
-  const declined = ["", "yes", "\n", "n\n", "no\n", "nei\n", "j\n", "yesterday\n", "yes please\n", "yes\0\n", "yeſ\n"];
+  // Windows PowerShell 5.1 puts a byte order mark before what it pipes, and one more with $OutputEncoding set to UTF-8.
+  const accepted = ["Y\n", " \tYeS \r\n", " Ja \n", "\ufeffy\r\n", "\ufeff\ufeffJA\r\n"];
+  const declined = ["", "yes", "\n", "n\n", "no\n", "nei\n", "j\n", "yesterday\n", "yes please\n", "yes\0\n", "yeſ\n",
+    "\ufeff\n", "\ufeffn\r\n", "\ufeffy", "y\ufeff\n", " \ufeffy\n"];
   for (const line of [...accepted, ...declined]) {
     terminal = Object.assign(Readable.from([line]), { isTTY: true });
     const attempt = sendFile(link, null, path, 5, undefined, options);

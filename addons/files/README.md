@@ -189,6 +189,12 @@ the time, the event, the partner's local name and the first eight characters of
 its key, the transfer's id, name, size and SHA-256, and where a file was saved.
 Never a key or what the file holds.
 
+A break in the connection does not end a wait. The program says `No answer from
+aamio` once for each break, asks again with growing pauses and goes on when the
+answer comes, until `--timeout` runs out. A message that breaks off while it is
+being sent is not sent again, since it may have arrived. The program then ends
+with 1, and you check the received file before a new transfer.
+
 ## The add-on
 
 `aamio addon files --help` shows `offer`, `inspect`, `pack` and `save`, which
