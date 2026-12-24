@@ -12,6 +12,8 @@ const usesApi = (provider) => provider === "aisense" || provider === "custom";
 export const SECONDS = 150;
 /** The time one of them has with --timeout: five sixths, so the partner, who waits all of it, hears how it went. */
 export const secondsFor = (timeout) => Math.max(1, Math.min(SECONDS, Math.floor(timeout * 5 / 6)));
+// Deleting is the last a transfer does, after the outcome is told, so a slow store is not waited for longer than this.
+const DELETING = 15;
 
 export function validObject(provider, object) {
   return typeof object === "string" && (usesApi(provider)
@@ -61,13 +63,15 @@ async function readBounded(response, limit) {
   }
 }
 
-async function request(options, method, path, limit, body, contentType = "application/octet-stream") {
-  const { provider = "aisense", authorization, fetch = globalThis.fetch, seconds = SECONDS } = options;
+async function request(options, method, path, limit, body, contentType = "application/octet-stream", token = null) {
+  const { provider = "aisense", authorization, fetch = globalThis.fetch } = options;
+  const seconds = token ? Math.min(options.seconds ?? DELETING, DELETING) : options.seconds ?? SECONDS;
   const url = storageBase(options) + path;
   const headers = {};
-  if (method !== "GET") headers["Content-Type"] = contentType;
+  if (method !== "GET" && contentType) headers["Content-Type"] = contentType;
   if (method === "PUT") headers["If-None-Match"] = "*";
-  if ((provider === "webdav" || provider === "custom") && authorization) headers.Authorization = authorization;
+  if (token) headers.Authorization = "Bearer " + token;
+  else if ((provider === "webdav" || provider === "custom") && authorization) headers.Authorization = authorization;
   const signal = AbortSignal.timeout(seconds * 1000);
   let status = null;
   try {
@@ -84,6 +88,7 @@ async function request(options, method, path, limit, body, contentType = "applic
   } catch {
     // Fetch errors can include credentials or object locators. Only the operation, the time and the HTTP status are public.
     if (status) throw new Error(`The storage service answered with HTTP ${status}.`);
+    if (token) throw new Error(signal.aborted ? `The storage service did not answer in ${seconds} s.` : "Could not complete the request to the storage service.");
     if (signal.aborted) {
       throw new Error(`The transfer to or from the storage service did not finish in ${seconds} s.`
         + (seconds < SECONDS ? " Raise --timeout at both ends." : ""));
@@ -92,12 +97,13 @@ async function request(options, method, path, limit, body, contentType = "applic
   }
 }
 
+/** Uploads the encrypted bytes. The object is their name, and the token, where the store gives one, deletes them. */
 export async function upload(blob, hash, options) {
   if (!usesApi(options.provider ?? "aisense")) {
     const object = newId();
     if (options.provider === "folder") options.folder.put(object, blob);
     else await request(options, "PUT", "/" + object, 65536, blob);
-    return object;
+    return { object, token: null };
   }
   // AiSense accepts binary uploads in a multipart file field. The original filename stays inside AAMIO.
   const boundary = "aamio-" + newId();
@@ -114,7 +120,8 @@ export async function upload(blob, hash, options) {
   try {
     const result = parsePy(new TextDecoder("utf-8", { fatal: true }).decode(raw));
     if (validObject("aisense", result?.storage_id) && result.sha256_hash === hash && result.bytes === blob.length) {
-      return result.storage_id;
+      const token = result.delete_token;
+      return { object: result.storage_id, token: typeof token === "string" && /^[0-9a-f]{64}$/.test(token) ? token : null };
     }
   } catch {
     // Never reproduce an untrusted response.
@@ -130,4 +137,20 @@ export async function download({ object, blob_sha256 }, length, options) {
   if (provider === "folder") return options.folder.get(object, length, blob_sha256, options.seconds ?? SECONDS);
   const path = "/" + object + (usesApi(provider) ? "/sha256/" + blob_sha256 : "");
   return request(options, "GET", path, length);
+}
+
+/** Deletes one object before it expires, with the token its upload gave. False for webdav and folder: the owner cleans up. */
+export async function remove(object, token, options) {
+  if (!usesApi(options.provider ?? "aisense")) return false;
+  if (!token) throw new Error("The storage service gave no token to delete it with.");
+  // An empty body, so the length goes with the request.
+  const raw = await request(options, "POST", "/" + object + "/delete", 65536, new Uint8Array(), null, token);
+  let result = null;
+  try {
+    result = parsePy(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+  } catch {
+    // Never reproduce an untrusted response.
+  }
+  if (result?.id !== object || result.deleted !== true) throw new Error("The storage service did not confirm the deletion.");
+  return true;
 }

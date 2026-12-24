@@ -735,9 +735,30 @@ export async function sendFile(link, addon, path, timeout, log = NO_LOG, options
   await unconfirmed(link, [], timeout);
   if (result.kind === "failed") {
     log.event("failed_by_peer");
+    if (large) await discard(packet, approvedStorage(link, options, timeout), log);
     throw new TransferError("The receiver could not save and check the file.");
   }
-  return confirmed(link, offer, log);
+  confirmed(link, offer, log);
+  if (large) await discard(packet, approvedStorage(link, options, timeout), log);
+  return true;
+}
+
+/**
+ * The partner has answered, and fetches the encrypted file no more: it is deleted where it was uploaded. Without an answer
+ * it is left until it expires, since the partner may still be fetching it. How this goes changes nothing that was decided
+ * before it.
+ */
+async function discard(packet, options, log) {
+  try {
+    if (!await storage.remove(packet, options)) return;
+  } catch (error) {
+    if (!stopped(error)) throw error;
+    log.event("object_left", null, { detail: error.message });
+    warn(`The encrypted file is not deleted from the storage service. ${error.message} It stays there until it expires.`);
+    return;
+  }
+  log.event("object_deleted");
+  say("The encrypted file is deleted from the storage service.");
 }
 
 function confirmed(link, offer, log) {

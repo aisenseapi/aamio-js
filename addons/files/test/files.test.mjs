@@ -21,10 +21,10 @@ function folder(t) {
 
 const offerOf = (name, data) => ({ v: 1, kind: "offer", id: "ab".repeat(16), name, size: data.length, sha256: files.digest(data) });
 
-test("the manifest is aamio-files 0.5.1's with the Node process beside it, the package says the same version and exports the core", () => {
+test("the manifest is aamio-files 0.5.2's with the Node process beside it, the package says the same version and exports the core", () => {
   const manifest = JSON.parse(readFileSync(new URL("../aamio-addon.json", import.meta.url), "utf8"));
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "0.5.1");
+  assert.equal(manifest.version, "0.5.2");
   assert.equal(pkg.version, manifest.version);
   assert.deepEqual(manifest.process, { python: "aamio_files.process", node: "process.js" });
   assert.deepEqual(Object.keys(manifest.commands), ["offer", "inspect", "pack", "save"]);
@@ -33,7 +33,7 @@ test("the manifest is aamio-files 0.5.1's with the Node process beside it, the p
   assert.deepEqual(pkg.exports, { "./core": "./src/core.js", "./storage": "./src/storage.js", "./vectors/format1.json": "./vectors/format1.json", "./package.json": "./package.json" });
   assert.deepEqual(pkg.bin, { "aamio-files": "./bin/aamio-files.js" });
   for (const file of pkg.files) assert.ok(statSync(new URL("../" + file, import.meta.url)), file);
-  assert.deepEqual(handle({ aamio_addon: 2, kind: "probe" }).result, { ok: true, aamio_addon: 2, name: "files", version: "0.5.1" });
+  assert.deepEqual(handle({ aamio_addon: 2, kind: "probe" }).result, { ok: true, aamio_addon: 2, name: "files", version: "0.5.2" });
 });
 
 test("a refusal of the add-on is said in its own words, and stops the send before any offer only for the file chosen", (t) => {

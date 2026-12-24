@@ -26,7 +26,7 @@ function install(home) {
   const dir = join(root, "node_modules", "aamio-files");
   mkdirSync(dir, { recursive: true });
   for (const name of ["package.json", "aamio-addon.json", "process.js", "src"]) cpSync(join(ADDON, name), join(dir, name), { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.5.1" } }));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.5.2" } }));
 }
 
 /** The lan transport from aamio-js in the home as well, as npm install --prefix leaves it. */
@@ -224,7 +224,8 @@ for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python
 async function storageHost(t) {
   const seen = [];
   const object = randomUUID();
-  let blob, hash;
+  const token = createHash("sha256").update(object).digest("hex");
+  let blob, hash, last;
   const server = createServer(async (req, res) => {
     seen.push(req.method);
     if (req.url === "/files/max_downloads/3" && req.method === "POST") {
@@ -242,7 +243,11 @@ async function storageHost(t) {
       }
       hash = createHash("sha256").update(blob).digest("hex");
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ storage_id: object, sha256_hash: hash, bytes: blob.length }));
+      res.end(JSON.stringify({ storage_id: object, sha256_hash: hash, bytes: blob.length, delete_token: token }));
+    } else if (blob && req.url === `/files/${object}/delete` && req.method === "POST" && req.headers.authorization === "Bearer " + token) {
+      [last, blob] = [blob, undefined];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, id: object, deleted: true }));
     } else if (req.method === "GET" && blob && req.url === `/files/${object}/sha256/${hash}`) {
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
       res.end(blob);
@@ -253,7 +258,7 @@ async function storageHost(t) {
   await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const env = { AAMIO_BIG_FILES_STORAGE: "custom", AAMIO_STORAGE_URL: `http://127.0.0.1:${server.address().port}/files` };
-  return { env, seen, blob: () => blob };
+  return { env, seen, blob: () => blob, deleted: () => last, token };
 }
 
 for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python", "node"]]) {
@@ -303,9 +308,12 @@ for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python
       const [from, to] = await attempt();
       assert.equal(from.status, 0, from.stdout + from.stderr + to.stdout + to.stderr);
       assert.equal(to.status, 0, to.stdout + to.stderr);
-      assert.deepEqual(store.seen, ["POST", "GET"]);
-      assert.equal(store.blob().length, data.length + 40);
-      assert.ok(!store.blob().includes(data.subarray(0, 32)));
+      assert.deepEqual(store.seen, ["POST", "GET", "POST"]);
+      assert.equal(store.blob(), undefined, "the sender has deleted it");
+      assert.match(from.stdout, /The encrypted file is deleted from the storage service\./);
+      assert.ok(![from.stdout, from.stderr, to.stdout, to.stderr].some((text) => text.includes(store.token)));
+      assert.equal(store.deleted().length, data.length + 40);
+      assert.ok(!store.deleted().includes(data.subarray(0, 32)));
       assert.deepEqual(readFileSync(join(folder, "large.bin")), data);
       assert.match(from.stdout, /Received by pc/);
     });

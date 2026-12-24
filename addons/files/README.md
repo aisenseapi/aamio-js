@@ -109,8 +109,8 @@ uploads and downloads even with a grant.
 
 | Choice | Local configuration |
 | --- | --- |
-| `aisense` | Default. Uploads encrypted bytes to a temporary object with up to three downloads and a 24-hour lifetime. Service quotas apply. |
-| `custom` | Set `AAMIO_STORAGE_URL` to the HTTPS base of an AiSense-compatible service. The client posts to `/max_downloads/3` and reads `/{uuid}/sha256/{ciphertext-hash}` under it. |
+| `aisense` | Default. Uploads encrypted bytes to a temporary object with up to three downloads and a lifetime of 24 hours at most. The sender [deletes it](#the-encrypted-copy-is-deleted) when the partner has answered. Service quotas apply. |
+| `custom` | Set `AAMIO_STORAGE_URL` to the HTTPS base of an AiSense-compatible service. The client posts to `/max_downloads/3`, reads `/{uuid}/sha256/{ciphertext-hash}` and posts to `/{uuid}/delete` under it. |
 | `webdav` | Set `AAMIO_STORAGE_URL` to an existing HTTPS collection supporting conditional PUT and GET. Clean up objects yourself. |
 | `folder` | Set `AAMIO_STORAGE_DIR` on each computer to its own absolute path to the same existing shared directory, for example a Dropbox or Google Drive desktop folder. Use a different, private destination for received files. |
 | `off` | Direct files only. Example: `aamio-files send Kari report.pdf --big-files-storage off`. |
@@ -144,6 +144,35 @@ Only `saved` from the partner says the file is there. When it did not come in
 time, run the same two commands again. A receiver that has the file from
 before, with the same name, size and SHA-256, answers `saved` at once, and
 nothing is uploaded. Otherwise the file is sent anew.
+
+### The encrypted copy is deleted
+
+With `aisense` and `custom` the sender deletes the encrypted copy as soon as the
+partner has answered that the file is saved, or that it could not be. The
+receiver has no part in it, so any version can be at that end. The terminal and
+the log say how it went:
+
+```text
+Received by Kari: measurements.csv  SHA-256 2f05…
+The encrypted file is deleted from the storage service.
+```
+
+The service gives the sender a `delete_token` with the upload. It stays in the
+program that sent the file and goes back to that service alone: never to the
+partner, the terminal, the log or the AAMIO home. With `custom` it takes the
+place of `AAMIO_STORAGE_AUTHORIZATION` in that one request. The program asks
+once and waits for 15 seconds at most.
+
+The copy stays until it expires, after 24 hours in AiSense Storage, when
+
+- no answer comes, or you stop the command before one has. The partner may still
+  be fetching the file,
+- the service gives no `delete_token`, refuses or does not answer. The terminal
+  says which, on standard error, and the log has the event `object_left` with
+  the reason. The transfer and its exit code are the same as without it.
+
+Clean up WebDAV and a shared folder yourself after use. The program deletes
+nothing there.
 
 ### Without a terminal: the owner's rules
 
@@ -263,6 +292,12 @@ disclosure and obtain local permission on each side. Store an approval only
 at the owner's request and remove it to revoke future use. One upload or
 download may take 150 seconds, or `options.seconds`.
 
+`remove` takes the packet `pack` returned, in the same page: the token that
+deletes the copy is kept beside that packet and is not in it. It returns `true`
+when the service has confirmed the deletion, `false` for WebDAV, and throws
+otherwise. The copy is then left until it expires, as it is when you never call
+`remove`. Before the partner has answered, it may still be fetching the file.
+
 ```js
 import * as files from "aamio-files/storage";
 
@@ -275,7 +310,11 @@ const agreement = await files.offer("report.pdf", bytes, options);
 const offerMessage = files.message(agreement);
 // The answer is "accept", "decline", or "saved" at once from a partner that has the file from before.
 // Only after frameOfEntry verifies "accept" for this agreement:
-const dataMessage = files.message(await files.pack(bytes, agreement, options));
+const packet = await files.pack(bytes, agreement, options);
+const dataMessage = files.message(packet);
+// Delete the encrypted copy only when the partner's own "saved" or "failed" for this agreement has come.
+const answer = files.frameOfEntry(files.entryOf(message3, seen), partnerKey, ["saved", "failed"], agreement);
+if (answer) await files.remove(packet, options);
 
 // Receiver. Verify each message using entryOf and frameOfEntry as above.
 const checked = files.inspect(receivedOffer);

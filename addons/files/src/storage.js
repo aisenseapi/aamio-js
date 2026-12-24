@@ -4,7 +4,7 @@
  */
 import nacl from "tweetnacl";
 import { Invalid, LIMIT as DIRECT_LIMIT, KINDS, digest, nameOnDisk, newId, verifiedBody, verify } from "./core.js";
-import { PROVIDERS, download, storageBase, upload, validObject } from "./storage-http.js";
+import { PROVIDERS, download, remove as removeObject, storageBase, upload, validObject } from "./storage-http.js";
 
 export { PROVIDERS, storageBase };
 export { entryOf, message } from "./core.js";
@@ -16,6 +16,8 @@ const OFFER = [...CONTROL, "name", "size", "provider"];
 const DATA = [...CONTROL, "object", "key", "blob_sha256"];
 const SHA = /^[0-9a-f]{64}$/;
 const overhead = nacl.secretbox.nonceLength + nacl.secretbox.overheadLength;
+// By packet, the token that deletes what pack uploaded and the store that gave it. Not in the packet, which is sent.
+const uploads = new WeakMap();
 const matches = (value, re) => typeof value === "string" && re.test(value);
 const sameKeys = (frame, fields) => frame && typeof frame === "object" && !Array.isArray(frame)
   && Object.keys(frame).length === fields.length && fields.every((key) => Object.hasOwn(frame, key));
@@ -91,9 +93,24 @@ export async function pack(data, agreement, options = {}) {
   blob.set(nonce);
   blob.set(nacl.secretbox(bytes, nonce, secret), nonce.length);
   const hash = await digest(blob);
-  const object = await upload(blob, hash, options);
+  const { object, token } = await upload(blob, hash, options);
   const key = Array.from(secret, (n) => n.toString(16).padStart(2, "0")).join("");
-  return { v: FORMAT, kind: "data", id: agreement.id, sha256: agreement.sha256, object, key, blob_sha256: hash };
+  const packet = { v: FORMAT, kind: "data", id: agreement.id, sha256: agreement.sha256, object, key, blob_sha256: hash };
+  uploads.set(packet, { object, token, base: storageBase(options) });
+  return packet;
+}
+
+/**
+ * Delete what pack uploaded, when the partner has answered saved or failed. Give the packet pack returned, in the same
+ * process and with the same options. Without an answer leave it until it expires: the partner may still be fetching it.
+ * True when the store has confirmed it, and false for webdav and folder, where the owner cleans up.
+ */
+export async function remove(packet, options = {}) {
+  options = { ...options };
+  const made = uploads.get(packet);
+  // The token goes to the store that gave it, and to no other.
+  if (!made || made.base !== storageBase(options)) throw new Invalid("wrong_transfer", "This was not uploaded to this storage from here.");
+  return removeObject(made.object, made.token, options);
 }
 
 /** Download only from the locally selected provider. Send saved only after the returned bytes are persisted and checked. */

@@ -11,7 +11,7 @@ import * as storage from "aamio-files/storage";
 import { parseRules } from "../src/accept-rules.js";
 import { direct, optionsFor } from "../src/node-storage.js";
 import { secondsFor } from "../src/storage-http.js";
-import { CarriedLink, Link, Refused, frameOf, parse, receiveFile, sendFile } from "../src/transfer.js";
+import { CarriedLink, ChannelGone, Link, Refused, frameOf, parse, receiveFile, sendFile } from "../src/transfer.js";
 import { already, digest, occupied, storeBytes } from "../src/files.js";
 
 const partnerKey = "P".repeat(43);
@@ -31,6 +31,7 @@ function fake(options = {}) {
   const object = randomUUID();
   let blob;
   const fetch = async (url, init) => {
+    if (url.endsWith(`/${object}/delete`)) return Response.json({ ok: true, id: object, deleted: true });
     calls.push({ url, ...init });
     if (init.method === "GET") return new Response(blob);
     if (init.method === "PUT") {
@@ -43,7 +44,7 @@ function fake(options = {}) {
     assert.equal(file.name, "blob.bin");
     assert.equal(file.type, "application/octet-stream");
     blob = new Uint8Array(await file.arrayBuffer());
-    return Response.json({ storage_id: object, storage_url: "https://other.invalid/donotuse", sha256_hash: sha(blob), bytes: blob.length });
+    return Response.json({ storage_id: object, storage_url: "https://other.invalid/donotuse", sha256_hash: sha(blob), bytes: blob.length, delete_token: "d".repeat(64) });
   };
   return { calls, options: approved({ ...options, fetch }), blob: () => blob };
 }
@@ -235,20 +236,20 @@ test("a slow line has its time, a silent store is given up, and one that refuses
   t.after(() => new Promise((done) => { server.close(done); server.closeAllConnections(); }));
   const url = `http://127.0.0.1:${server.address().port}/store`;
   const offer = { ...(await storage.offer("large.bin", data, { provider: "webdav" })) };
-  // Nothing may move for 250 ms here, and each of these takes four times that.
-  const options = (seconds) => ({ ...approved({ provider: "webdav", url }), fetch: direct(250), seconds });
+  // Nothing may stand still for a second here, and each of these takes more than twice that.
+  const options = (seconds) => ({ ...approved({ provider: "webdav", url }), fetch: direct(1000), seconds });
   let stored;
   answer = async (req, res) => {
     const parts = [];
     for await (const part of req) parts.push(part);
     stored = Buffer.concat(parts);
-    await pause(1000);
+    await pause(2500);
     res.writeHead(201).end();
   };
   const packet = await storage.pack(data, offer, options(10));
   assert.equal(sha(stored), packet.blob_sha256);
   answer = async (req, res) => {
-    for (let at = 0; at < stored.length; at += 2048) { res.write(stored.subarray(at, at + 2048)); await pause(120); }
+    for (let at = 0; at < stored.length; at += 2048) { res.write(stored.subarray(at, at + 2048)); await pause(300); }
     res.end();
   };
   assert.deepEqual(await storage.unpack(offer, packet, options(10)), data);
@@ -258,7 +259,7 @@ test("a slow line has its time, a silent store is given up, and one that refuses
     await assert.rejects(made, why);
     assert.ok(performance.now() - began < most, "given up in time");
   };
-  await stops(storage.unpack(offer, packet, options(10)), /Could not fetch/, 3000);
+  await stops(storage.unpack(offer, packet, options(10)), /Could not fetch/, 6000);
   answer = async (req, res) => { for (;;) { res.write("x"); await pause(50); if (res.destroyed) return; } };
   await stops(storage.unpack(offer, packet, options(1)), /did not finish in 1 s\. Raise --timeout at both ends/, 5000);
   answer = async (req, res) => { req.resume(); await new Promise((done) => req.on("end", done)); res.writeHead(429).end(blob.subarray(0, 100)); };
@@ -482,4 +483,184 @@ test("a local transport never uses storage or sends a large offer, even when all
   assert.equal(accepted, false);
   assert.deepEqual(sent.map((frame) => frame.kind), ["decline"]);
   assert.equal(calls.length, 0);
+});
+
+/** An API on loopback that answers as AiSense Storage does, reached as the program reaches it. */
+async function api(t) {
+  const store = { objects: new Map(), seen: [], tokens: new Map(), answer: null, given: (token) => ({ delete_token: token, delete_url: "https://other.invalid/donotuse" }) };
+  const server = createServer(async (req, res) => {
+    store.seen.push({ method: req.method, url: req.url, authorization: req.headers.authorization, length: req.headers["content-length"], type: req.headers["content-type"] });
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    const body = Buffer.concat(parts);
+    const json = (status, value) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
+    if (req.url === "/store/max_downloads/3") {
+      const form = await new Response(body, { headers: req.headers }).formData();
+      const blob = Buffer.from(await form.get("file").arrayBuffer());
+      const [object, token] = [randomUUID(), randomBytes(32).toString("hex")];
+      store.objects.set(object, blob);
+      store.tokens.set(object, token);
+      return json(200, { storage_id: object, sha256_hash: sha(blob), bytes: blob.length, ...store.given(token) });
+    }
+    const [, , object, action, digest] = req.url.split("/");
+    if (req.method === "GET") {
+      const blob = store.objects.get(object);
+      return blob && action === "sha256" && sha(blob) === digest ? res.end(blob) : json(404, { error: "Storage id unknown" });
+    }
+    if (store.answer) return store.answer(res, object);
+    if (action !== "delete" || body.length || req.headers.authorization !== "Bearer " + store.tokens.get(object)) return json(403, { error: "no" });
+    store.objects.delete(object);
+    return json(200, { ok: true, id: object, deleted: true });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => new Promise((done) => { server.close(done); server.closeAllConnections(); }));
+  store.url = `http://127.0.0.1:${server.address().port}/store`;
+  const reach = direct();
+  // The address of AiSense Storage is fixed in the program, so the request is turned to loopback on its way.
+  store.options = (provider) => ({ provider, url: store.url, authorization: "Basic b3duZXI6cGFzcw==", allowStorage: true,
+    fetch: (url, init) => reach(url.replace("https://aisenseapi.com/services/v1/storage", store.url), init) });
+  store.deletions = () => store.seen.filter(({ url }) => url.endsWith("/delete"));
+  return store;
+}
+
+/** A send to a partner who answers decision to the offer, fetches the object and answers last. What was told is gathered. */
+function sending(t, path, store) {
+  const told = { out: "", err: "", frames: [], rows: [] };
+  for (const [stream, name] of [[process.stdout, "out"], [process.stderr, "err"]]) {
+    const write = stream.write.bind(stream);
+    t.mock.method(stream, "write", (text, ...rest) => { told[name] += text; return write(text, ...rest); });
+  }
+  const send = async (last, { provider = "aisense", decision = "accept", timeout = 60, options = store.options(provider), fetches = true } = {}) => {
+    Object.assign(told, { out: "", err: "", frames: [], rows: [] });
+    const link = Object.assign(Object.create(Link.prototype), {
+      key: partnerKey, partner: "pc", followsInbox: true, readers: [], async beforeOffer() {}, async keepInbox() {}, async settle() { return []; },
+      async send(frame) { told.frames.push(frame); },
+      async wait(kinds, seconds, offer) {
+        if (kinds.includes("accept")) return storage.control(decision, offer);
+        if (fetches) assert.deepEqual(await storage.unpack(offer, told.frames.at(-1), approved(options)), data);
+        if (last instanceof Error) throw last;
+        return storage.control(last, offer);
+      },
+    });
+    return sendFile(link, null, path, timeout, { event: (name, frame, more) => told.rows.push([name, more]) }, options);
+  };
+  // The token is for the sender's process and the store, and nothing else gets it.
+  const noToken = () => {
+    for (const token of store.tokens.values()) assert.ok(!JSON.stringify(told).includes(token));
+  };
+  return { send, told, noToken };
+}
+
+test("the encrypted file is deleted when the partner has answered, and the token is told to nobody else", async (t) => {
+  const path = join(temp(t), "large.bin");
+  writeFileSync(path, data);
+  const store = await api(t);
+  const { send, told, noToken } = sending(t, path, store);
+  for (const provider of ["aisense", "custom"]) {
+    for (const last of ["saved", "failed"]) {
+      store.seen.length = 0;
+      if (last === "saved") {
+        assert.equal(await send(last, { provider }), true);
+        assert.match(told.out, /\nReceived by pc: .*\nThe encrypted file is deleted from the storage service\.\n$/);
+      } else {
+        await assert.rejects(send(last, { provider }), /could not save and check the file/);
+        assert.match(told.out, /\nThe encrypted file is deleted from the storage service\.\n$/);
+      }
+      assert.deepEqual(told.rows.slice(-2).map(([name]) => name), [last === "saved" ? "saved_receipt" : "failed_by_peer", "object_deleted"]);
+      const packet = told.frames.at(-1);
+      assert.deepEqual(store.seen.map(({ method, url }) => [method, url]), [["POST", "/store/max_downloads/3"],
+        ["GET", `/store/${packet.object}/sha256/${packet.blob_sha256}`], ["POST", `/store/${packet.object}/delete`]]);
+      // The token takes the place of the owner's own authorization for the deletion, and of nothing else.
+      const own = provider === "custom" ? "Basic b3duZXI6cGFzcw==" : undefined;
+      assert.deepEqual(store.seen.map(({ authorization }) => authorization), [own, own, "Bearer " + store.tokens.get(packet.object)]);
+      assert.deepEqual([store.seen.at(-1).length, store.seen.at(-1).type], ["0", undefined]);
+      assert.equal(store.objects.size, 0);
+      assert.equal(told.err, "");
+      noToken();
+    }
+  }
+});
+
+test("without an answer, or in a store of the owner's, the encrypted file is left", async (t) => {
+  const dir = temp(t);
+  const path = join(dir, "large.bin");
+  writeFileSync(path, data);
+  const store = await api(t);
+  const { send, told } = sending(t, path, store);
+  // The partner may still be fetching it, and a file that arrives unconfirmed is better than one that does not.
+  for (const last of [new Error("Timed out."), new ChannelGone("gone")]) {
+    await assert.rejects(send(last), /Saving is not confirmed/);
+    assert.equal(told.rows.at(-1)[0], "data_sent");
+  }
+  assert.equal(store.objects.size, 2);
+  assert.deepEqual(store.deletions(), []);
+  store.seen.length = 0;
+  for (const decision of ["decline", "saved"]) assert.equal(await send("saved", { decision }), decision === "saved");
+  assert.deepEqual(store.seen, []);
+  const shared = join(dir, "shared");
+  mkdirSync(shared);
+  const folder = { ...optionsFor({}, partnerKey, { AAMIO_BIG_FILES_STORAGE: "folder", AAMIO_STORAGE_DIR: shared }), allowStorage: true };
+  assert.equal(await send("saved", { options: folder }), true);
+  assert.deepEqual(readdirSync(shared), [told.frames.at(-1).object]);
+  const methods = [];
+  const dav = { ...store.options("webdav"), fetch: async (url, { method }) => { methods.push(method); return new Response(null, { status: 201 }); } };
+  assert.equal(await send("saved", { options: dav, fetches: false }), true);
+  assert.deepEqual(methods, ["PUT"]);
+  assert.equal(told.err, "");
+  assert.doesNotMatch(told.out, /The encrypted file/);
+});
+
+test("a deletion that does not go through changes nothing", async (t) => {
+  const path = join(temp(t), "large.bin");
+  writeFileSync(path, data);
+  const store = await api(t);
+  const { send, told, noToken } = sending(t, path, store);
+  const says = (body, status = 200) => (res, object) => res.writeHead(status, status === 302 ? { Location: store.url } : {}).end(body.replace("NAME", object));
+  const unconfirmed = "The storage service did not confirm the deletion.";
+  for (const [answer, why, timeout] of [
+    [says("no", 403), "The storage service answered with HTTP 403."], [says("", 500), "The storage service answered with HTTP 500."],
+    [says("", 302), "The storage service answered with HTTP 302."],
+    [says("<html>Welcome</html>"), unconfirmed], [says("", 204), unconfirmed], [says("[true]"), unconfirmed], [says("null"), unconfirmed],
+    [says('{"ok":true,"id":"NAME","deleted":false}'), unconfirmed], [says('{"ok":true,"deleted":true}'), unconfirmed],
+    [says('{"ok":true,"id":"x","deleted":true}'), unconfirmed], [says('{"ok":true,"id":"NAME","deleted":1}'), unconfirmed],
+    [(res) => res.destroy(), "Could not complete the request to the storage service."],
+    [() => {}, "The storage service did not answer in 2 s.", 3],
+  ]) {
+    store.answer = answer;
+    store.seen.length = 0;
+    store.objects.clear();
+    assert.equal(await send("saved", { timeout }), true, why);
+    assert.equal(told.err, `The encrypted file is not deleted from the storage service. ${why} It stays there until it expires.\n`);
+    assert.match(told.out, /\nReceived by pc: .*\n$/);
+    assert.deepEqual(told.rows.at(-1), ["object_left", { detail: why }]);
+    assert.equal(store.deletions().length, 1);
+    assert.equal(store.objects.size, 1);
+    noToken();
+  }
+});
+
+test("only a token as the store makes them is sent, once, and to the store that gave it", async (t) => {
+  const path = join(temp(t), "large.bin");
+  writeFileSync(path, data);
+  const store = await api(t);
+  const { send, told } = sending(t, path, store);
+  const good = "ab".repeat(32);
+  for (const token of [undefined, null, "", good.slice(1), good + "0", good.toUpperCase(), "g".repeat(64), good + "\n", good + "\r\nX-Other: 1", 5, [good]]) {
+    store.given = () => ({ delete_token: token });
+    assert.equal(await send("saved"), true);
+    assert.equal(told.err, "The encrypted file is not deleted from the storage service. The storage service gave no token to delete it with. It stays there until it expires.\n");
+  }
+  assert.deepEqual(store.deletions(), []);
+  store.given = (token) => ({ delete_token: token });
+  const timeouts = t.mock.method(AbortSignal, "timeout").mock;
+  const options = { ...approved(store.options("custom")), seconds: 150 };
+  const packet = await storage.pack(data, await storage.offer("large.bin", data, options), options);
+  assert.ok(!JSON.stringify(packet).includes(store.tokens.get(packet.object)));
+  for (const [given, other] of [[{ ...packet }, options], [packet, { ...options, url: "https://other.invalid/store" }], [packet, { ...options, provider: "aisense" }]]) {
+    await assert.rejects(storage.remove(given, other), { reason: "wrong_transfer" });
+  }
+  assert.deepEqual(store.deletions(), []);
+  assert.equal(await storage.remove(packet, options), true);
+  assert.deepEqual(timeouts.calls.slice(-2).map(({ arguments: [ms] }) => ms), [150_000, 15_000], "a slow store is not waited for as long as an upload");
+  assert.equal(store.objects.has(packet.object), false);
 });
