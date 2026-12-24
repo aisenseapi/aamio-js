@@ -15,8 +15,9 @@ The same number as the Python and PHP editions' 0.5.2.
 - When no answer comes the copy is left until it expires, since the partner may still be fetching it.
 - The token that deletes the copy stays in the program that sent the file. It is never sent to the partner, shown, logged
   or saved.
-- A deletion that does not go through changes neither the transfer nor its exit code. The terminal says why. The log has
-  two new events, `object_deleted`, and `object_left` with the reason.
+- A deletion that is not confirmed changes neither the transfer nor its exit code. The terminal says why, and that the
+  copy may remain until it expires. The log has two new events, `object_deleted`, and `deletion_unconfirmed` with the
+  reason.
 - A page that sends with `aamio-files/storage` deletes the copy with the new `remove(packet, options)`, where the packet is
   the one `pack` returned.
 - WebDAV and a shared folder are yours to clean up, as before.

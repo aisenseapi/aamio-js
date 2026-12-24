@@ -151,6 +151,8 @@ export async function remove(object, token, options) {
   } catch {
     // Never reproduce an untrusted response.
   }
-  if (result?.id !== object || result.deleted !== true) throw new Error("The storage service did not confirm the deletion.");
+  // ok is not asked for, but one that is there must not say the opposite.
+  const { id, deleted, ok = true } = result ?? {};
+  if (id !== object || deleted !== true || ok !== true) throw new Error("The storage service did not confirm the deletion.");
   return true;
 }

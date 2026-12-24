@@ -103,14 +103,19 @@ export async function pack(data, agreement, options = {}) {
 /**
  * Delete what pack uploaded, when the partner has answered saved or failed. Give the packet pack returned, in the same
  * process and with the same options. Without an answer leave it until it expires: the partner may still be fetching it.
- * True when the store has confirmed it, and false for webdav and folder, where the owner cleans up.
+ * True when the store has confirmed it, and false for webdav and folder, where the owner cleans up. The store is asked once
+ * for a packet, however often this is called, and again only after an attempt that failed.
  */
 export async function remove(packet, options = {}) {
   options = { ...options };
   const made = uploads.get(packet);
   // The token goes to the store that gave it, and to no other.
   if (!made || made.base !== storageBase(options)) throw new Invalid("wrong_transfer", "This was not uploaded to this storage from here.");
-  return removeObject(made.object, made.token, options);
+  made.removed ??= removeObject(made.object, made.token, options).catch((error) => {
+    made.removed = null;
+    throw error;
+  });
+  return made.removed;
 }
 
 /** Download only from the locally selected provider. Send saved only after the returned bytes are persisted and checked. */

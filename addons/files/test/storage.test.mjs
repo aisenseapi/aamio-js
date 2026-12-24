@@ -610,31 +610,34 @@ test("without an answer, or in a store of the owner's, the encrypted file is lef
   assert.doesNotMatch(told.out, /The encrypted file/);
 });
 
-test("a deletion that does not go through changes nothing", async (t) => {
+test("a deletion that is not confirmed changes nothing", async (t) => {
   const path = join(temp(t), "large.bin");
   writeFileSync(path, data);
   const store = await api(t);
   const { send, told, noToken } = sending(t, path, store);
   const says = (body, status = 200) => (res, object) => res.writeHead(status, status === 302 ? { Location: store.url } : {}).end(body.replace("NAME", object));
   const unconfirmed = "The storage service did not confirm the deletion.";
-  for (const [answer, why, timeout] of [
+  for (const [answer, why, timeout, left = 1] of [
     [says("no", 403), "The storage service answered with HTTP 403."], [says("", 500), "The storage service answered with HTTP 500."],
     [says("", 302), "The storage service answered with HTTP 302."],
     [says("<html>Welcome</html>"), unconfirmed], [says("", 204), unconfirmed], [says("[true]"), unconfirmed], [says("null"), unconfirmed],
     [says('{"ok":true,"id":"NAME","deleted":false}'), unconfirmed], [says('{"ok":true,"deleted":true}'), unconfirmed],
     [says('{"ok":true,"id":"x","deleted":true}'), unconfirmed], [says('{"ok":true,"id":"NAME","deleted":1}'), unconfirmed],
+    [says('{"ok":false,"id":"NAME","deleted":true}'), unconfirmed], [says('{"ok":null,"id":"NAME","deleted":true}'), unconfirmed],
     [(res) => res.destroy(), "Could not complete the request to the storage service."],
+    // The copy is gone and the word of it is lost, so nobody here knows: it must not be said to be there.
+    [(res, object) => { store.objects.delete(object); res.destroy(); }, "Could not complete the request to the storage service.", undefined, 0],
     [() => {}, "The storage service did not answer in 2 s.", 3],
   ]) {
     store.answer = answer;
     store.seen.length = 0;
     store.objects.clear();
     assert.equal(await send("saved", { timeout }), true, why);
-    assert.equal(told.err, `The encrypted file is not deleted from the storage service. ${why} It stays there until it expires.\n`);
+    assert.equal(told.err, `Deletion of the encrypted file was not confirmed. ${why} The copy may remain until it expires.\n`);
     assert.match(told.out, /\nReceived by pc: .*\n$/);
-    assert.deepEqual(told.rows.at(-1), ["object_left", { detail: why }]);
+    assert.deepEqual(told.rows.at(-1), ["deletion_unconfirmed", { detail: why }]);
     assert.equal(store.deletions().length, 1);
-    assert.equal(store.objects.size, 1);
+    assert.equal(store.objects.size, left);
     noToken();
   }
 });
@@ -648,7 +651,7 @@ test("only a token as the store makes them is sent, once, and to the store that 
   for (const token of [undefined, null, "", good.slice(1), good + "0", good.toUpperCase(), "g".repeat(64), good + "\n", good + "\r\nX-Other: 1", 5, [good]]) {
     store.given = () => ({ delete_token: token });
     assert.equal(await send("saved"), true);
-    assert.equal(told.err, "The encrypted file is not deleted from the storage service. The storage service gave no token to delete it with. It stays there until it expires.\n");
+    assert.equal(told.err, "Deletion of the encrypted file was not confirmed. The storage service gave no token to delete it with. The copy may remain until it expires.\n");
   }
   assert.deepEqual(store.deletions(), []);
   store.given = (token) => ({ delete_token: token });
@@ -663,4 +666,24 @@ test("only a token as the store makes them is sent, once, and to the store that 
   assert.equal(await storage.remove(packet, options), true);
   assert.deepEqual(timeouts.calls.slice(-2).map(({ arguments: [ms] }) => ms), [150_000, 15_000], "a slow store is not waited for as long as an upload");
   assert.equal(store.objects.has(packet.object), false);
+});
+
+test("remove deletes once for a packet, however often it is called, and again only after one that failed", async (t) => {
+  const store = await api(t);
+  const options = approved(store.options("custom"));
+  const packed = async () => storage.pack(data, await storage.offer("large.bin", data, options), options);
+  const packet = await packed();
+  const remove = () => storage.remove(packet, options);
+  store.answer = (res) => res.destroy();
+  for (const outcome of await Promise.allSettled([remove(), remove()])) assert.match(outcome.reason?.message, /Could not complete the request/);
+  assert.equal(store.deletions().length, 1);
+  store.answer = null;
+  assert.deepEqual(await Promise.all([remove(), remove()]), [true, true]);
+  assert.equal(await remove(), true);
+  assert.equal(store.deletions().length, 2);
+  assert.equal(store.objects.size, 0);
+  await assert.rejects(storage.remove(packet, { ...options, url: "https://other.invalid/store" }), { reason: "wrong_transfer" });
+  // A confirmation need not say ok.
+  store.answer = (res, id) => res.end(JSON.stringify({ id, deleted: true }));
+  assert.equal(await storage.remove(await packed(), options), true);
 });
