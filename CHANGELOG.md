@@ -4,6 +4,17 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.19 - 2026-12-27
+
+- A message that `aamio carry export` in the Python client wrote to a file is left alone by this runtime when the two
+  share a home. It waits for its receipt or for its time to run out. Before, the first round here gave it up as unknown
+  while the file was on its way, and the file could not be written again. `aamio transport list` and the local status no
+  longer count it.
+- What a transport writes on standard error goes to the log at most 64 KiB a minute. The rest is counted, and the log
+  says how much was left out when the minute is over or the process has ended. The last lines are always kept,
+  also a last one without a line end.
+- The README's example of a longer window uses a transport this client has.
+
 ## 0.8.18 - 2026-12-22
 
 - `aamio contact inspect` takes a link that comes with two byte order marks before it. Windows PowerShell 5.1 sends one
