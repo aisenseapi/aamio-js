@@ -985,11 +985,11 @@ npx aamio send nordlys "over the local network"
 
 The partner binds your key the same way. Only the process that owns the home runs a transport: `aamio serve`, or `aamio send` and `aamio read --wait` while they run, so the other side has to run one of them to answer. A send says `confirmed` when the receipt came, `handed_over` when every frame went out and no receipt came within the wait, `queued` when it still waits for room on the medium, and `unknown` when it is over without a receipt. When a receipt of kind 3 or 4 ended it, `ended` says why: `not_stored` when the partner never stored it, so it can go again as a new message, and `session_unknown` or `session_unknown_other` when the partner no longer knew the session, so it may have arrived. `carry_not_sent` means the partner gave no challenge in time, and nothing was sent. `aamio transport list` shows the transports enabled here, the profiles, which partner goes over which, and how each message that was carried ended.
 
-A profile sets how: sealed unless you choose otherwise, how long a session lives, and how long a challenge waits for its answer. `--readable` signs without sealing, so everyone who hears the medium can read what goes under it, and such a profile is only made when you ask for one. A slow medium needs a longer window. Over sound a challenge and its answer take about a minute in the air:
+A profile sets how: sealed unless you choose otherwise, how long a session lives, and how long a challenge waits for its answer. `--readable` signs without sealing, so everyone who hears the medium can read what goes under it, and such a profile is only made when you ask for one. A slow medium needs a longer window. Over sound, in aamio-python for now, a challenge and its answer take about a minute in the air. This makes a profile with a longer window and binds a partner with it:
 
 ```bash
-npx aamio transport profile add sound --window 480 --lifetime 3600
-npx aamio transport bind nordlys earshot-link --profile sound
+npx aamio transport profile add slow --window 480 --lifetime 3600
+npx aamio transport bind nordlys lan --profile slow
 ```
 
 The runtime says so in attention when a profile's window is too short for the medium it is used on. Over MCP a send waits thirty seconds at most; when a session takes longer than that, the answer says when the ask for one is due to be answered, and a send after that uses it.
