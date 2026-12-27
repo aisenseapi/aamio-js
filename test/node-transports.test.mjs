@@ -661,6 +661,22 @@ test("follow-up finding 2, through the runtime: a message written readable is gi
   assert.ok(notes[0].channel === "lan" && notes[0].what.includes(key) && notes[0].what.includes("sealed"), JSON.stringify(notes));
 });
 
+test("a message exported as a file by aamio-python is left as it is: it waits while the transport runs, and is not in the outbox here", async (t) => {
+  const { a, b } = await homes(t);
+  const service = a.transportService();
+  const state = service.carry();
+  // As aamio carry export keeps it: a session without a challenge, sealed, with its one try used.
+  const session = state.oneWay(b.keys.publicRaw, Math.floor(Date.now() / 1000) + 3600);
+  state.send(b.keys.publicRaw, session, bytes("as a file"), profile({ mode: "sealed", challenge: false, acceptUnchallenged: true }), { most: 1 });
+  const key = mark(b.keys.publicRaw, session, 1);
+  assert.deepEqual(service.outbox(), [], "aamio carry list says how it stands");
+  await b.startTransports();
+  const sent = await a.send("b", { text: "over the transport" });
+  assert.equal(sent.status, "confirmed", JSON.stringify(sent));
+  assert.deepEqual([state.outcome(key), service.outbox()], ["waiting", [{ mark: sent.mark, outcome: "confirmed" }]]);
+  assert.deepEqual((await transports.listing(a)).outbox, [{ mark: sent.mark, outcome: "confirmed" }]);
+});
+
 test("follow-up finding 4, through the runtime: a carrier state closed after a failed write is said, and the read goes on", async (t) => {
   // The read handed over what the state held in memory, and then could not mark it as taken.
   const made = await takenInUnread(t, ["kept through a failed write"]);

@@ -1161,7 +1161,8 @@ export class Service {
   /** What was sent over a transport, as aamio transport list shows it: mark and outcome, oldest first. */
   outbox() {
     const state = this.carry();
-    return Object.keys(state.durable.outbox).map((key) => ({ mark: key, outcome: state.outcome(key) }));
+    // A message exported as a file is not a transport's: aamio carry list, in aamio-python, says how it stands.
+    return Object.keys(state.durable.outbox).filter((key) => state.oneWayDeadline(key) === null).map((key) => ({ mark: key, outcome: state.outcome(key) }));
   }
 
   /**

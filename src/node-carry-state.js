@@ -348,6 +348,17 @@ export class CarryState {
     return session;
   }
 
+  /**
+   * The deadline of a message of this party's that went in a session without a challenge (A6.4), as one exported as a
+   * file does (aamio carry export, in aamio-python), or null for one in a session with a challenge.
+   */
+  oneWayDeadline(key) {
+    const pair = key.slice(0, key.lastIndexOf(":"));
+    if (!Object.hasOwn(this.durable.outgoing, pair)) return null;
+    const { answered, deadline } = this.durable.outgoing[pair];
+    return answered ? null : deadline;
+  }
+
   /** An envelope sent before, for a receipt to be matched against. */
   rememberSent(partnerPk, session, counter, envelope, most = TRIES_DEFAULT) {
     this.#check();

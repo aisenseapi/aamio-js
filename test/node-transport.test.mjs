@@ -696,6 +696,44 @@ test("follow-up finding 2: bytes written readable are not taken up under a seale
   }
 });
 
+test("a message exported as a file waits for its receipt, and no carrier takes it up", async () => {
+  // aamio carry export, in aamio-python, keeps the message in a session without a challenge, its one try used. In a home
+  // this runtime took over, the carrier gave it up at its first round: unknown while the file was still on its way, and
+  // its bytes gone, so the file could not be written again (27 December 2026).
+  const clock = new Clock();
+  const root = mkdtempSync(join(tmpdir(), "aamio-carry-file-"));
+  try {
+    const file = join(root, "a.json");
+    const atA = new CarryState(A, file);
+    const atB = new CarryState(B);
+    atA.send(B.publicRaw, openedPair(atA, atB), bytes("over the transport"), readable, { most: 3 });
+    const [over] = Object.keys(atA.durable.outbox);
+    const asFile = profile({ mode: "sealed", challenge: false, acceptUnchallenged: true });
+    const session = atA.oneWay(B.publicRaw, NOW + 3600);
+    const envelope = atA.send(B.publicRaw, session, bytes("as a file"), asFile, { most: 1 });
+    const key = mark(B.publicRaw, session, 1);
+    const state = new CarryState(A, file);
+    assert.deepEqual([state.oneWayDeadline(over), state.oneWayDeadline(key)], [null, NOW + 3600]);
+    const said = [];
+    const medium = new Medium(1000);
+    const carrier = new Carrier(state, medium, readable, [B.publicRaw], { clock: clock.read, wall: () => NOW, retrySeconds: 2, note: (line) => said.push(line), log: (line) => said.push(line) });
+    assert.deepEqual([...carrier.messages.keys()], [over], "the message over the transport is taken up, the file's is not");
+    for (let round = 0; round < 3; round++) {
+      await carrier.pump(0);
+      clock.now += 2.1;
+    }
+    assert.ok(medium.given.length > 0 && !said.some((line) => line.includes(key)), JSON.stringify(said));
+    const kept = new CarryState(A, file);
+    assert.deepEqual([kept.outcome(key), Buffer.from(keptEnvelope(kept, key))], ["waiting", Buffer.from(envelope)], "it waits, with the bytes of its file");
+    // The receipt that comes back as a file confirms it.
+    const [, receipt] = atB.deliver(envelope, [A.publicRaw], asFile, 1, NOW);
+    kept.deliver(receipt, [B.publicRaw], asFile, 1, NOW);
+    assert.equal(kept.outcome(key), "confirmed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /** A carrier of A's whose profile for the partner is read each time, a message sent in it, and what it was told. */
 function withChangingProfile(room) {
   const clock = new Clock();

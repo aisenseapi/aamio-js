@@ -127,6 +127,11 @@ export class Carrier {
     this.counter = 0;
     const knownSet = new Set(known.map(toHex));
     for (const [key, pk, session, , envelope] of state.unconfirmed()) {
+      // A message in a session without a challenge went as a file (aamio carry export, in aamio-python) and waits for the
+      // receipt that comes back the same way. The export has used its one try, so taken up here it was given up at once:
+      // its outcome was unknown while the file was still on its way, and the file could not be written again (27 December
+      // 2026).
+      if (state.oneWayDeadline(key) !== null) continue;
       // Sent before this process started: taken up with the same bytes and the tries that are left, when they were
       // written as the partner's profile says now (B5).
       if (knownSet.has(toHex(pk)) && this.#fitsProfile(key, pk, envelope)) this.messages.set(key, { envelope, pk, session, next: clock() });
