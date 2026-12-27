@@ -443,6 +443,97 @@ test("a transport that lets SIGTERM pass is killed all the same after five secon
   }
 });
 
+/**
+ * A transport that writes on standard error what a frame asks for, as JSON in the frame: write, a list of [name, lines,
+ * bytes], each line that many bytes with its end, and last, words without a line end that it ends after.
+ */
+const LOUD = `"use strict";
+const { writeSync } = require("node:fs");
+const { createInterface } = require("node:readline");
+const say = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+let read = 0;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.t === "hello") {
+    say({ t: "describe", name: "loud", version: "0.1.0", aamio_addon: 3, medium: "loud",
+      properties: { max_frame_up: 1200, max_frame_down: 1200, rate_up: 1000000, rate_down: 1000000, direction: "duplex", addressing: "none",
+        link_ack: false, airtime: null, metadata_visible_to: "range", medium_encrypts: false } });
+    say({ t: "ready", credit: 8, sends_read: 0 });
+  } else if (message.t === "send") {
+    const asked = JSON.parse(Buffer.from(message.frame, "base64url").toString("utf8"));
+    for (const [name, lines, bytes] of asked.write) {
+      for (let i = 1; i <= lines; i++) {
+        const words = Buffer.from((name + " " + i + " ").padEnd(bytes - 1, "x") + "\\n");
+        for (let at = 0; at < words.length;) at += writeSync(2, words, at);
+      }
+    }
+    if (asked.last) {
+      writeSync(2, asked.last);
+      process.exit(3);
+    }
+    say({ t: "sent", id: message.id });
+    say({ t: "ready", credit: 8, sends_read: ++read });
+  } else if (message.t === "stop") {
+    process.exit(0);
+  }
+}).on("close", () => process.exit(0));
+`;
+
+test("standard error goes to the log at most 64 KiB a minute, and what the log had no room for is counted and said", async () => {
+  // The contract says so (B3) and this host held no such limit, so a transport in trouble could fill the log with one line
+  // over and over (27 December 2026).
+  const clock = new Clock();
+  const logged = [];
+  const transport = new TransportProcess("loud", "0.1.0", [process.execPath, "-e", LOUD], tmpdir(), environment([], baseEnv),
+    { clock: clock.read, log: (line) => logged.push(line), describeSeconds: 30 });
+  /** Has the transport write, and waits until its last line has come: the last lines are kept whatever room the log has. */
+  const write = async (...lines) => {
+    const id = transport.send(bytes(JSON.stringify({ write: lines })));
+    const last = `${lines.at(-1)[0]} ${lines.at(-1)[1]} `;
+    const until = Date.now() + 10_000;
+    while (!transport.lastWords.at(-1)?.startsWith(last) || transport.status(id) !== "sent") {
+      assert.ok(Date.now() < until, `${last}never came`);
+      await transport.poll(20);
+    }
+  };
+  /** The log as the first words of each line, and what is said of what was dropped whole. */
+  const said = () => logged.splice(0).map((line) => (line.includes(" x") ? line.slice("transport loud: ".length, line.indexOf(" x")) : line));
+  const dropped = (count) => `transport loud: ${count} bytes of standard error dropped in the last minute`;
+  const numbered = (name, count) => Array.from({ length: count }, (_, i) => `${name} ${i + 1}`);
+  try {
+    await transport.start("0.0.0-test", "node", tmpdir());
+    await waitForRoom(transport);
+    await write(["first", 100, 1000]);
+    assert.deepEqual(said(), numbered("first", 65), "65 lines of 1000 bytes fit in 65536, and the next does not");
+    clock.now += 59;
+    transport.checkTime();
+    assert.deepEqual(said(), [], "the minute is not over");
+    clock.now += 1;
+    transport.checkTime();
+    transport.checkTime();
+    assert.deepEqual(said(), [dropped(35_000)], "said once when the minute is over, with nothing more written");
+    await write(["second", 64, 1024]);
+    assert.deepEqual(said(), numbered("second", 64), "the next minute has all its room, to the last byte");
+    clock.now += 60;
+    await write(["long", 1, 200_000], ["after", 1, 1000]);
+    assert.deepEqual(said(), ["after 1"], "a line longer than a minute's room is dropped whole, and its end is no line of its own");
+    clock.now += 60;
+    await write(["later", 1, 1000]);
+    assert.deepEqual(said(), [dropped(200_000), "later 1"], "and it is counted whole, said before the next line");
+    clock.now += 60;
+    transport.send(bytes(JSON.stringify({ write: [["end", 100, 1000]], last: "the radio is gone" })));
+    const until = Date.now() + 10_000;
+    while (!logged.at(-1)?.endsWith("in the last minute")) {
+      assert.ok(Date.now() < until, `the count was never said: ${JSON.stringify(logged.at(-1))}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(said(), [...numbered("end", 65), "transport loud: the radio is gone", dropped(35_000)],
+      "a transport that ends within the minute is read to its end: its last words, without a line end, and then what was dropped");
+  } finally {
+    await transport.stop();
+  }
+});
+
 test("finding 6: frames that wait in the carrier make the transport hung after sixty seconds", { skip }, async () => {
   const clock = new Clock();
   const atA = new CarryState(A);

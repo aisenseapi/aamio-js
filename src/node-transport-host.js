@@ -17,6 +17,10 @@
 // and one that cannot be taken is said and left out, never a reason to stop a
 // transport that moves frames. What a transport says of a frame it could not
 // send is kept too, for the send that ends without an answer.
+//
+// Standard error goes to the log at most 64 KiB a minute (B3). What the log has
+// no room for is dropped and counted, and the count is said when the minute is
+// over or the process has ended.
 
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
@@ -28,6 +32,8 @@ import { ENVIRONMENT, textOf } from "./node-addon-process.js";
 export { textOf };
 
 export const LINE_LIMIT = 262144;
+// Standard error that goes to the log in a minute, in bytes.
+export const STDERR_PER_MINUTE = 65536;
 export const DESCRIBE_SECONDS = 10;
 export const STOP_SECONDS = 5;
 export const HANG_TIMEOUTS = 3;
@@ -117,6 +123,9 @@ export class TransportProcess {
     this.early = [];          // what the transport said before start returned, for the first poll after it
     this.said = 0;            // lines taken from the transport in all
     this.lastWords = [];      // the last lines it wrote on standard error
+    this.errorsFrom = null;   // when the minute of standard error under way began, on this clock
+    this.errorsTaken = 0;     // the bytes of it that went to the log
+    this.errorsDropped = 0;   // the bytes the log had no room for, not said yet
     this.buffer = "";
     this.properties = null;
     this.medium = null;
@@ -155,15 +164,25 @@ export class TransportProcess {
     // page: a transport in Python on Windows writes its errors in the ANSI code page (textOf).
     let errors = Buffer.alloc(0);
     this.child.stderr.on("data", (chunk) => {
+      this.#errorMinute(this.clock());
       errors = Buffer.concat([errors, chunk]);
-      if (errors.length > 65536) errors = errors.subarray(errors.length - 65536);
       let at;
       while ((at = errors.indexOf(0x0a)) !== -1) {
-        const words = textOf(errors.subarray(0, at)).trimEnd();
-        this.lastWords = [...this.lastWords, words.slice(0, 200)].slice(-3);
-        this.log(`transport ${this.name}: ${words}`);
+        this.#errorLine(errors.subarray(0, at + 1));
         errors = errors.subarray(at + 1);
       }
+      // A line longer than a minute's room is dropped whole, counted as it comes. One byte more than that room is kept of
+      // it, so its end finds no room either and never goes to the log as a line of its own.
+      const over = errors.length - STDERR_PER_MINUTE - 1;
+      if (over > 0) {
+        this.errorsDropped += over;
+        errors = errors.subarray(over);
+      }
+    });
+    this.child.stderr.on("close", () => {
+      // What it wrote last says why it ended, and needs no line end.
+      if (errors.length > 0) this.#errorLine(errors);
+      this.#sayDropped();
     });
     this.child.on("error", () => this.#arrive(["closed"]));
     this.child.on("exit", () => this.#arrive(["closed"]));
@@ -192,6 +211,37 @@ export class TransportProcess {
     const runs = this.child.exitCode === null && this.child.signalCode === null ? "its process runs" : "its process has ended";
     const said = this.said === 0 ? "it said nothing" : this.said === 1 ? "it said 1 line that was no describe" : `it said ${this.said} lines, none of them a describe`;
     return `${written}, ${runs}, and ${said}${this.lastWords.length ? `. On standard error: ${this.lastWords.join(" | ")}` : ""}`;
+  }
+
+  /**
+   * A line of standard error, to the log while the log has room for it this minute. The last lines are kept whatever room
+   * there was: they say why a transport ended.
+   */
+  #errorLine(line) {
+    const words = textOf(line).trimEnd();
+    this.lastWords = [...this.lastWords, words.slice(0, 200)].slice(-3);
+    if (this.errorsTaken + line.length > STDERR_PER_MINUTE) {
+      this.errorsDropped += line.length;
+      return;
+    }
+    this.errorsTaken += line.length;
+    this.log(`transport ${this.name}: ${words}`);
+  }
+
+  /** The next minute of standard error, when the one under way is over. */
+  #errorMinute(now) {
+    if (this.errorsFrom !== null && now - this.errorsFrom < 60) return;
+    this.#sayDropped();
+    this.errorsFrom = now;
+    this.errorsTaken = 0;
+  }
+
+  /** What the log had no room for, said once: when its minute is over, or when the process has ended. */
+  #sayDropped() {
+    if (this.errorsDropped === 0) return;
+    const dropped = this.errorsDropped;
+    this.errorsDropped = 0;
+    this.log(`transport ${this.name}: ${dropped} bytes of standard error dropped in the last minute`);
   }
 
   #arrive(item) {
@@ -311,6 +361,8 @@ export class TransportProcess {
     }
     // Also with nothing to send: a transport that cannot hear is started again (B2).
     if (reported) this.#fail(new ReportedDown("transport_down", "the transport has said down for 60 seconds"));
+    // Also when nothing more is written there: what was dropped of standard error is said when its minute is over.
+    this.#errorMinute(now);
   }
 
   /** The owner has frames that wait for room, or has none: B3.2 counts the sixty seconds from the first moment. */
