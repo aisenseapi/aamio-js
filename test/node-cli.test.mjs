@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 const bin = fileURLToPath(new URL("../bin/aamio.js", import.meta.url));
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
-function cli(home, args, input = "") {
+function cli(home, args, input = "", env = {}) {
   return spawnSync(process.execPath, [bin, ...args], {
-    input, encoding: "utf8", timeout: 30_000, env: { ...process.env, AAMIO_HOME: home },
+    input, encoding: "utf8", timeout: 30_000, env: { ...process.env, AAMIO_HOME: home, ...env },
   });
 }
 
@@ -65,7 +65,8 @@ test("serve creates an identity in the chosen home and emits only protocol messa
     { jsonrpc: "2.0", method: "notifications/initialized" },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "aamio_whoami", arguments: {} } },
   ];
-  const served = cli(unusedHome, ["--home", home, "serve"], lines.map(row => JSON.stringify(row)).join("\n") + "\n");
+  // A server listens for pokes on the board from its start: here one that nobody answers on.
+  const served = cli(unusedHome, ["--home", home, "serve"], lines.map(row => JSON.stringify(row)).join("\n") + "\n", { AAMIO_BOARD: "http://127.0.0.1:9" });
   assert.equal(served.status, 0, served.stderr);
   const answers = served.stdout.trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(answers.map(answer => answer.id), [1, 2]);

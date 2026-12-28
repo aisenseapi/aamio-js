@@ -418,6 +418,12 @@ export class Aamio {
   send(w: string, body: string | object, options?: { sign?: boolean; encryptTo?: string | null }): Promise<SendResult>;
   /** What an inbox asks of writers, read once per address. {} when it has none or it cannot be told. */
   gate(w: string): Promise<Gate>;
+  /**
+   * The gate asked for now, whatever was read before, and whether the inbox is gone: it has closed or expired. A write
+   * to an address nobody has open makes a new inbox there and is answered 201, so ask this before answering an address
+   * somebody gave you, and send nothing when gone is true. gone is false when the service did not say.
+   */
+  gateNow(w: string): Promise<{ gate: Gate; gone: boolean }>;
   /** How long w still takes writes, counted down from X-Seconds-Left on its gate, or null when the gate did not say. */
   secondsLeft(w: string): number | null;
   /** Seconds of proof of work one send may do here, or null for as long as it needs. Work estimated past it is not started. */

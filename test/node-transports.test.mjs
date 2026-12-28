@@ -207,7 +207,7 @@ test("the command line hosts the transport while read waits, and serve while it 
   stateFolder(t, dir);
   const homes = await pair(dir);
   const [portA, portB] = await freePorts(2);
-  const env = (port, peer) => ({ ...process.env, ...lanVariables(port, peer) });
+  const env = (port, peer) => ({ ...process.env, ...lanVariables(port, peer), AAMIO_BOARD: NOWHERE });
 
   const reader = start(homes.b, ["read", "--wait", "25"], env(portB, portA));
   assert.ok(await reader.up(), reader.stderr());
@@ -491,7 +491,7 @@ async function call(server, id, name, args) {
 
 test("follow-up finding 6, over MCP: aamio_read holds the same budget for what came over a transport", async (t) => {
   const made = await takenInUnread(t, [0, 1, 2].map(long));
-  const server = start(made.at.b, ["serve"], { ...process.env, ...lanVariables(...made.ports.b) }, true);
+  const server = start(made.at.b, ["serve"], { ...process.env, ...lanVariables(...made.ports.b), AAMIO_BOARD: NOWHERE }, true);
   try {
     server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } }) + "\n");
     server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");

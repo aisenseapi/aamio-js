@@ -28,6 +28,7 @@ const MODERN = "2026-07-28";
 async function writer(t, { hosted = false } = {}) {
   const fake = new FakeAamio();
   if (hosted) fake.hosted.add(ADDRESS);
+  fake.thread(ADDRESS);
   const root = await mkdtemp(join(tmpdir(), "aamio-node-readable-"));
   const dir = join(root, "home");
   await initIdentity(dir);

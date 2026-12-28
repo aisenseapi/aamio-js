@@ -875,7 +875,7 @@ test("a retry stopped at the gate says which message it was, and what an earlier
   fake.failNext(429);
   const turned = (await failed(() => sender.send("receiver", { text: "turned away by a rate window" }))).message_id;
   const before = posts(fake);
-  sender.client.planFor = async () => {
+  sender.planTo = async () => {
     throw new GateStop("This inbox requires something, a condition this client does not know how to meet, so nothing was sent.", "Update the aamio client.");
   };
   const stopped = await failed(() => sender.outboxRetry(open));

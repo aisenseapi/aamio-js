@@ -377,7 +377,7 @@ test("an answer stopped at a gate is no contact until it has left", async (t) =>
   const two = await pair(t);
   const { receiver, root } = two;
   const [postId, sent] = await two.invited();
-  receiver.client.gates.set(sent.inbox, { require: { pow: { bits: 18, covers: 1 } } });
+  two.fake.gates.set(sent.inbox, { require: { pow: { bits: 18, covers: 1 } } });
   receiver.workBudget = 0.000001;
   const stopped = await receiver.pokeAnswer(postId, "Hi.");
   assert.deepEqual([stopped.outcome, "contact_note" in stopped, await receiver.contactList()], ["never_sent", false, []], "nothing has left, so nobody is in contact");

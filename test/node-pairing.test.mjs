@@ -768,6 +768,20 @@ for (const [failure, stored] of [["network", false], ["lost", true], [429, false
   });
 }
 
+test("a step to an inbox that is gone is not sent, and ends the pairing as unreachable", async (t) => {
+  const two = await toTheCode(t);
+  const { sender: a, receiver: b, postId, code: digits, fake } = two;
+  await a.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual(await taken(b), ["heard_yes"]);
+  fake.threads.delete(two.sent.inbox);
+  const failed = await refusal(() => b.pokePair(postId, { code: digits, name: "ola" }));
+  assert.equal(failed.code, "send_failed");
+  assert.equal(fake.threads.has(two.sent.inbox), false, "no inbox is made where theirs was");
+  assert.ok((await b.pokePair(postId)).note.startsWith("A step from this side could not be delivered: the other side's reply address refused it"));
+  const held = await kept(b, postId);
+  assert.deepEqual([held.state, held.why, b.partnerList()], ["over", "unreachable", []]);
+});
+
 test("what is said while this side's yes has not reached them", async (t) => {
   const two = await toTheCode(t);
   const { sender: a, receiver: b, postId, code: digits, fake } = two;

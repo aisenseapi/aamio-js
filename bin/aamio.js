@@ -936,11 +936,10 @@ async function main() {
     // Presence lives two minutes. Once a read or a send has opened the inbox,
     // it is published again every minute and the inbox renewed before it runs
     // out, so partners keep finding this server. Nothing goes out before that.
+    // Whether the inbox is still there is asked before it is published again.
     const keepalive = setInterval(() => {
       runtime.serial(async () => {
-        if (runtime.closed || !runtime.channel("inbox")) return;
-        await runtime.ensureInbox();
-        await runtime.publishPresence();
+        if (!runtime.closed) await runtime.keepReachable();
       }).catch(() => {});
     }, 30_000);
     keepalive.unref();

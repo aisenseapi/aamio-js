@@ -136,6 +136,8 @@ const SEND_NOT_STORED = [...SEND_DETERMINISTIC, 429];
 const SEND_TRY_LATER = [429, 503];
 // How many seconds the service gave a board inbox opened by this process, beside the channel and never in state.json.
 const OPENED_FOR = new WeakMap();
+/** When the service last said that a thread of this home is there, by its channel, for this process. */
+const HEARD = new WeakMap();
 const HASH = /^[0-9a-f]{64}$/;
 // One message a channel handed over, as the channel remembers it: the hash of
 // its bytes and who signed them, the first 16 hex of sha256 of the key, or -
@@ -268,9 +270,23 @@ export const OUTBOX_NOTES = {
   attempted: "a send was attempted and its answer does not prove the message is absent, so its outcome stays unknown and nothing here can recall it",
   delivered: "the service had already stored it when this was dropped; dropping the entry does not unsend it",
   refused: "the service answered that it refused this one, so it was not stored, but the attempt did leave this machine",
+  // refused with 410. The inbox was gone, and a message for one is not posted, so whether an attempt left is not said.
+  gone: "the inbox at that address has closed or expired, so it was not stored, and nothing will be sent now",
   unknown: "a send was already away when this was dropped, so its outcome stays unknown and nothing here can recall it",
   not_found: "this outbox has no message with that id, so nothing was dropped and nothing was sent",
 };
+
+// The answer to a message for an inbox whose gate says it is gone. It stands where the service's 410 to the write would
+// stand, and the message is not posted. The service's own words at the gate are not passed on: they say that a first
+// message would open a thread there, which is what must not happen.
+const INBOX_GONE = { error: "The inbox has closed or expired." };
+
+/** A handover to an inbox that is gone stops before a channel is open that nobody is told of. */
+function stopGone(advice, w) {
+  if (!advice.gone) return;
+  const why = `the inbox at ${w} has closed or expired, so no channel was opened`;
+  throw new GateStop(`${why}. Nothing was sent.`, "Ask its owner for a new address, or hand the channel over to the partner by name once they are online.", why);
+}
 
 /**
  * What to do about a send that did not end in a stored message: whether the
@@ -288,6 +304,9 @@ export function sendAdvice(outcome, status) {
   }
   if (SEND_TRY_LATER.includes(status)) {
     return [true, `aamio declined this for now, not because of the message: ${status} is a rate window or a busy service. Do not change the content. Wait, then send the stored message again through the runtime's outbox retry rather than composing a new one.`];
+  }
+  if (status === 410 && outcome === "refused") {
+    return [false, "The inbox at that address has closed or expired, or was never opened, so the message was not delivered and will not be. Send it as a new message: to the partner by name once they are online, or to a new address from the owner. There is nothing to retry."];
   }
   if (SEND_DETERMINISTIC.includes(status)) {
     return [false, "aamio refused this and will refuse the same bytes again. Read the error, correct the request, and send the corrected one as a new message."];
@@ -1844,6 +1863,7 @@ export class NodeRuntime {
       else this.note(old.label, "open", what, old.w);
     }
     if (muted.length) outcome.muted = muted;
+    HEARD.set(inbox, this.now());
     outcome.presence = await this.publishPresence(true);
     return outcome;
   }
@@ -1895,10 +1915,73 @@ export class NodeRuntime {
     return inbox;
   }
 
+  /**
+   * The new inbox, once a read has found that the one in use is gone; null when it is there. It is opened in the read
+   * that found it out: the presence published before it names the old address, and a partner whose client asks whether
+   * an inbox is open sends nothing there. When no new one can be opened attention says so, and what the read has is
+   * handed over.
+   */
+  async inboxAgain() {
+    const inbox = this.channel("inbox");
+    if (!inbox?.gone) return null;
+    const noted = this.attention.length;
+    const said = this.attention.some((note) => note.state === "rotation_failed" && note.w === inbox.w);
+    try {
+      return await this.ensureInbox();
+    } catch (error) {
+      if (error?.code === "runtime_closed") throw error;
+      // A read that waited tries twice, and says it once.
+      if (said) this.attention = this.attention.filter((note, at) => at < noted || note.state !== "rotation_failed");
+      return null;
+    }
+  }
+
+  /**
+   * Whether the service still has this thread, asked before its address is given to somebody to write to. The service
+   * has no threads when its machine has been started again, and a client that asks whether an inbox is open sends no
+   * answer to one that is gone. It is not asked when it said within the last minute that the thread is there, and an
+   * answer that says nothing changes nothing. One that is gone is marked, so another is opened in its place.
+   */
+  async isThere(channel) {
+    if (this.now() - (HEARD.get(channel) ?? -Infinity) < PRESENCE_REFRESH) return true;
+    // Forgotten first: the time left is then known only when the service says it now.
+    this.client.forgetGate(channel.w);
+    if ((await this.client.gateNow(channel.w)).gone) {
+      this.threadGone(channel);
+      return false;
+    }
+    if (this.client.secondsLeft(channel.w) !== null) HEARD.set(channel, this.now());
+    return true;
+  }
+
+  /** The inbox as an address somebody is asked to write to: a new one when the service no longer has the old. */
+  async inboxToGive() {
+    const inbox = await this.ensureInbox();
+    // Presence is about to say it again, for two minutes. What the service said of it up to a minute ago is too old for that.
+    if (this.presenceDue()) HEARD.delete(inbox);
+    return (await this.isThere(inbox)) ? inbox : this.ensureInbox();
+  }
+
+  /**
+   * What a server does while nobody asks it for anything: the inbox renewed before it runs out, and presence published
+   * again. It reads nothing then, so before partners are pointed at the inbox it is asked whether it is there.
+   */
+  async keepReachable() {
+    if (this.channel("inbox") === null) return;
+    await (this.presenceDue() ? this.inboxToGive() : this.ensureInbox());
+    await this.publishPresence();
+  }
+
+  /** Whether presence is to be published again: it was a minute ago, or it failed and the wait after that is over. */
+  presenceDue() {
+    const now = this.now();
+    return now - this.presenceAt >= PRESENCE_REFRESH || (this.presenceFailed && now >= this.presenceRetryAt);
+  }
+
   /** Where this runtime can be reached, for PRESENCE_TTL seconds. A failure is said, and tried again after a wait that doubles. */
   async publishPresence(force = false) {
     const now = this.now();
-    if (!force && now - this.presenceAt < PRESENCE_REFRESH && !(this.presenceFailed && now >= this.presenceRetryAt)) return null;
+    if (!force && !this.presenceDue()) return null;
     const inbox = this.channel("inbox");
     if (inbox === null) return null;
     this.presenceAt = now;
@@ -2055,9 +2138,10 @@ export class NodeRuntime {
       throw runtimeError("invalid_arguments", "replyTo is a write address, 20 characters of a to z and 2 to 7");
     }
     // What the inbox asks of writers is read before anything is stored: a
-    // requirement this client cannot meet stops here, as a GateStop.
-    let advice = await this.client.planFor(w);
-    const inbox = await this.ensureInbox();
+    // requirement this client cannot meet stops here, as a GateStop. The same
+    // read says whether the inbox is there, and goes with the delivery.
+    let advice = await this.planTo(w);
+    const inbox = replyTo === null ? await this.inboxToGive() : await this.ensureInbox();
     // The answer comes to reply_to, and the partner finds the sender there
     // through presence, which lives two minutes: a send refreshes it.
     await this.publishPresence();
@@ -2079,7 +2163,7 @@ export class NodeRuntime {
       // for the same partner, and the new address means new bytes, so a new
       // outbox entry.
       const w2 = await this.addressFor(partner);
-      advice = await this.client.planFor(w2);
+      advice = await this.planTo(w2);
       entry = await this.outboxAdd(w2, partner.key, this.keys.seal(partner.key, plaintext), body, entry.id, outboxExtra);
       answer = await this.deliver(entry, advice);
     }
@@ -2185,7 +2269,7 @@ export class NodeRuntime {
     const bound = this.#boundPartner(to);
     if (bound) throw runtimeError("readable_with_key", `${bound.name} is a partner, and what goes to a partner is sealed to their key. Leave readable out: it is for an inbox whose owner holds no key, as one opened through the hosted endpoint at aamio.at`);
     const w = this.#readableAddress(to);
-    await this.client.planFor(w);
+    await this.planTo(w);
     return { w, carries: this.#secretsIn(JSON.stringify({ text, data })), hosted: this.openedVia(w) === "hosted" };
   }
 
@@ -2244,6 +2328,29 @@ export class NodeRuntime {
     return entry;
   }
 
+  /**
+   * What the gate of w asks of this message, asked for now, or gone when there is no inbox at w any more.
+   *
+   * It was read once per address and kept, since a gate never changes while its thread lives. But a write to an address
+   * nobody has open makes a new inbox there and is answered 201, so a message to an inbox its owner had closed was told
+   * as delivered and lay where nobody reads (found by aisense on 28 December 2026).
+   */
+  async planTo(w) {
+    const { gate, gone } = await this.client.gateNow(w);
+    return gone ? { bits: null, required: false, notes: [], gone: true } : gatePlan(gate, w, this.host, this.client.secondsLeft(w));
+  }
+
+  /**
+   * The work a gate asks for, put in headers, and whether the inbox is still there after it: false when it closed
+   * meanwhile. The work can take minutes. Without work the plan was made a moment ago, and nothing more is asked.
+   */
+  async workDone(entry, headers, bits) {
+    if (!bits) return true;
+    headers["X-Work"] = this.client.work(entry.w, this.keys.public, entry.envelope, bits);
+    this.stopDropped(entry);
+    return !(await this.client.gateNow(entry.w)).gone;
+  }
+
   async post(w, envelope, headers) {
     try {
       return { status: 201, result: await this.client.request("POST", "/" + w, { body: envelope, headers, expect: [201] }) };
@@ -2295,10 +2402,10 @@ export class NodeRuntime {
     let answer;
     try {
       withinBudget(advice, budget);
-      if (advice.bits) headers["X-Work"] = this.client.work(entry.w, this.keys.public, entry.envelope, advice.bits);
+      const there = !advice.gone && await this.workDone(entry, headers, advice.bits);
       // The last moment before the bytes leave: forgotten since it was written to the outbox, it stops here.
       this.stopDropped(entry);
-      answer = await this.post(entry.w, entry.envelope, headers);
+      answer = there ? await this.post(entry.w, entry.envelope, headers) : { status: 410, result: { ...INBOX_GONE } };
     } catch (error) {
       if (!(error instanceof GateStop)) throw error;
       // Nothing left this machine for this decision, unless an earlier attempt is still open.
@@ -2318,10 +2425,11 @@ export class NodeRuntime {
         const asked = gatePlan(gate, entry.w, this.host, this.client.secondsLeft(entry.w));
         withinBudget(asked, budget);
         if (asked.bits && asked.bits !== advice.bits) {
-          headers["X-Work"] = this.client.work(entry.w, this.keys.public, entry.envelope, asked.bits);
+          const there = await this.workDone(entry, headers, asked.bits);
+          this.stopDropped(entry);
           notes = [...notes, ...asked.notes.filter((n) => !notes.includes(n))];
           entry.attempts += 1;
-          answer = await this.post(entry.w, entry.envelope, headers);
+          answer = there ? await this.post(entry.w, entry.envelope, headers) : { status: 410, result: { ...INBOX_GONE } };
         }
       } catch (error) {
         if (!(error instanceof GateStop)) throw error;
@@ -2405,7 +2513,7 @@ export class NodeRuntime {
       try {
         // The first answer to a poke goes again under the turn its answer is made under, so a retry and a second call
         // for the answer never send the same entry at once, and one forgotten or settled meanwhile is not sent.
-        const again = async () => (this.outbox[entry.id] === entry && worth() ? this.deliver(entry, await this.client.planFor(entry.w)) : null);
+        const again = async () => (this.outbox[entry.id] === entry && worth() ? this.deliver(entry, await this.planTo(entry.w)) : null);
         answer = await (entry.action_key ? this.contactTurn(entry.action_key, again) : again());
       } catch (error) {
         if (error instanceof Error) {
@@ -2494,7 +2602,7 @@ export class NodeRuntime {
       }
       this.untold.delete(id);
     }
-    const said = { id, forgotten: held !== null, already_sending: !["never_sent", "not_found"].includes(outcome), outcome, note: OUTBOX_NOTES[outcome] };
+    const said = { id, forgotten: held !== null, already_sending: !["never_sent", "not_found"].includes(outcome), outcome, note: OUTBOX_NOTES[outcome === "refused" && held.last_status === 410 ? "gone" : outcome] };
     if (pairNote !== null) said.pair_note = pairNote;
     return said;
   }
@@ -2754,11 +2862,12 @@ export class NodeRuntime {
       // The gate of the inbox the address goes to, read as a send reads it,
       // and held to the budget before anything is opened: a channel was opened
       // and then left with nobody told its address (a review of 14 November 2026).
-      const advice = await this.client.planFor(replyTo);
+      const advice = await this.planTo(replyTo);
+      stopGone(advice, replyTo);
       withinBudget(advice, this.workBudget ?? null);
       this.handoverFits(key, ttl, note);
       if (!keys.includes(key)) keys.push(key);
-      handover = { replyTo, key, advice };
+      handover = { replyTo, key };
     }
     const channel = await this.openChannelThread(label, keys, ttl, gate ?? null);
     // The gate is in the answer whether or not there is one. It is not kept
@@ -2766,7 +2875,7 @@ export class NodeRuntime {
     // on this machine could only disagree with the first.
     const opened = { label, w: channel.w, expire_at: channel.expire_at, allow: keys.map((key) => this.nameForKey(key) ?? key), gate: gate ?? null };
     if (handover === null) return opened;
-    const told = await this.handOver(channel, handover.key, handover.replyTo, note, handover.advice);
+    const told = await this.handOver(channel, handover.key, handover.replyTo, note);
     return { ...opened, handed_to: this.nameForKey(handover.key) ?? handover.key, address_sent_to: handover.replyTo, ...told };
   }
 
@@ -2800,16 +2909,16 @@ export class NodeRuntime {
       name = `with-${keyHash(theirs).slice(0, 8)}`;
       if (this.channelCalled(name) !== null) name = this.freeLabel(`${name}-${Math.floor(this.now())}`);
     }
-    let advice = null;
     if (handing) {
-      advice = await this.client.planFor(replyTo);
+      const advice = await this.planTo(replyTo);
+      stopGone(advice, replyTo);
       withinBudget(advice, this.workBudget ?? null);
       this.handoverFits(theirs, ttl, note);
     }
     const channel = await this.openChannelThread(name, [theirs], ttl);
     const opened = { label: name, w: channel.w, expire_at: channel.expire_at, with: this.nameForKey(theirs) ?? theirs, address_sent_to: handing ? replyTo : null };
     if (!handing) return opened;
-    return { ...opened, ...(await this.handOver(channel, theirs, replyTo, note, advice)) };
+    return { ...opened, ...(await this.handOver(channel, theirs, replyTo, note)) };
   }
 
   /** The body that carries a channel's address, and the envelope it is sealed in. */
@@ -2846,9 +2955,10 @@ export class NodeRuntime {
    *
    * Whatever stops it, the channel is open by now, and the failure says so,
    * with the channel, and says whether anything left this machine and, of
-   * what left, whether it is known not to have arrived.
+   * what left, whether it is known not to have arrived. The gate is asked
+   * again here: the inbox can have closed while the channel was opened.
    */
-  async handOver(channel, key, replyTo, note = null, advice = null) {
+  async handOver(channel, key, replyTo, note = null) {
     const opened = { label: channel.label, w: channel.w, expire_at: channel.expire_at };
     const listed = `The channel ${channel.label} is open and listed by channel list, aamio_channels over MCP`;
     // Said of a message the service turned away or a gate stopped: it is known not to be there.
@@ -2863,7 +2973,7 @@ export class NodeRuntime {
     try {
       const [body, envelope] = this.invitation(key, channel.w, channel.expire_at, note);
       entry = await this.outboxAdd(replyTo, key, envelope, body);
-      answer = await this.deliver(entry, advice ?? await this.client.planFor(replyTo));
+      answer = await this.deliver(entry, await this.planTo(replyTo));
     } catch (error) {
       if (error instanceof GateStop) {
         error.opened = opened;
@@ -2976,7 +3086,7 @@ export class NodeRuntime {
    */
   async ensureBoardInbox(seconds = 900, fresh = false) {
     const held = this.channel("board");
-    if (!fresh && held && held.expire_at - this.now() > seconds && !held.gone) return held;
+    if (!fresh && held && held.expire_at - this.now() > seconds && !held.gone && await this.isThere(held)) return held;
     const ttl = Math.min(INBOX_TTL, Math.max(Math.floor(seconds) + 60, 900));
     let thread;
     try {
@@ -2988,6 +3098,7 @@ export class NodeRuntime {
     if (held) held.label = this.freeLabel(`board-${held.expire_at}`);
     const channel = { label: "board", read_key: thread.id, w: thread.w, expire_at: thread.expireAt, allow: ["*"], after: 0, created_at: null, instance: null, gone: false, muted: false, seen: [], seen_from: [] };
     OPENED_FOR.set(channel, Number.isInteger(thread.createdAt) && Number.isInteger(thread.expireAt) ? thread.expireAt - thread.createdAt : ttl);
+    HEARD.set(channel, this.now());
     this.state.channels.push(channel);
     try {
       await this.saveState();
@@ -3167,7 +3278,7 @@ export class NodeRuntime {
     if (typeof post.w !== "string" || !ADDRESS.test(post.w) || !isKey(String(post.key))) {
       throw runtimeError("board_failed", `post ${postId} came without a write address and a key to seal an answer to, so nothing was sent`);
     }
-    const advice = await this.client.planFor(post.w);
+    const advice = await this.planTo(post.w);
     const remaining = Math.max(0, Math.floor(Number(post.expire_at) || 0) - Math.floor(this.now()));
     const channel = await this.ensureBoardInbox(remaining + ANSWER_MARGIN);
     const conflict = this.bindPosted(post.w, post.key);
@@ -5075,7 +5186,7 @@ export class NodeRuntime {
       }
       // What the inbox asks of writers is read before anything is opened or kept: a requirement this client cannot
       // meet stops here, with nothing made, and the poke can be answered when it can be met.
-      const advice = await this.client.planFor(w);
+      const advice = await this.planTo(w);
       // The poke's inbox takes writes until the poke ends at the least, since the board keeps no post longer than the
       // inbox behind it. What it has beyond that the service says when it takes the answer.
       const remaining = Math.max(0, Math.floor(Number(record.expire_at) || 0) - Math.floor(this.now()));
@@ -5202,7 +5313,7 @@ export class NodeRuntime {
     } else if (outcome === "delivered") {
       answer.note = "Delivered to the sender's inbox, which is not the same as read. A reply comes to your board inbox at reply_to, and read shows it.";
     } else if (outcome === "refused") {
-      answer.note = "The sender's inbox refused it, so it was not stored there. This poke keeps its first answer as it was.";
+      answer.note = `The sender's inbox ${entry.last_status === 410 ? "has closed or expired" : "refused it"}, so it was not stored there. This poke keeps its first answer as it was.`;
     }
     return answer;
   }
@@ -5323,6 +5434,14 @@ export class NodeRuntime {
     this.observed.delete(channel.w);
   }
 
+  /** The service has no thread at this address any more: said once, and marked, so an inbox is opened again. */
+  threadGone(channel) {
+    if (!channel.gone) this.note(channel.label, "gone", "there is no thread at this address any more: it expired and was swept, or the service restarted and it went with it" + (channel.label === "inbox" ? ", so a new inbox is opened for the partners" : ""), channel.w);
+    channel.gone = true;
+    // The cursor belonged to that thread. The hashes are the reader's and stay.
+    this.forgetThread(channel);
+  }
+
   /**
    * One channel read. The cursor and the hashes of what is handed over are saved
    * before the caller sees a message: a crash after that redelivers nothing, and
@@ -5427,14 +5546,12 @@ export class NodeRuntime {
       return [];
     }
     if (data.exists === false) {
-      if (!channel.gone) this.note(channel.label, "gone", "there is no thread at this address any more: it expired and was swept, or the service restarted and it went with it" + (channel.label === "inbox" ? ", so a new inbox is opened for the partners" : ""), channel.w);
-      channel.gone = true;
-      // The cursor belonged to that thread. The hashes are the reader's and stay.
-      this.forgetThread(channel);
+      this.threadGone(channel);
       await this.saveRead();
       return [];
     }
     channel.gone = false;
+    HEARD.set(channel, this.now());
     const created = data.created_at ?? null;
     const expires = Number.isInteger(data.expire_at) ? data.expire_at : null;
     const instance = typeof data.instance === "string" ? data.instance : null;
@@ -5880,6 +5997,8 @@ export class NodeRuntime {
       }
       messages.push(...(await this.pollSafely(channel, 0, limit - messages.length, maxBytes)));
     }
+    const again = online ? await this.inboxAgain() : null;
+    if (again) channels.push(again);
     const inbox = this.channel("inbox");
     if (!messages.length && wait > 0 && carried) {
       await this.#waitWithTransports(carried, messages, { limit, wait, maxBytes, inbox: online && inbox && !inbox.muted ? inbox : null, channels, notAskedAfter, carriedBudget });
@@ -5902,6 +6021,8 @@ export class NodeRuntime {
         messages.push(...(await this.pollSafely(channel, 0, limit - messages.length, maxBytes)));
       }
     }
+    // Lost while this read waited.
+    if (online && wait > 0) await this.inboxAgain();
     for (const channel of notAsked) {
       this.note(channel.label, "more", `this read reached its limit of ${limit} message(s) before it asked this channel, so what waits here was not looked at. Nothing was passed over: read again for it.`, channel.w);
     }

@@ -1396,27 +1396,56 @@ export class Aamio {
    */
   async gate(w) {
     if (this.gates.has(w)) return this.gates.get(w);
+    // An inbox nobody has opened yet, a service older than gate, or no answer
+    // at all: go ahead without work, and let a 428 say what was wanted.
+    return (await this.gateNow(w)).gate;
+  }
+
+  /**
+   * The gate of w asked for now, whatever was read before, and whether the inbox is gone: { gate, gone }.
+   *
+   * The gate is also where the service says whether the inbox is there. A write to an address nobody has open makes a
+   * new inbox there and is answered 201, so an answer to an inbox its owner has closed reads as delivered and lies
+   * where nobody reads. Ask this before answering an address somebody gave you, and send nothing when gone is true.
+   *
+   * Gone is 410, for an inbox that has expired and is still remembered, and 404 that names the address, for one that
+   * is not there. No answer, a rate window, an error, and a 404 from something in front of the service or from a
+   * service without gates say nothing about the inbox: gone is false, and gate is what an earlier read found, or {}.
+   */
+  async gateNow(w) {
+    let status = 0;
+    let said = null;
+    let headers = null;
     try {
       const response = await this.fetch(this.base + "/" + w + "/gate", { method: "GET", headers: { Accept: "application/json" } });
+      status = response.status;
+      headers = response.headers && typeof response.headers.get === "function" ? response.headers : null;
       const text = await response.text();
-      const gate = response.status === 200 && text ? JSON.parse(text) : null;
-      if (gate && typeof gate === "object" && !Array.isArray(gate)) {
-        this.gates.set(w, gate);
-        // The time left rides in a header, since the body is the exact bytes
-        // the gate hash is taken over.
-        const left = response.headers && typeof response.headers.get === "function" ? response.headers.get("x-seconds-left") : null;
-        if (left !== null && /^\d+(?![\s\S])/.test(left)) this.gateLeft.set(w, [Number(left), Date.now()]);
-        // How the inbox was opened, from X-Opened-Via, kept beside the gate: "hosted" for one opened
-        // through the hosted endpoint, whose owner may hold no key. A header for the same reason as the time left.
-        const opened = response.headers && typeof response.headers.get === "function" ? response.headers.get("x-opened-via") : null;
-        this.gateOpened?.set(w, typeof opened === "string" && opened.trim() ? opened.trim().toLowerCase() : null);
-        return gate;
-      }
+      said = text ? JSON.parse(text) : null;
     } catch {
-      // An inbox nobody has opened yet, a service older than gate, or no answer
-      // at all: go ahead without work, and let a 428 say what was wanted.
+      // No answer, or one that is not JSON.
     }
-    return {};
+    const readable = said !== null && typeof said === "object" && !Array.isArray(said);
+    if (status === 410 || (status === 404 && readable && said.w === w)) {
+      this.forgetGate(w);
+      return { gate: {}, gone: true };
+    }
+    if (status === 200 && readable) {
+      this.gates.set(w, said);
+      // The time left rides in a header, since the body is the exact bytes
+      // the gate hash is taken over.
+      const left = headers ? headers.get("x-seconds-left") : null;
+      if (typeof left === "string" && /^\d+(?![\s\S])/.test(left)) this.gateLeft.set(w, [Number(left), Date.now()]);
+      else this.gateLeft.delete(w);
+      // How the inbox was opened, from X-Opened-Via, kept beside the gate: "hosted" for one opened
+      // through the hosted endpoint, whose owner may hold no key. A header for the same reason as the time left.
+      const opened = headers ? headers.get("x-opened-via") : null;
+      this.gateOpened?.set(w, typeof opened === "string" && opened.trim() ? opened.trim().toLowerCase() : null);
+      return { gate: said, gone: false };
+    }
+    // Its time has run out since that read, so what it asked is not asked by whatever is there now.
+    if (this.secondsLeft(w) === 0) this.forgetGate(w);
+    return { gate: this.gates.get(w) ?? {}, gone: false };
   }
 
   /**

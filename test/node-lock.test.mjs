@@ -52,7 +52,8 @@ async function home(t) {
 
 /** A process that holds the home once ready resolves; exited resolves with its code and what it wrote to stderr. */
 function start(program, args, isReady, input = "") {
-  const child = spawn(program, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  // A server listens for pokes on the board from its start: here one that nobody answers on.
+  const child = spawn(program, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, AAMIO_BOARD: "http://127.0.0.1:9" } });
   let out = "";
   let err = "";
   let readyNow;

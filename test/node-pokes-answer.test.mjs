@@ -528,7 +528,7 @@ test("an answer stopped at the gate of the inbox says why beside its outcome, an
   const [postId, sent] = await two.invited();
   // An inbox that asks for more work than a tool call is given time for: estimated past the time, and done in about
   // a second where it may take what it needs.
-  receiver.client.gates.set(sent.inbox, { require: { pow: { bits: 18, covers: 1 } } });
+  fake.gates.set(sent.inbox, { require: { pow: { bits: 18, covers: 1 } } });
   receiver.workBudget = 0.000001;
   const stopped = await receiver.pokeAnswer(postId, "Hi.");
   assert.deepEqual(Object.keys(stopped), ["post_id", "action_id", "message_id", "outcome", "reply_to", "reused", "reply_to_expires_at", "note", "stopped"]);
@@ -635,15 +635,27 @@ test("an answer the sender's inbox refused is the answer this poke keeps", async
   const [postId, sent] = await two.invited();
   fake.failNext(410);
   const refused = await receiver.pokeAnswer(postId, "Hi.");
-  assert.deepEqual([refused.outcome, refused.reused, refused.note], ["refused", false, "The sender's inbox refused it, so it was not stored there. This poke keeps its first answer as it was."]);
+  assert.deepEqual([refused.outcome, refused.reused, refused.note], ["refused", false, "The sender's inbox has closed or expired, so it was not stored there. This poke keeps its first answer as it was."]);
   const again = await receiver.pokeAnswer(postId, "Hi.");
   assert.deepEqual([again.message_id, again.outcome, again.reused, again.note], [refused.message_id, "refused", true, refused.note]);
   assert.equal((await refusal(() => receiver.pokeAnswer(postId, "Other words."))).code, "contact_conflict");
   assert.deepEqual([await receiver.outboxRetry(refused.message_id), bodies(fake, sent.inbox)], [[], []], "a refusal the service will give again is not sent again");
-  // Forgotten, it is still the one answer, and the mark says how it went.
+  // Forgotten, it is still the one answer, and the mark says how it went. It keeps the outcome and not the status.
   await receiver.outboxForget(refused.message_id);
   const marked = await receiver.pokeAnswer(postId, "Hi.");
-  assert.deepEqual([marked.message_id, marked.outcome, marked.reused, marked.note], [refused.message_id, "refused", true, refused.note]);
+  assert.deepEqual([marked.message_id, marked.outcome, marked.reused, marked.note], [refused.message_id, "refused", true, "The sender's inbox refused it, so it was not stored there. This poke keeps its first answer as it was."]);
+});
+
+test("the first answer to a poke whose inbox is gone is not sent, and makes no contact", async (t) => {
+  const two = await pair(t);
+  const { fake, receiver } = two;
+  const [postId, sent] = await two.invited();
+  fake.threads.delete(sent.inbox);
+  const answer = await receiver.pokeAnswer(postId, "Hi.");
+  assert.deepEqual([answer.outcome, answer.note], ["refused", "The sender's inbox has closed or expired, so it was not stored there. This poke keeps its first answer as it was."]);
+  assert.deepEqual([fake.threads.has(sent.inbox), (await receiver.pokeList()).contacts], [false, []], "no inbox is made where the sender's was");
+  const again = await receiver.pokeAnswer(postId, "Hi.");
+  assert.deepEqual([again.outcome, again.reused, again.message_id], ["refused", true, answer.message_id]);
 });
 
 test("a delivery whose record, or whose archive, could not be written is delivered, and says what could not be written beside it", async (t) => {

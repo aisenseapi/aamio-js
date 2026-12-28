@@ -26,6 +26,8 @@ const TINY = 0.000001;
 /** A runtime on a home of its own, whose posts answer as the test says and are counted. */
 async function runtimeFor(t, answers = []) {
   const fake = new FakeAamio();
+  // The inboxes these tests write to, open and asking nothing until a test says so.
+  for (const letter of ["q", "r", "s", "v", "x"]) fake.thread(letter.repeat(20), { ttl: 3600 });
   const root = await mkdtemp(join(tmpdir(), "aamio-node-budget-"));
   const home = join(root, "home");
   await initIdentity(home);
@@ -40,7 +42,7 @@ async function runtimeFor(t, answers = []) {
     return answers[posts.length - 1] ?? { status: 201, result: { seq: posts.length, at: 1, sha256: "h", expire_at: 2 } };
   };
   const entry = await runtime.outboxAdd(w, Keys.generate().public, "sealed bytes", { text: "x" });
-  return { runtime, posts, entry };
+  return { fake, runtime, posts, entry };
 }
 
 test("work past the budget of a call is not started, and nothing is posted", async (t) => {
@@ -76,10 +78,9 @@ test("a 428 whose gate the client cannot meet is the answer too", async (t) => {
 });
 
 test("a retry stopped before it posts leaves an unknown unknown, with its id and bytes", async (t) => {
-  const { runtime, posts, entry } = await runtimeFor(t);
+  const { fake, runtime, posts, entry } = await runtimeFor(t);
   Object.assign(entry, { status: "unknown", ever_open: true, attempts: 1, last_status: 0 });
-  runtime.client.gates.set(w, heavy);
-  runtime.client.gateLeft.set(w, [3600, Date.now()]);
+  fake.gates.set(w, heavy);
   runtime.workBudget = TINY;
   await assert.rejects(runtime.outboxRetry(), (error) => error instanceof GateStop && error.message_id === entry.id && error.reason.includes("not started") && error.fix === `Message ${entry.id} is kept as it was, with the same bytes: aamio outbox retry --id ${entry.id} on the command line sends them again, with the work done there.`);
   assert.deepEqual(posts, []);
@@ -145,7 +146,7 @@ test("the advice after a stop at the budget can be followed", async (t) => {
   // The advice was that aamio outbox retry sends the stored bytes, and a retry sends neither a message stopped before it
   // left nor one an inbox refused with 428 (a review of 14 November 2026). Those two are done again, and go; a retry of
   // a message still open, or one a rate window turned away, is told its id and sent with the same bytes.
-  const { runtime, posts, entry } = await runtimeFor(t);
+  const { fake, runtime, posts, entry } = await runtimeFor(t);
   runtime.workBudget = TINY;
   await assert.rejects(runtime.deliver(entry, gatePlan(heavy18, w, HOST, 3600)), (error) => error instanceof GateStop && !error.fix.includes("outbox retry") && error.fix.startsWith("Do it again from the command line"));
   assert.equal(entry.status, "stopped");
@@ -160,10 +161,7 @@ test("the advice after a stop at the budget can be followed", async (t) => {
   Object.assign(open, { status: "unknown", ever_open: true, attempts: 1, last_status: 0 });
   const later = await runtime.outboxAdd("x".repeat(20), Keys.generate().public, "later bytes", { text: "l" });
   Object.assign(later, { status: "refused", attempts: 1, last_status: 429 });
-  for (const one of [open, later]) {
-    runtime.client.gates.set(one.w, heavy18);
-    runtime.client.gateLeft.set(one.w, [3600, Date.now()]);
-  }
+  for (const one of [open, later]) fake.gates.set(one.w, heavy18);
   runtime.workBudget = TINY;
   const sentBefore = posts.length;
   for (const one of [open, later]) {

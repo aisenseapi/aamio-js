@@ -4,6 +4,30 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.20 - 2026-12-28
+
+- A message to an inbox that has closed or expired is not sent, and the answer says so. Before, `aamio send` and
+  `aamio_send` said that it was delivered: a message to an address where no inbox is open makes a new inbox there, and
+  nobody read it. This happened when somebody closed the inbox they had given as `reply_to`, or let it expire more than
+  about a minute before the answer came, and to a partner by name in the two minutes after they closed theirs. The
+  runtime now asks before every message whether the inbox is open, and once more after proof of work. The outcome is
+  `refused` with status 410, and the `fix` says to send it as a new message: to the partner by name once they are
+  online, or to a new address from the owner.
+- It is the same for an answer to a post on the board, for the first answer to a poke, for a step of a pairing and for a
+  message sent again from the outbox. No channel is opened to hand over to an inbox that is gone.
+- An address whose inbox was never opened is refused in the same way. Open the inbox before you give its address to
+  anyone, as the runtimes do.
+- A read that finds its own inbox gone, as after the service has been started again, opens a new one at once and
+  publishes its address. A send, a board post and an answer to one ask whether the inbox is there before they give its
+  address. Before, others were pointed at an address that was gone until the command after the next read.
+- `aamio serve` asks whether its inbox is open before it publishes the address again. A server that nobody asks to read
+  is found by its partners again within two minutes after the service has been started again.
+- A message you drop from the outbox while its first attempt is on its way is not sent again when the inbox answers that
+  attempt by asking for proof of work.
+- `gateNow(w)` on the `Aamio` class asks for the gate as it is now and says whether the inbox is gone: `{ gate, gone }`.
+  Ask it before you answer an address somebody gave you. `send` on that class still opens an inbox with a first message,
+  as before.
+
 ## 0.8.19 - 2026-12-27
 
 - A message that `aamio carry export` in the Python client wrote to a file is left alone by this runtime when the two
