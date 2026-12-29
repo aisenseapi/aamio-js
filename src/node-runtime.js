@@ -191,6 +191,8 @@ export function remember(channel, digest, fromKey) {
   if (!channel.seen_from.includes(record)) channel.seen_from.push(record);
 }
 const ADDRESS = /^[a-z2-7]{20}$/;
+// The name the service gives each thread it opens, also a new one at the same address.
+const isInstance = (value) => typeof value === "string" && /^[a-z2-7]{16}$/.test(value);
 // Counted in characters, as aamio-python and aamio-php count a name: without
 // the u flag a name of 33 emoji was 66 units here and refused, and taken there
 // (a check of 13 November 2026).
@@ -270,14 +272,15 @@ export const OUTBOX_NOTES = {
   attempted: "a send was attempted and its answer does not prove the message is absent, so its outcome stays unknown and nothing here can recall it",
   delivered: "the service had already stored it when this was dropped; dropping the entry does not unsend it",
   refused: "the service answered that it refused this one, so it was not stored, but the attempt did leave this machine",
-  // refused with 410. The inbox was gone, and a message for one is not posted, so whether an attempt left is not said.
+  // refused with 410. The inbox was gone, and a message for one is not stored, so whether an attempt left is not said.
   gone: "the inbox at that address has closed or expired, so it was not stored, and nothing will be sent now",
   unknown: "a send was already away when this was dropped, so its outcome stays unknown and nothing here can recall it",
   not_found: "this outbox has no message with that id, so nothing was dropped and nothing was sent",
 };
 
-// The answer to a message for an inbox whose gate says it is gone. It stands where the service's 410 to the write would
-// stand, and the message is not posted. The service's own words at the gate are not passed on: they say that a first
+// The answer to a message for an inbox whose gate says it is gone, and the message is then not posted. It is the answer
+// too when the service stored nothing because the inbox had gone by the time the message came (412). It stands where the
+// service's 410 to a write would stand. The service's own words are not passed on: at the gate they say that a first
 // message would open a thread there, which is what must not happen.
 const INBOX_GONE = { error: "The inbox has closed or expired." };
 
@@ -2334,10 +2337,33 @@ export class NodeRuntime {
    * It was read once per address and kept, since a gate never changes while its thread lives. But a write to an address
    * nobody has open makes a new inbox there and is answered 201, so a message to an inbox its owner had closed was told
    * as delivered and lay where nobody reads (found by aisense on 28 December 2026).
+   *
+   * entry is the message this is for, when it exists already. Its inbox is gone too when another one is at the address
+   * now. instance is the inbox whose gate this is, and null when the service did not name it.
    */
-  async planTo(w) {
-    const { gate, gone } = await this.client.gateNow(w);
-    return gone ? { bits: null, required: false, notes: [], gone: true } : gatePlan(gate, w, this.host, this.client.secondsLeft(w));
+  async planTo(w, entry = null) {
+    const { gate, gone, instance } = await this.client.gateNow(w);
+    if (gone || this.anotherInbox(entry, instance)) return { bits: null, required: false, notes: [], gone: true };
+    return { ...gatePlan(gate, w, this.host, this.client.secondsLeft(w)), instance };
+  }
+
+  /**
+   * Whether the inbox at the address now is another than the one the message is for: its owner closed that one and
+   * opened a new one there. An answer to what was asked in the first is not an answer in the second.
+   */
+  anotherInbox(entry, instance) {
+    return isInstance(entry?.instance) && isInstance(instance) && instance !== entry.instance;
+  }
+
+  /**
+   * The inbox a message is for: the one whose gate was read for it first. It stays that one through the work, a 428 and
+   * every retry, also after a restart, since it is written with the entry. An entry without it is from an older version,
+   * or from a service that does not name the thread.
+   */
+  meantFor(entry, advice) {
+    if (isInstance(entry.instance)) return;
+    delete entry.instance;
+    if (isInstance(advice?.instance)) entry.instance = advice.instance;
   }
 
   /**
@@ -2348,14 +2374,26 @@ export class NodeRuntime {
     if (!bits) return true;
     headers["X-Work"] = this.client.work(entry.w, this.keys.public, entry.envelope, bits);
     this.stopDropped(entry);
-    return !(await this.client.gateNow(entry.w)).gone;
+    const { gone, instance } = await this.client.gateNow(entry.w);
+    return !gone && !this.anotherInbox(entry, instance);
   }
 
-  async post(w, envelope, headers) {
+  /**
+   * The bytes to an inbox that has to be there still where they are stored.
+   *
+   * The gate has said that it is, and it can close before the message arrives. The service judges X-Expect under the
+   * lock it stores under, so nothing comes between: the message is stored in the inbox whose gate was read, or not at
+   * all, and 412 is then the same news as a gate that says the inbox is gone. When the gate named none, it is an inbox
+   * its owner has open. A service without write-expect passes over it, and there the gate is all that is asked.
+   */
+  async post(w, envelope, headers, instance = null) {
     try {
-      return { status: 201, result: await this.client.request("POST", "/" + w, { body: envelope, headers, expect: [201] }) };
+      return { status: 201, result: await this.client.request("POST", "/" + w, { body: envelope, headers: { ...headers, "X-Expect": instance ?? "open" }, expect: [201] }) };
     } catch (error) {
-      if (error instanceof AamioError) return { status: error.status, result: error.body };
+      if (error instanceof AamioError) {
+        const gone = error.status === 412 && isObject(error.body) && error.body.w === w;
+        return gone ? { status: 410, result: { ...INBOX_GONE } } : { status: error.status, result: error.body };
+      }
       // No answer at all: the bytes may be on the other side.
       return { status: 0, result: { error: error.message } };
     }
@@ -2381,6 +2419,8 @@ export class NodeRuntime {
     // can, and a retry from the command line finds it (a review of 14 November
     // 2026). Only a message that had not left before is stopped.
     const before = entry.attempts ? entry.status : null;
+    // Written with the attempt, so the disk says which inbox the message is for before its bytes leave.
+    this.meantFor(entry, advice);
     entry.attempts = (entry.attempts || 0) + 1;
     entry.status = "sending";
     try {
@@ -2405,7 +2445,7 @@ export class NodeRuntime {
       const there = !advice.gone && await this.workDone(entry, headers, advice.bits);
       // The last moment before the bytes leave: forgotten since it was written to the outbox, it stops here.
       this.stopDropped(entry);
-      answer = there ? await this.post(entry.w, entry.envelope, headers) : { status: 410, result: { ...INBOX_GONE } };
+      answer = there ? await this.post(entry.w, entry.envelope, headers, entry.instance) : { status: 410, result: { ...INBOX_GONE } };
     } catch (error) {
       if (!(error instanceof GateStop)) throw error;
       // Nothing left this machine for this decision, unless an earlier attempt is still open.
@@ -2429,7 +2469,7 @@ export class NodeRuntime {
           this.stopDropped(entry);
           notes = [...notes, ...asked.notes.filter((n) => !notes.includes(n))];
           entry.attempts += 1;
-          answer = there ? await this.post(entry.w, entry.envelope, headers) : { status: 410, result: { ...INBOX_GONE } };
+          answer = there ? await this.post(entry.w, entry.envelope, headers, entry.instance) : { status: 410, result: { ...INBOX_GONE } };
         }
       } catch (error) {
         if (!(error instanceof GateStop)) throw error;
@@ -2513,7 +2553,7 @@ export class NodeRuntime {
       try {
         // The first answer to a poke goes again under the turn its answer is made under, so a retry and a second call
         // for the answer never send the same entry at once, and one forgotten or settled meanwhile is not sent.
-        const again = async () => (this.outbox[entry.id] === entry && worth() ? this.deliver(entry, await this.planTo(entry.w)) : null);
+        const again = async () => (this.outbox[entry.id] === entry && worth() ? this.deliver(entry, await this.planTo(entry.w, entry)) : null);
         answer = await (entry.action_key ? this.contactTurn(entry.action_key, again) : again());
       } catch (error) {
         if (error instanceof Error) {
@@ -2867,7 +2907,7 @@ export class NodeRuntime {
       withinBudget(advice, this.workBudget ?? null);
       this.handoverFits(key, ttl, note);
       if (!keys.includes(key)) keys.push(key);
-      handover = { replyTo, key };
+      handover = { replyTo, key, advice };
     }
     const channel = await this.openChannelThread(label, keys, ttl, gate ?? null);
     // The gate is in the answer whether or not there is one. It is not kept
@@ -2875,7 +2915,7 @@ export class NodeRuntime {
     // on this machine could only disagree with the first.
     const opened = { label, w: channel.w, expire_at: channel.expire_at, allow: keys.map((key) => this.nameForKey(key) ?? key), gate: gate ?? null };
     if (handover === null) return opened;
-    const told = await this.handOver(channel, handover.key, handover.replyTo, note);
+    const told = await this.handOver(channel, handover.key, handover.replyTo, note, handover.advice);
     return { ...opened, handed_to: this.nameForKey(handover.key) ?? handover.key, address_sent_to: handover.replyTo, ...told };
   }
 
@@ -2909,8 +2949,9 @@ export class NodeRuntime {
       name = `with-${keyHash(theirs).slice(0, 8)}`;
       if (this.channelCalled(name) !== null) name = this.freeLabel(`${name}-${Math.floor(this.now())}`);
     }
+    let advice = null;
     if (handing) {
-      const advice = await this.planTo(replyTo);
+      advice = await this.planTo(replyTo);
       stopGone(advice, replyTo);
       withinBudget(advice, this.workBudget ?? null);
       this.handoverFits(theirs, ttl, note);
@@ -2918,7 +2959,7 @@ export class NodeRuntime {
     const channel = await this.openChannelThread(name, [theirs], ttl);
     const opened = { label: name, w: channel.w, expire_at: channel.expire_at, with: this.nameForKey(theirs) ?? theirs, address_sent_to: handing ? replyTo : null };
     if (!handing) return opened;
-    return { ...opened, ...(await this.handOver(channel, theirs, replyTo, note)) };
+    return { ...opened, ...(await this.handOver(channel, theirs, replyTo, note, advice)) };
   }
 
   /** The body that carries a channel's address, and the envelope it is sealed in. */
@@ -2956,9 +2997,10 @@ export class NodeRuntime {
    * Whatever stops it, the channel is open by now, and the failure says so,
    * with the channel, and says whether anything left this machine and, of
    * what left, whether it is known not to have arrived. The gate is asked
-   * again here: the inbox can have closed while the channel was opened.
+   * again here: the inbox can have closed while the channel was opened. advice
+   * is the plan made before that, which says which inbox the address is for.
    */
-  async handOver(channel, key, replyTo, note = null) {
+  async handOver(channel, key, replyTo, note = null, advice = null) {
     const opened = { label: channel.label, w: channel.w, expire_at: channel.expire_at };
     const listed = `The channel ${channel.label} is open and listed by channel list, aamio_channels over MCP`;
     // Said of a message the service turned away or a gate stopped: it is known not to be there.
@@ -2973,7 +3015,8 @@ export class NodeRuntime {
     try {
       const [body, envelope] = this.invitation(key, channel.w, channel.expire_at, note);
       entry = await this.outboxAdd(replyTo, key, envelope, body);
-      answer = await this.deliver(entry, await this.planTo(replyTo));
+      this.meantFor(entry, advice);
+      answer = await this.deliver(entry, await this.planTo(replyTo, entry));
     } catch (error) {
       if (error instanceof GateStop) {
         error.opened = opened;

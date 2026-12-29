@@ -79,6 +79,91 @@ test("a greeting to somebody else's post is not taken", async () => {
   await Promise.race([run, sleep(100)]);
 });
 
+/** A question asked while act has its way with what the asker asks about the door: "gate" or "post", in the order it comes. What act returns is the answer. */
+async function askedAt(act, now = () => performance.now() / 1000) {
+  const fake = new FakeAamio();
+  const one = partner(fake);
+  const run = one.run.catch(() => null);
+  const seen = [];
+  let door = null;
+  const fetch = async (url, init) => {
+    const [, w, gate] = String(url).match(/^https:\/\/fake\.aamio\/([a-z2-7]{20})(\/gate)?$/) ?? [];
+    // The door is the first inbox the partner opens, before the poke is found.
+    door ??= [...fake.threads.values()].find((thread) => thread.allow[0] === "*" && !thread.gate)?.w ?? null;
+    const what = w !== undefined && w === door ? (gate ? "gate" : init.method === "POST" ? "post" : null) : null;
+    if (what) {
+      seen.push(what);
+      const answer = await act(what, fake, w, seen);
+      if (answer) return answer;
+    }
+    return fake.fetch(url, init);
+  };
+  let error = null;
+  let reply = null;
+  try {
+    reply = await ask(one.keys.public, "What is 14 plus 19?", { host: HOST, board: BOARD, fetch, wait: 20, now });
+  } catch (failed) {
+    if (!(failed instanceof AskFailed)) throw failed;
+    error = failed.message;
+  }
+  await Promise.race([run, sleep(100)]);
+  return { error, reply, seen, messages: fake.threads.get(door)?.messages.length ?? null };
+}
+
+for (const [when, at, status] of [["before its gate is read", "gate", 404], ["after its gate has answered", "post", 412]]) {
+  test(`a door that closes ${when} gets no question, and the one who asks is told`, async () => {
+    const { error, seen, messages } = await askedAt((what, fake, w) => { if (what === at) fake.threads.delete(w); });
+
+    assert.equal(error, `the door the greeting named is gone (${status}): ask again`);
+    assert.deepEqual([seen, messages], [at === "gate" ? ["gate"] : ["gate", "post"], null], "nothing was put at the address");
+  });
+}
+
+test("a door opened again at the same address is another door", async () => {
+  // The question is for the door that sent the greeting. What is opened there since gets no question it did not ask for.
+  const { error, seen, messages } = await askedAt((what, fake, w) => {
+    if (what !== "post") return;
+    const { id, allow } = fake.threads.get(w);
+    fake.threads.delete(w);
+    fake.thread(w, { id, allow });
+  });
+
+  assert.equal(error, "the door the greeting named is gone (412): ask again");
+  assert.deepEqual([seen, messages], [["gate", "post"], 0]);
+});
+
+test("a question answered as for a door that has expired is told as that", async () => {
+  // Also what a service without write-expect answers when the door ran out between the look at its gate and the question.
+  for (const status of [404, 410]) {
+    const answer = () => new Response(JSON.stringify({ error: "Thread has expired" }), { status, headers: { "Content-Type": "application/json" } });
+    const { error, seen, messages } = await askedAt((what) => (what === "post" ? answer() : null));
+
+    assert.deepEqual([error, seen, messages], [`the door the greeting named is gone (${status}): ask again`, ["gate", "post"], 0]);
+  }
+});
+
+test("a gate that cannot be read is asked again, and without it no question is sent", async () => {
+  // It is not a door without conditions, and not one that is gone. Told apart from both, and all at once, since each waits.
+  const json = (status, body) => () => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const answers = [
+    [0, () => { throw new TypeError("fetch failed"); }], [429, json(429, { error: "Too many reads" })], [503, json(503, null)], [404, json(404, { error: "Not found" })],
+    [404, json(404, { error: "No thread", w: "b".repeat(20) })], [200, () => new Response("<html>", { status: 200 })], [200, json(200, [])],
+  ];
+  const never = answers.map(([status, answer]) => askedAt((what) => (what === "gate" ? answer() : null)).then(({ error, seen }) => [status, error, seen]));
+  const once = askedAt((what, fake, w, seen) => (what === "gate" && seen.length === 1 ? json(503, null)() : null));
+  // The time for the question runs out as the gate is asked.
+  let passed = 0;
+  const late = askedAt((what) => { if (what === "gate") { passed = 19; return json(503, null)(); } return null; }, () => performance.now() / 1000 + passed);
+
+  for (const [status, error, seen] of await Promise.all(never)) {
+    assert.deepEqual([error, seen], [`the gate of the door could not be read (${status}), so the question was not sent`, ["gate", "gate", "gate", "gate"]]);
+  }
+  const { reply, seen } = await once;
+  assert.deepEqual([reply.text, seen], ["33", ["gate", "gate", "post"]], "a gate read at the second try is enough");
+  const { error, seen: asked } = await late;
+  assert.deepEqual([error, asked], ["the gate of the door could not be read (503), so the question was not sent", ["gate"]], "with no time left for another try there is none");
+});
+
 test("a target that names no partner stops before any contact", async () => {
   const key = Keys.generate().public;
   const prefix = hashPrefix(key);

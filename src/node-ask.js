@@ -200,11 +200,22 @@ export async function ask(target, question, { host, board, wait = 120, log = () 
     const envelopeSha = sha256hex(envelope);
     try {
       // The envelope as a value, so it goes as JSON and as these exact bytes: JSON.stringify gives back the text it came from.
-      await client.send(door, JSON.parse(envelope), { sign: true });
+      // A question to a door that has closed opens a new thread there, and nobody answers it. The gate is asked first,
+      // and the question goes to the door whose gate was read, or nowhere: it is not for whatever opened there since.
+      let look = await client.gateNow(door);
+      for (let tries = 0; !look.gone && !look.read && tries < 3 && now() + 2 < deadline; tries += 1) {
+        // A gate that could not be read is not a door without one: the question is not sent on a guess.
+        await sleep(2000);
+        look = await client.gateNow(door);
+      }
+      if (look.gone) throw new AskFailed(`the door the greeting named is gone (${look.status}): ask again`);
+      if (!look.read) throw new AskFailed(`the gate of the door could not be read (${look.status}), so the question was not sent`);
+      await client.send(door, JSON.parse(envelope), { sign: true, expect: look.instance ?? "open" });
     } catch (error) {
+      if (error instanceof AskFailed) throw error;
       if (error instanceof GateStop) throw new AskFailed(`the door's gate cannot be met: ${error.reason ?? error.message}`);
       const status = failedStatus(error);
-      if (status === 404 || status === 410) throw new AskFailed(`the door the greeting named is gone (${status}): ask again`);
+      if (status === 404 || status === 410 || status === 412) throw new AskFailed(`the door the greeting named is gone (${status}): ask again`);
       if (status !== 0 && status < 500) throw new AskFailed(`the question was not taken at the door (${status}): ${error.body?.error ?? error.message}`);
       // It went out, and may be at the door: the answer is waited for all the same, and whoever asked is told.
       notes.push(`it is not known whether the question arrived at the door (${status || "no answer"})`);

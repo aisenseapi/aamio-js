@@ -61,7 +61,7 @@ test("listen reads a thread opened again at the address from the start, and says
   const owner = new Aamio({ base: HOST, keys: Keys.generate(), fetch });
   const writer = new Aamio({ base: HOST, keys: Keys.generate(), fetch });
   const thread = await owner.open({ ttl: 600 });
-  assert.match(thread.instance, /^[0-9a-f]{16}$/, "open keeps the instance the service names");
+  assert.match(thread.instance, /^[a-z2-7]{16}$/, "open keeps the instance the service names");
   await writer.send(thread.w, "old one");
   const resets = [];
   const messages = owner.listen(thread, { wait: 1, onReset: (reset) => resets.push(reset) });
@@ -75,7 +75,7 @@ test("listen reads a thread opened again at the address from the start, and says
   assert.equal((await messages.next()).value.plain, "new two");
   await messages.return();
   assert.equal(resets.length, 1, "said once");
-  assert.match(resets[0].what, /instance 6{16} where this listener knew instance [0-9a-f]{16}/);
+  assert.match(resets[0].what, /instance 6{16} where this listener knew instance [a-z2-7]{16}/);
   assert.equal(thread.instance, "6".repeat(16));
 });
 

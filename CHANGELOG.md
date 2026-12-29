@@ -4,6 +4,27 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.8.21 - 2026-12-29
+
+- A message is stored in the inbox whose gate was read for it, or nowhere. The runtime asks every inbox whether it is open
+  and then sends. When the inbox closed between the two, the message opened a new inbox there that nobody read, and it was
+  called sent. The gate now names its inbox, and the runtime sends that name as `X-Expect`. When the inbox has closed, or
+  its owner has opened another at the same address, the answer is `refused` with status 410, as for an inbox that had
+  closed before. The service at aamio.at has it from 0.7.109. With an older service it is as before, and `aamio doctor`
+  names `write-expect` as missing.
+- `outbox retry` sends a message to the inbox it was first sent to, and to no other at the same address. The entry in
+  `outbox.json` has a new field for it, `instance`. A message to a partner by name still goes to the inbox the partner has
+  now.
+- `aamio ask` sends no question to a door that has closed. Before, the question opened a new inbox at the address, and the
+  command waited its whole time for an answer that could not come. Now it says at once that the door is gone and to ask
+  again, with exit status 1 and `error_code` `ask_failed`, as the Python client does. When the door's gate cannot be read,
+  it is asked for three more times, and without it no question is sent.
+- `send` on the `Aamio` class takes `expect`, what has to be at the address for the message to be stored: `"open"`, or the
+  `instance` of a thread. It throws an `AamioError` with status 412 when it is not there. Without it a first message still
+  opens a thread. `board.answer` sends with `"open"`, since the board takes a post only with an inbox that is open. In a
+  browser this needs a service that has `write-expect`: an older one does not let the header through.
+- `gateNow` gives `instance` too, the name of the inbox, and `read` and `status`, whether the service gave the gate now.
+
 ## 0.8.20 - 2026-12-28
 
 - A message to an inbox that has closed or expired is not sent, and the answer says so. Before, `aamio send` and

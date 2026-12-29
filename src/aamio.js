@@ -1121,7 +1121,8 @@ class Board {
     const payload = typeof body === "string" ? { text: body } : { ...body };
     payload.post = post.id;
     payload.reply_to = thread.w;
-    const result = await this.client.send(post.w, payload, { encryptTo: post.key });
+    // The board takes a post only with an inbox that is open, so an answer goes to that inbox or not at all.
+    const result = await this.client.send(post.w, payload, { encryptTo: post.key, expect: "open" });
     const answer = { ...result, inbox: thread, post: post.id };
     // Sealing to the key on the post is right until the post is your own, and
     // then it seals to you and nobody says so.
@@ -1187,6 +1188,9 @@ function canonicalAnswer(body) {
 }
 
 // ------------------------------------------------------------------- client
+
+/** The name the service gives each thread it opens, also a new one at the same address. */
+const INSTANCE = /^[a-z2-7]{16}$/;
 
 export class AamioError extends Error {
   constructor(status, body, message) {
@@ -1332,8 +1336,16 @@ export class Aamio {
    * Write to an address. body is text or a JSON value. Signed with your key by
    * default when you have one. With encryptTo, the body is sealed to that
    * partner's key first and aamio sees only the envelope.
+   *
+   * expect is what has to be at w for the message to be stored, judged by the
+   * service where it stores it. "open" is an inbox its owner has opened or
+   * read, and that is still open. An instance, as gateNow() gives it of the
+   * inbox at an address, is that very thread. When it is not there, nothing is
+   * stored and this throws an AamioError with status 412. Left out, a message
+   * to an address where nothing is opens a new thread there. A service that
+   * does not declare write-expect passes over it.
    */
-  async send(w, body, { sign = Boolean(this.keys), encryptTo = null } = {}) {
+  async send(w, body, { sign = Boolean(this.keys), encryptTo = null, expect = null } = {}) {
     let text = typeof body === "string" ? body : JSON.stringify(body);
     let contentType = typeof body === "string" ? "text/plain; charset=utf-8" : "application/json";
     if (encryptTo) {
@@ -1346,6 +1358,7 @@ export class Aamio {
       headers["X-Key"] = keys.public;
       headers["X-Sig"] = keys.sign(threadSigningInput(w, text));
     }
+    if (expect !== null) headers["X-Expect"] = expect;
 
     // The inbox's gate is read before anything is sent. What it asks for that
     // this client cannot do stops here with its reason, as a GateStop.
@@ -1365,7 +1378,7 @@ export class Aamio {
       const gate = error instanceof AamioError && error.status === 428 && error.body && typeof error.body.gate === "object" ? error.body.gate : null;
       // An inbox that is not there, or has expired, takes its gate with it:
       // the next send here reads the gate of whatever is there then.
-      if (error instanceof AamioError && (error.status === 404 || error.status === 410)) this.forgetGate(w);
+      if (error instanceof AamioError && (error.status === 404 || error.status === 410 || error.status === 412)) this.forgetGate(w);
       if (!gate) throw error;
       this.gates.set(w, gate);
       if (Number.isInteger(error.body.seconds_left)) this.gateLeft.set(w, [error.body.seconds_left, Date.now()]);
@@ -1402,7 +1415,8 @@ export class Aamio {
   }
 
   /**
-   * The gate of w asked for now, whatever was read before, and whether the inbox is gone: { gate, gone }.
+   * The gate of w asked for now, whatever was read before, and whether the inbox is gone:
+   * { gate, gone, instance, read, status }.
    *
    * The gate is also where the service says whether the inbox is there. A write to an address nobody has open makes a
    * new inbox there and is answered 201, so an answer to an inbox its owner has closed reads as delivered and lies
@@ -1410,7 +1424,12 @@ export class Aamio {
    *
    * Gone is 410, for an inbox that has expired and is still remembered, and 404 that names the address, for one that
    * is not there. No answer, a rate window, an error, and a 404 from something in front of the service or from a
-   * service without gates say nothing about the inbox: gone is false, and gate is what an earlier read found, or {}.
+   * service without gates say nothing about the inbox: gone is false, read is false, and gate is what an earlier read
+   * found, or {}. status is what was answered now, and 0 when nothing was.
+   *
+   * instance is the thread this is the gate of, and null when the service did not name it. Its owner can close an inbox
+   * and open another at the same address, also within the same second. Given to send() as expect, the message is stored
+   * in the inbox that was asked about, or nowhere.
    */
   async gateNow(w) {
     let status = 0;
@@ -1428,7 +1447,7 @@ export class Aamio {
     const readable = said !== null && typeof said === "object" && !Array.isArray(said);
     if (status === 410 || (status === 404 && readable && said.w === w)) {
       this.forgetGate(w);
-      return { gate: {}, gone: true };
+      return { gate: {}, gone: true, instance: null, read: false, status };
     }
     if (status === 200 && readable) {
       this.gates.set(w, said);
@@ -1441,11 +1460,13 @@ export class Aamio {
       // through the hosted endpoint, whose owner may hold no key. A header for the same reason as the time left.
       const opened = headers ? headers.get("x-opened-via") : null;
       this.gateOpened?.set(w, typeof opened === "string" && opened.trim() ? opened.trim().toLowerCase() : null);
-      return { gate: said, gone: false };
+      const named = headers ? headers.get("x-instance") : null;
+      const instance = typeof named === "string" && INSTANCE.test(named.trim()) ? named.trim() : null;
+      return { gate: said, gone: false, instance, read: true, status };
     }
     // Its time has run out since that read, so what it asked is not asked by whatever is there now.
     if (this.secondsLeft(w) === 0) this.forgetGate(w);
-    return { gate: this.gates.get(w) ?? {}, gone: false };
+    return { gate: this.gates.get(w) ?? {}, gone: false, instance: null, read: false, status };
   }
 
   /**

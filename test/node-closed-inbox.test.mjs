@@ -9,13 +9,17 @@
 // ends as it does when the service refuses the write with 410: nothing is posted, nothing is left open, and what is
 // said next is what can be done. Only two answers count as gone: 410, and 404 that names the address. Anything else
 // says nothing about the inbox, and the message goes as before. The tests follow the ones aamio-python has.
+//
+// An inbox can also close between the answer of its gate and the message, and its owner can open another at the same
+// address. So the message says which inbox it is for, the one whose gate was read, and the service judges that where it
+// stores the message, from version 0.7.109. It says an inbox that is open where the gate named none.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
-import { Aamio, GateStop, Keys } from "../src/aamio.js";
+import { Aamio, AamioError, GateStop, Keys } from "../src/aamio.js";
 import { initIdentity } from "../src/node-identity.js";
 import { serveMcp } from "../src/node-mcp.js";
 import { NodeRuntime, outboxOutcome, sendAdvice } from "../src/node-runtime.js";
@@ -34,9 +38,9 @@ async function pair(t, fake = new FakeAamio()) {
     for (const runtime of opened) await runtime.close();
     await rm(root, { recursive: true, force: true });
   });
-  const open = async (name) => {
+  const open = async (name, made = false) => {
     const home = join(root, name);
-    await initIdentity(home);
+    if (!made) await initIdentity(home);
     const runtime = await NodeRuntime.open({ home, host: HOST, board: BOARD, fetch: (url, init) => fake.fetch(url, init), clock: () => fake.time });
     opened.push(runtime);
     return runtime;
@@ -50,11 +54,22 @@ async function pair(t, fake = new FakeAamio()) {
   // The way an address comes to somebody: in the reply_to of a message they read.
   await b.send("a", { text: "write back to me here" });
   await a.read();
-  return { fake, a, b, w: b.channel("inbox").w, homeA: join(root, "a") };
+  // The home of a, let go and held again, as by the next command.
+  const again = async () => {
+    await a.close();
+    return open("a", true);
+  };
+  return { fake, a, b, w: b.channel("inbox").w, homeA: join(root, "a"), again };
 }
 
 /** The inbox at w as it is once its owner has closed it: the service has nothing there. */
 const closed = (fake, w) => fake.threads.delete(w);
+/** A new inbox at the same address, which whoever holds the read key can open once the first is closed, also in the same second. */
+const another = (fake, w) => {
+  const { id, allow } = fake.threads.get(w);
+  closed(fake, w);
+  return fake.thread(w, { id, allow });
+};
 /** The inbox at w in the minute after its time ran out: the service still knows it, and takes no more writes. */
 const expired = (fake, w) => { fake.threads.get(w).expire_at = fake.time - 1; };
 
@@ -163,6 +178,313 @@ test("a gate whose time has run out is not held against whatever is there now", 
   fake.gateFailures.push(json(429, { error: "Too many reads" }));
 
   assert.equal((await a.send(w, { text: "the old terms are not asked" })).seq, 1);
+});
+
+// ------------------------------------------------------------------ closed between the gate and the message
+
+/** The inbox at w is open when its gate is asked, for the first time or as the look given says, and ends right after. */
+function closingAfterItsGate(fake, w, { end = closed, then = null, look = 1 } = {}) {
+  const real = fake.fetch.bind(fake);
+  let looks = 0;
+  fake.fetch = async (url, init) => {
+    const answer = await real(url, init);
+    if (String(url).endsWith(`/${w}/gate`) && ++looks === look) {
+      end(fake, w);
+      if (then) await then();
+    }
+    return answer;
+  };
+}
+
+/** What each message to w says has to be there, in the order they are posted. */
+function expectsAt(fake, w) {
+  const said = [];
+  const real = fake.fetch.bind(fake);
+  fake.fetch = async (url, init) => {
+    if (init?.method === "POST" && String(url).endsWith(`/${w}`)) said.push(init.headers["X-Expect"] ?? null);
+    return real(url, init);
+  };
+  return said;
+}
+
+/** A message with no condition, as clients before 0.8.21 write: where no inbox is, it opens a thread of its own. */
+const fromAnOlderClient = async (fake, w) => {
+  const request = { method: "POST", body: "from a client that asks for nothing" };
+  assert.equal((await fake.answer(new URL(`${HOST}/${w}`), request)).status, 201);
+  assert.equal(fake.threads.get(w).byAMessage, true);
+};
+
+test("an inbox that closes between its gate and the message gets nothing", async (t) => {
+  const { fake, a, w } = await pair(t);
+  closingAfterItsGate(fake, w);
+  const seen = watched(fake, w);
+
+  const error = await refused(() => a.send(w, { text: "it was open a moment ago" }));
+
+  assert.deepEqual([seen(), fake.threads.has(w), error.message.includes(GONE)], [["gate", "post"], false, true]);
+  const [entry] = Object.values(a.outbox);
+  assert.deepEqual([entry.status, entry.last_status, outboxOutcome(entry)], ["refused", 410, "refused"]);
+  assert.deepEqual([a.outboxPending(), await a.outboxRetry(entry.id)], [[], []], "it is settled, and there is nothing to send again");
+  assert.equal((await a.outboxForget(entry.id)).note, "the inbox at that address has closed or expired, so it was not stored, and nothing will be sent now");
+});
+
+test("a thread an older client opened at the address is not taken for the inbox", async (t) => {
+  // Both ways: opened in the moment between the gate and the message, and standing there when the gate is asked.
+  const { fake, a, w } = await pair(t);
+  closingAfterItsGate(fake, w, { then: () => fromAnOlderClient(fake, w) });
+  const seen = watched(fake, w);
+
+  await refused(() => a.send(w, { text: "to the owner" }));
+  await refused(() => a.send(w, { text: "and once more" }));
+
+  assert.deepEqual([seen(), fake.threads.get(w)?.messages.length ?? 0], [["gate", "post", "gate"], 1]);
+});
+
+test("a thread its owner reads is an inbox, whoever opened it", async (t) => {
+  // The service lost the inbox, a message opened a thread at its address, and the owner reads on there.
+  const { fake, a, b, w } = await pair(t);
+  closed(fake, w);
+  await fromAnOlderClient(fake, w);
+  await b.client.read({ id: b.channel("inbox").read_key, w });
+
+  assert.equal((await a.send(w, { text: "what is written here is read" })).seq, 2);
+});
+
+test("a service that does not judge it takes the message as before", async (t) => {
+  // Its gate is then all there is to ask, as it was before 0.8.21.
+  const { fake, a, w } = await pair(t);
+  fake.judges = false;
+  closingAfterItsGate(fake, w);
+
+  assert.equal((await a.send(w, { text: "to a service from before" })).seq, 1);
+  assert.ok(fake.threads.has(w));
+  assert.deepEqual(Object.values(a.outbox).map((entry) => "instance" in entry), [false], "its gate named none");
+});
+
+test("a message that may have arrived stays open when the service finds the inbox closed", async (t) => {
+  const { fake, a, w } = await pair(t);
+  fake.failNext("network");
+  const { message_id } = await refusal(() => a.send(w, { text: "no answer to this one" }));
+  closingAfterItsGate(fake, w);
+
+  const rows = await a.outboxRetry(message_id);
+
+  assert.deepEqual([rows.map((row) => [row.status, row.http]), fake.threads.has(w)], [[["attempted", 410]], false]);
+  assert.deepEqual(a.outboxPending().map((one) => one.message_id), [message_id], "nothing here says that the first attempt never landed");
+});
+
+for (const [what, answer] of [
+  ["no body", json(412)], ["a page", new Response("<html>", { status: 412 })], ["no address", json(412, { error: "Precondition Failed" })],
+  ["another address", json(412, { error: "No inbox is open at this address", w: "b".repeat(20) })],
+]) {
+  test(`a 412 that does not name the address is not taken for a closed inbox: ${what}`, async (t) => {
+    // As from something in front of the service, which knows nothing about inboxes. What became of the message is then
+    // not known, and it stays open.
+    const { fake, a, w } = await pair(t);
+    const real = fake.fetch.bind(fake);
+    fake.fetch = async (url, init) => (init?.method === "POST" && String(url).endsWith(`/${w}`) ? answer : real(url, init));
+
+    const error = await refusal(() => a.send(w, { text: "hello" }));
+
+    assert.deepEqual([error.outcome, error.status, error.message.includes(GONE)], ["attempted", 412, false]);
+    assert.deepEqual(a.outboxPending().map((one) => one.message_id), [error.message_id]);
+  });
+}
+
+test("every message of the runtime says which inbox it is for, and the library only what it is asked to", async (t) => {
+  const { fake, a, b, w } = await pair(t);
+  const { instance } = b.channel("inbox");
+  const said = expectsAt(fake, w);
+  await a.send(w, { text: "plain" });
+  fake.gates.set(w, { require: { pow: { bits: 4, covers: 1 } } });
+  await a.send(w, { text: "with its work" });
+  fake.gates.delete(w);
+  // The gate could not be read, or named no thread: then it is an inbox that is open.
+  fake.gateFailures.push(json(503, null));
+  a.client.forgetGate(w);
+  await a.send(w, { text: "after a gate that said nothing" });
+  const client = new Aamio({ base: HOST, keys: a.keys, fetch: (url, init) => fake.fetch(url, init) });
+  await client.send(w, "as before");
+  await client.send(w, "to this very thread", { expect: (await client.gateNow(w)).instance });
+
+  assert.deepEqual(said, [instance, instance, "open", null, instance]);
+});
+
+// ------------------------------------------------------------------ another inbox at the same address
+
+test("an inbox opened again at the same address is another inbox", async (t) => {
+  const { fake, a, w } = await pair(t);
+  const first = fake.threads.get(w).instance;
+  closingAfterItsGate(fake, w, { end: another });
+  const seen = watched(fake, w);
+  const said = expectsAt(fake, w);
+
+  const error = await refused(() => a.send(w, { text: "for the inbox that was there" }));
+
+  assert.deepEqual([seen(), said, error.message.includes(GONE)], [["gate", "post"], [first], true]);
+  assert.deepEqual([fake.threads.get(w).messages, fake.threads.get(w).instance === first], [[], false]);
+  const [entry] = Object.values(a.outbox);
+  assert.deepEqual([entry.instance, entry.status, entry.last_status, a.outboxPending()], [first, "refused", 410, []]);
+  assert.equal((await a.send(w, { text: "a new message is for the one that is there now" })).seq, 1);
+});
+
+for (const [when, look, posts] of [["before the look after its work", 1, 0], ["after that look", 2, 1]]) {
+  test(`an inbox replaced ${when} gets nothing`, async (t) => {
+    const { fake, a, w } = await pair(t);
+    const first = fake.threads.get(w).instance;
+    fake.gates.set(w, { require: { pow: { bits: 4, covers: 1 } } });
+    closingAfterItsGate(fake, w, { end: another, look });
+    const seen = watched(fake, w);
+    const said = expectsAt(fake, w);
+
+    await refused(() => a.send(w, { text: "after its work" }));
+
+    assert.deepEqual([seen(), said, fake.threads.get(w).messages], [["gate", "gate", ...Array(posts).fill("post")], Array(posts).fill(first), []]);
+  });
+}
+
+for (const when of ["never", "during the work", "after it"]) {
+  test(`a 428 is answered in the same inbox or not at all: another opened ${when}`, async (t) => {
+    const { fake, a, w } = await pair(t);
+    const first = fake.threads.get(w).instance;
+    const asks = { require: { pow: { bits: 4, covers: 1 } } };
+    const said = [];
+    const real = a.post.bind(a);
+    a.post = async (to, envelope, headers, instance) => {
+      said.push([Boolean(headers["X-Work"]), instance]);
+      return headers["X-Work"] ? real(to, envelope, headers, instance) : { status: 428, result: { error: "work required", gate: asks, seconds_left: 500 } };
+    };
+    if (when === "during the work") {
+      const work = a.client.work.bind(a.client);
+      a.client.work = (...given) => {
+        const nonce = work(...given);
+        another(fake, w);
+        return nonce;
+      };
+    }
+    if (when === "after it") closingAfterItsGate(fake, w, { end: another, look: 2 });
+
+    if (when === "never") assert.equal((await a.send(w, { text: "with its work" })).seq, 1);
+    else await refused(() => a.send(w, { text: "with its work" }));
+
+    assert.deepEqual(said, [[false, first], ...(when === "during the work" ? [] : [[true, first]])]);
+    assert.equal(fake.threads.get(w).messages.length, when === "never" ? 1 : 0);
+  });
+}
+
+/** A message whose answer never came: its id, with the service answering again afterwards. */
+async function unanswered(fake, runtime, w, how = "network") {
+  fake.failNext(how);
+  const error = await refusal(() => runtime.send(w, { text: "no answer to this one" }));
+  assert.equal(error.outcome, "unknown");
+  return error.message_id;
+}
+
+for (const [how, what] of [["network", "never came"], ["lost", "came, and whose answer did not"]]) {
+  test(`a message sent again after a restart is for the inbox it was written to: one that ${what}`, async (t) => {
+    // The one an uncertain message could do harm in: an answer meant for a question in the first inbox arrives in the next.
+    const { fake, a, w, again } = await pair(t);
+    const first = fake.threads.get(w).instance;
+    const id = await unanswered(fake, a, w, how);
+    const next = await again();
+    assert.equal(next.outbox[id].instance, first);
+    another(fake, w);
+    const seen = watched(fake, w);
+
+    const rows = await next.outboxRetry(id);
+
+    assert.deepEqual([rows.map((row) => [row.status, row.http]), seen(), fake.threads.get(w).messages], [[["attempted", 410]], ["gate"], []]);
+    assert.deepEqual([next.outbox[id].instance, next.outboxPending().map((one) => one.message_id)], [first, [id]]);
+  });
+}
+
+test("a message sent again to the same inbox arrives there", async (t) => {
+  const { fake, a, w } = await pair(t);
+  const { instance } = fake.threads.get(w);
+  const id = await unanswered(fake, a, w);
+  const said = expectsAt(fake, w);
+
+  const [row] = await a.outboxRetry(id);
+
+  assert.deepEqual([row.status, said, a.outbox[id].instance], ["delivered", [instance], instance]);
+});
+
+for (const kept of [undefined, null, "", "a".repeat(17), "A".repeat(16), "open", 7, ["a".repeat(16)], "a".repeat(16) + "\n"]) {
+  test(`an entry that names no inbox is for the one it finds: ${JSON.stringify(kept)}`, async (t) => {
+    // As an older version wrote it, or as something that is not an instance.
+    const { fake, a, w } = await pair(t);
+    const { instance } = fake.threads.get(w);
+    const id = await unanswered(fake, a, w);
+    if (kept === undefined) delete a.outbox[id].instance;
+    else a.outbox[id].instance = kept;
+    const said = expectsAt(fake, w);
+
+    const [row] = await a.outboxRetry(id);
+
+    assert.deepEqual([row.status, said, a.outbox[id].instance], ["delivered", [instance], instance]);
+  });
+}
+
+test("the disk says which inbox a message is for before it leaves", async (t) => {
+  const { fake, a, w, homeA } = await pair(t);
+  const real = a.post.bind(a);
+  const kept = [];
+  a.post = async (...given) => {
+    kept.push(...Object.values(JSON.parse(await readFile(join(homeA, "outbox.json"), "utf8"))).map((entry) => entry.instance));
+    return real(...given);
+  };
+
+  await a.send(w, { text: "hello" });
+
+  assert.deepEqual(kept, [fake.threads.get(w).instance]);
+});
+
+test("a partner with a new inbox at the same address gets the message there", async (t) => {
+  // A name is for whoever it names, wherever they are now. An address is for the inbox that was there.
+  const { fake, a, w } = await pair(t);
+  const first = fake.threads.get(w).instance;
+  closingAfterItsGate(fake, w, { end: another });
+  const said = expectsAt(fake, w);
+
+  const sent = await a.send("b", { text: "hello" });
+
+  const second = fake.threads.get(w).instance;
+  assert.deepEqual([sent.w, sent.seq, said, first === second], [w, 1, [first, second], false]);
+  const [one, two] = Object.values(a.outbox);
+  assert.deepEqual([one.status, one.last_status, two.status, two.replaces], ["refused", 410, "delivered", one.id]);
+});
+
+for (const [said, instance] of [
+  ["a".repeat(16), "a".repeat(16)], [" " + "b".repeat(16) + " ", "b".repeat(16)], [null, null], ["", null], ["a".repeat(15), null], ["a".repeat(17), null],
+  ["A".repeat(16), null], ["a".repeat(16) + ", " + "b".repeat(16), null], ["open", null], ["a".repeat(15) + "1", null],
+]) {
+  test(`the gate names its inbox in a header: ${JSON.stringify(said)}`, async () => {
+    const headers = { "Content-Type": "application/json", "X-Seconds-Left": "90", ...(said === null ? {} : { "X-Instance": said }) };
+    const client = new Aamio({ base: HOST, fetch: async () => new Response("{}", { status: 200, headers }) });
+
+    assert.deepEqual(await client.gateNow("q".repeat(20)), { gate: {}, gone: false, instance, read: true, status: 200 });
+  });
+}
+
+test("the library throws when what it expects is not there, and stores nothing", async () => {
+  const fake = new FakeAamio();
+  const client = new Aamio({ base: HOST, keys: Keys.generate(), fetch: (url, init) => fake.fetch(url, init) });
+  const w = "q".repeat(20);
+  client.gates.set(w, {});
+
+  await assert.rejects(client.send(w, "to an inbox that is open", { expect: "open" }), (error) => error instanceof AamioError && error.status === 412 && error.body.w === w);
+
+  assert.deepEqual([fake.threads.has(w), client.gates.has(w)], [false, false], "and the gate of an inbox that is not there is not kept");
+});
+
+test("the answer the library gives to a post whose inbox has closed is not stored either", async () => {
+  const fake = new FakeAamio();
+  const client = new Aamio({ base: HOST, keys: Keys.generate(), fetch: (url, init) => fake.fetch(url, init) });
+  const post = { id: "p".repeat(26), w: "q".repeat(20), key: Keys.generate().public };
+
+  await assert.rejects(client.board.answer(post, "I have it", { inbox: { w: "s".repeat(20) } }), (error) => error instanceof AamioError && error.status === 412 && error.body.w === post.w);
+
+  assert.equal(fake.threads.has(post.w), false);
 });
 
 // ------------------------------------------------------------------ a partner
@@ -301,9 +623,9 @@ function askedByA428(a, fake) {
   fake.gateFailures.push(json(429, { error: "Too many reads" }));
   const real = a.post.bind(a);
   const posted = [];
-  a.post = async (to, envelope, headers) => {
+  a.post = async (to, envelope, headers, instance) => {
     posted.push(headers["X-Work"] ?? null);
-    return headers["X-Work"] ? real(to, envelope, headers) : { status: 428, result: { error: "work required", gate: asks, seconds_left: 500 } };
+    return headers["X-Work"] ? real(to, envelope, headers, instance) : { status: 428, result: { error: "work required", gate: asks, seconds_left: 500 } };
   };
   return posted;
 }
@@ -398,21 +720,26 @@ test("a channel is not opened for an address that is gone", async (t) => {
   assert.deepEqual([[...fake.threads.keys()], a.state.channels.map((channel) => channel.label)], [threads, labels]);
 });
 
-test("a channel opened just before the other inbox closed says nobody has its address", async (t) => {
-  const { fake, a, w } = await pair(t);
-  const real = a.openChannelThread.bind(a);
-  a.openChannelThread = async (...given) => {
-    closed(fake, w);
-    return real(...given);
-  };
-  const seen = watched(fake, w);
+for (const [what, end] of [["closed", closed], ["was replaced", another]]) {
+  for (const [how, open] of [["to a partner", (a) => a.channelOpen("tender", { ttl: 600, to: "b" })],
+    ["with a key", (a, b, w) => a.channelOpenWith(b.keys.public, { ttl: 600, label: "tender", replyTo: w })]]) {
+    test(`a channel opened ${how} just before the other inbox ${what} says nobody has its address`, async (t) => {
+      const { fake, a, b, w } = await pair(t);
+      const real = a.openChannelThread.bind(a);
+      a.openChannelThread = async (...given) => {
+        end(fake, w);
+        return real(...given);
+      };
+      const seen = watched(fake, w);
 
-  const error = await refusal(() => a.channelOpen("tender", { ttl: 600, to: "b" }));
+      const error = await refusal(() => open(a, b, w));
 
-  assert.deepEqual([error.code, error.outcome, error.status, error.opened.label], ["send_failed", "refused", 410, "tender"]);
-  assert.match(error.fix, /so nobody has been given the address of tender\. Close it with channel close tender/);
-  assert.deepEqual([seen(), fake.threads.has(w)], [["gate", "gate"], false]);
-});
+      assert.deepEqual([error.code, error.outcome, error.status, error.opened.label], ["send_failed", "refused", 410, "tender"]);
+      assert.match(error.fix, /so nobody has been given the address of tender\. Close it with channel close tender/);
+      assert.deepEqual([seen(), fake.threads.get(w)?.messages ?? []], [["gate", "gate"], []]);
+    });
+  }
+}
 
 // ------------------------------------------------------------------ several at once, and the library
 
@@ -430,11 +757,19 @@ test("the library says whether an inbox is gone when it is asked, and still open
   const fake = new FakeAamio();
   const client = new Aamio({ base: HOST, keys: Keys.generate(), fetch: fake.fetch });
   const w = "q".repeat(20);
-  assert.deepEqual(await client.gateNow(w), { gate: {}, gone: true });
+  const gone = (status) => ({ gate: {}, gone: true, instance: null, read: false, status });
+  assert.deepEqual(await client.gateNow(w), gone(404));
   assert.equal((await client.send(w, "the first message there")).seq, 1, "a first message opens a thread, as the service has it");
-  assert.deepEqual([await client.gateNow(w), client.secondsLeft(w) > 590], [{ gate: {}, gone: false }, true]);
+  assert.deepEqual(await client.gateNow(w), gone(404), "which is no inbox before its owner has read it");
+  fake.threads.get(w).byAMessage = false;
+  const { instance } = fake.threads.get(w);
+  assert.deepEqual([await client.gateNow(w), client.secondsLeft(w) > 590], [{ gate: {}, gone: false, instance, read: true, status: 200 }, true]);
+  const unread = (status) => ({ gate: {}, gone: false, instance: null, read: false, status });
+  fake.gateFailures.push("network", json(503, null), json(404, { error: "Not found" }), new Response("<html>", { status: 200 }), json(200, []));
+  assert.deepEqual([await client.gateNow(w), await client.gateNow(w), await client.gateNow(w), await client.gateNow(w), await client.gateNow(w)],
+    [unread(0), unread(503), unread(404), unread(200), unread(200)], "what does not say it leaves what was read before, and says that it was not read now");
   expired(fake, w);
-  assert.deepEqual([await client.gateNow(w), client.secondsLeft(w), client.gates.has(w)], [{ gate: {}, gone: true }, null, false]);
+  assert.deepEqual([await client.gateNow(w), client.secondsLeft(w), client.gates.has(w)], [gone(410), null, false]);
 });
 
 // ------------------------------------------------------------------ the inbox of this home

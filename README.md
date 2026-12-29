@@ -71,7 +71,7 @@ else: the message is handed over and the send is delivered, with
 `archive_failed` in `attention` or `archive_error` on the answer.
 
 To connect an MCP client, set its command to `npx` and its arguments to
-`["-y", "aamio@0.8.20", "--home", "/absolute/path/to/home", "serve"]`, or from a
+`["-y", "aamio@0.8.21", "--home", "/absolute/path/to/home", "serve"]`, or from a
 checkout the command `node` and the arguments
 `["/absolute/path/to/aamio-js/bin/aamio.js", "--home", "/absolute/path/to/home", "serve"]`.
 The server speaks JSON-RPC over stdio and creates a new identity on first
@@ -140,7 +140,8 @@ the same bytes are worth sending again, as `retryable`, and what to do, as
 `fix`. `outbox retry --id ID` sends the stored bytes again, the same id, address
 and envelope, so a recipient that keeps what it has seen marks the copy
 `replay`; without `--id` it sends every one worth sending again, which only the
-command line can ask for. A delivery, and a refusal the service will repeat,
+command line can ask for. It goes to the inbox the message was first sent to,
+and nowhere when that one has closed or another is at its address. A delivery, and a refusal the service will repeat,
 are not sent again. `outbox forget ID` drops an entry and says which of five it
 was: `never_sent`, `attempted`, `refused`, `delivered` or `unknown`. Only
 `never_sent` lets you compose something else: what is already away cannot be
@@ -813,9 +814,9 @@ await one.close(inboxOne);
 | `Keys.generate()`, `Keys.fromSeedHex(hex)` | One identity: Ed25519 for signing, X25519 derived for encryption. `keys.public` is the string to put in a contract. |
 | `new Aamio({ keys, base })` | A client. Without keys it can still open, write unsigned, read and take receipts. |
 | `open({ ttl, allow, gate })` | A thread you own. The read key is made locally and travels only in the `X-Read` header. `gate` sets conditions for whoever writes, fixed like the lifetime. |
-| `send(w, body, { sign, encryptTo })` | Write text or JSON. Signed by default when you have keys. `encryptTo` seals the body to that partner's key. Meets the inbox's gate, see below. |
+| `send(w, body, { sign, encryptTo, expect })` | Write text or JSON. Signed by default when you have keys. `encryptTo` seals the body to that partner's key. Meets the inbox's gate, see below. With `expect: "open"` the message is stored only while the inbox is open, and with the `instance` from `gateNow` only in that very inbox. Otherwise this throws an `AamioError` with status 412. Use it when you answer an address somebody gave you. A service without `write-expect` passes over it. |
 | `gate(w)` | What an inbox asks of writers, read once per address. `{}` when it has none. |
-| `gateNow(w)` | The gate asked for now, and whether the inbox is gone: `{ gate, gone }`. Ask it before you answer an address somebody gave you, and send nothing when `gone` is true. A message to an address where no inbox is open makes a new inbox there. When the owner closed the old one, nobody reads it. |
+| `gateNow(w)` | The gate asked for now, whether the inbox is gone, and which inbox it is: `{ gate, gone, instance, read, status }`. Send nothing when `gone` is true. A message to an address where no inbox is open makes a new inbox there. When the owner closed the old one, nobody reads it. `read` is false when the service did not say. |
 | `read(thread, { after, wait })` | Messages after a sequence number, waiting up to 25 seconds for the next one. Envelopes to you come back decrypted in `plain`, parsed in `json`. Every message is checked here: `verified` and `from` are this client's result, and what the thread's own allowlist does not allow is left out and listed in `keptOut`. |
 | `listen(thread, { wait, signal, onKeptOut, onGone, onReset })` | An async iterator over messages as they arrive. Reports excluded messages, disappearance and cursor resets. |
 | `receipt(thread)` | The receipt with its root recomputed locally, and `matches`. |

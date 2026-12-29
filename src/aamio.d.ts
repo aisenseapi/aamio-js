@@ -415,15 +415,22 @@ export class Aamio {
     withdraw(): Promise<unknown>;
   };
   open(options?: { ttl?: number; allow?: string[]; gate?: Gate }): Promise<Thread>;
-  send(w: string, body: string | object, options?: { sign?: boolean; encryptTo?: string | null }): Promise<SendResult>;
+  /**
+   * expect is what has to be at w for the message to be stored: "open" for an inbox its owner has opened or read, and
+   * that is still open, or an instance for that very thread. When it is not there, nothing is stored and this throws an
+   * AamioError with status 412. Left out, a message to an address where nothing is opens a new thread there.
+   */
+  send(w: string, body: string | object, options?: { sign?: boolean; encryptTo?: string | null; expect?: "open" | "any" | (string & {}) | null }): Promise<SendResult>;
   /** What an inbox asks of writers, read once per address. {} when it has none or it cannot be told. */
   gate(w: string): Promise<Gate>;
   /**
    * The gate asked for now, whatever was read before, and whether the inbox is gone: it has closed or expired. A write
    * to an address nobody has open makes a new inbox there and is answered 201, so ask this before answering an address
-   * somebody gave you, and send nothing when gone is true. gone is false when the service did not say.
+   * somebody gave you, and send nothing when gone is true. gone is false when the service did not say, and read is
+   * whether it gave the gate now. instance is the thread it is the gate of, for expect on send(): the message is then
+   * stored in that inbox or nowhere. It is null when the service did not name it. status is 0 when nothing answered.
    */
-  gateNow(w: string): Promise<{ gate: Gate; gone: boolean }>;
+  gateNow(w: string): Promise<{ gate: Gate; gone: boolean; instance: string | null; read: boolean; status: number }>;
   /** How long w still takes writes, counted down from X-Seconds-Left on its gate, or null when the gate did not say. */
   secondsLeft(w: string): number | null;
   /** Seconds of proof of work one send may do here, or null for as long as it needs. Work estimated past it is not started. */

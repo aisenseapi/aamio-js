@@ -54,11 +54,13 @@ export class FakeAamio {
     this.hosted = new Set();
     this.closeFailures = [];
     this.openFailures = [];
+    // Whether it judges X-Expect where it stores a message, as services do from 0.7.109. An older one passes over it.
+    this.judges = true;
     // What doctor asks of a service: its health and its descriptor, as the real one answers them.
     this.healthStatus = 200;
     // A text /health answers instead, as a page in front of the service would; null for the service's own answer.
     this.healthText = null;
-    this.descriptor = { version: "0.7.43", protocol: { version: 1, capabilities: ["threads", "signing", "long-poll", "allowlist", "reset", "gate", "pow", "receipts", "presence", "board", "scopes", "read-limits", "sealed-claim", "canonical-keys"] } };
+    this.descriptor = { version: "0.7.43", protocol: { version: 1, capabilities: ["threads", "signing", "long-poll", "allowlist", "reset", "gate", "pow", "receipts", "presence", "board", "scopes", "read-limits", "sealed-claim", "canonical-keys", "write-expect"] } };
     this.refuseGate = false;
     this.boardPage = 200;
     this.boardScopeEcho = undefined;
@@ -119,7 +121,7 @@ export class FakeAamio {
   thread(w, { id = null, ttl = 600, allow = [] } = {}) {
     // Each thread an instance of its own, as the service gives it (aamio_thread_instance), unless the test service
     // plays one from before instances.
-    const instance = this.noInstance ? undefined : randomBytes(10).toString("hex").slice(0, 16);
+    const instance = this.noInstance ? undefined : Array.from(randomBytes(16), (byte) => "abcdefghijklmnopqrstuvwxyz234567"[byte % 32]).join("");
     const thread = { id, w, expire_at: this.time + ttl, allow, created_at: this.time, messages: [], instance };
     this.threads.set(w, thread);
     return thread;
@@ -160,9 +162,12 @@ export class FakeAamio {
       const thread = this.threads.get(w);
       if (thread && this.time >= thread.expire_at) return this.reply(410, { error: "Thread has expired", fix: "Open a new one.", w, expire_at: thread.expire_at });
       if (!thread && !this.gates.has(w) && !this.hosted.has(w)) return this.reply(404, { error: "No thread", w, fix: "Nobody has opened a thread at this address. A first message would open one." });
+      if (this.judges && thread?.byAMessage && !this.gates.has(w) && !this.hosted.has(w)) return this.reply(404, { error: "No inbox is open at this address", w, fix: "A message opened the thread that is here, not its owner." });
       return this.reply(200, this.gates.get(w) ?? thread?.gate ?? {}, {
         ...(thread ? { "X-Seconds-Left": String(Math.floor(thread.expire_at - this.time)), "X-Expire-At": String(thread.expire_at) } : {}),
         ...(this.hosted.has(w) ? { "X-Opened-Via": "hosted" } : {}),
+        // Which thread it is the gate of, as services that judge X-Expect say.
+        ...(this.judges && thread?.instance ? { "X-Instance": thread.instance } : {}),
       });
     }
     if (method === "DELETE" && parts.length === 1) {
@@ -180,7 +185,15 @@ export class FakeAamio {
       const failure = this.failures.shift();
       if (failure === "network") throw new TypeError("fetch failed");
       if (failure && failure !== "lost") return this.reply(failure, { error: `the test asked for ${failure}`, fix: "none" });
-      const thread = this.threads.get(w) ?? this.thread(w);
+      // What the sender expects to be here, judged where the message is stored. A test that gave an address a gate, or
+      // called it hosted, has an inbox there.
+      const there = this.threads.get(w);
+      const open = (there && !there.byAMessage) || this.gates.has(w) || this.hosted.has(w);
+      const expected = this.header(init, "X-Expect") ?? "any";
+      if (this.judges && expected === "open" && !open) return this.reply(412, { error: "No inbox is open at this address", w, fix: "Nothing was stored." });
+      if (this.judges && !["any", "open"].includes(expected) && there?.instance !== expected) return this.reply(412, { error: "The thread you expect is not at this address", w, fix: "Nothing was stored." });
+      const thread = there ?? this.thread(w);
+      if (!there && !open) thread.byAMessage = true;
       const key = this.header(init, "X-Key");
       const sig = this.header(init, "X-Sig");
       const verified = Boolean(key && sig && verify(key, threadSigningInput(w, body), sig));
@@ -216,6 +229,8 @@ export class FakeAamio {
       // thread at this address: the service says reset, and reads from the start (func_aamio_thread.php).
       if (!thread) return this.reply(200, { exists: false, messages: [], next: 0, ...(after > 0 ? { reset: { after, newest: 0, what: "The cursor sent was for a thread that is not here now, so next is 0: a thread that opens here starts again at one." } } : {}) });
       if (thread.id !== null && this.header(init, "X-Read") !== thread.id) return this.reply(403, { error: "wrong read key", fix: "Read with the key the thread was opened with." });
+      // Its owner reads it, so from now on what is written there reaches somebody.
+      thread.byAMessage = false;
       let reset = null;
       if (after > thread.messages.length) {
         reset = { after, newest: thread.messages.length, what: `after ${after} is past the last message this thread holds, ${thread.messages.length}, so the cursor is from an earlier thread at this address. This answer reads from the start, and next is the cursor to keep.` };

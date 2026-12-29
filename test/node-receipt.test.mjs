@@ -485,7 +485,7 @@ test("an inbox a write opened again in the same second is told apart by its inst
   assert.equal((await receiver.read()).length, 1);
   const inbox = receiver.channel("inbox");
   const first = inbox.instance;
-  assert.match(first, /^[0-9a-f]{16}$/, "the channel knows its thread by the instance the service named");
+  assert.match(first, /^[a-z2-7]{16}$/, "the channel knows its thread by the instance the service named");
   // The service restarts without its store, and in the same second a write opens a thread with an instance of its own.
   fake.forget(inbox.w);
   await sender.client.send(inbox.w, { text: "on the new thread" }, { encryptTo: receiver.keys.public });
@@ -540,7 +540,7 @@ test("an address its owner opened again in the same second with the same lifetim
   assert.equal(receipt.held_locally, 0, "nothing of this thread was read here");
   assert.equal(receipt.local_root_matches, null);
   assert.deepEqual(receipt.keys, [sender.keys.public], "and its signer is not named for a line this process did not read");
-  assert.match(receipt.local_check, /on another thread, instance [0-9a-f]{16}, opened at \d+ and expiring at \d+; this receipt is for instance 0{16}/);
+  assert.match(receipt.local_check, /on another thread, instance [a-z2-7]{16}, opened at \d+ and expiring at \d+; this receipt is for instance 0{16}/);
   assert.deepEqual((await receiver.read()).map((m) => m.body.text), ["on the new thread"]);
   const after = await receiver.receipt();
   assert.equal(after.local_root_matches, true);
@@ -746,7 +746,7 @@ test("a cursor kept without the thread's instance is read again from the start o
   const said = (await again.attentionTaken()).filter((note) => note.state === "reread");
   assert.equal(said.length, 1);
   assert.match(said[0].what, /cursor, 2, was kept by a client that did not keep the thread's instance/);
-  assert.match(again.channel("inbox").instance, /^[0-9a-f]{16}$/, "the instance is kept from now on");
+  assert.match(again.channel("inbox").instance, /^[a-z2-7]{16}$/, "the instance is kept from now on");
   assert.deepEqual(await again.read(), [], "once");
   assert.deepEqual((await again.attentionTaken()).filter((note) => note.state === "reread"), []);
 });
