@@ -13,9 +13,10 @@ import nacl from "tweetnacl";
 // what to do while the service is down are announced there, for every aamio
 // service. Change them here to move every default at once, or point one client
 // elsewhere with new Aamio({ base, board }), anchor(receipt, { endpoint }) and
-// proof(id, { base }). No other line of code names a host. The prefixes in the
-// signing strings, aamio-v1 and the rest, are protocol and not place, so they
-// stay, or this client stops understanding the others.
+// proof(id, { base }). No other line of code names a host but node-guide.js,
+// which checks the guide at aamio.at wherever the rest points. The prefixes in
+// the signing strings, aamio-v1 and the rest, are protocol and not place, so
+// they stay, or this client stops understanding the others.
 export const DEFAULT_BASE = "https://aamio.at";
 export const DEFAULT_BOARD = "https://board.aamio.at";
 export const VERIFYUM_MCP = "https://api.verifyum.com/mcp";

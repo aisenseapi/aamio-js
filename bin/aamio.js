@@ -12,6 +12,7 @@ import { AddonError, describe, disable, enable, enabledButMissing, installWords,
 import { parseCommand, probe, runCommand, usageOf } from "../src/node-addon-process.js";
 import { archiveStatus, parsePolicy } from "../src/node-archive.js";
 import { doctor, homeCheck } from "../src/node-doctor.js";
+import { EXITS, GUIDE_URL, told, verifyGuide } from "../src/node-guide.js";
 import { Stop } from "../src/node-pokes.js";
 import { AskFailed, INBOX_TTL as ASK_INBOX_TTL, ask as askPartner } from "../src/node-ask.js";
 import { encodeStatus, readStatus, startMonitor } from "../src/node-local-status.js";
@@ -124,6 +125,14 @@ const help = `Usage: aamio [--home DIR] [--host URL] [--no-archive] <command>
   contact inspect              Check a contact link or a public key someone gave you, read from standard input, as
                                in printf '%s' LINK | aamio contact inspect: whether it is well formed and its key
                                matches its prefix. It says nothing of who holds the key, and opens no home
+  guide verify [--all] [--json]
+                               Whether the guide at https://aamio.at/llms.txt is the one AI SENSE AS signed: two of the
+                               three keys this aamio carries signed it, aamio.at and at least two of the four other
+                               domains name the same keys in DNS, Verifyum's signed record says when, and it is no older
+                               than one verified here before, which is remembered beside the home. --all takes the three
+                               files the guide names as well, and --json is for agents. The exit code is 0 for verified,
+                               1 for invalid, 3 for expired and 4 when it could not be checked. No home, account, inbox
+                               or key of yours is used, and a verified guide gives nobody permission to act
   addon list                   The add-ons installed in this home, and which of them run here
   addon enable NAME            Let an installed add-on run here; addon disable NAME takes it out again
   addon NAME COMMAND ...       An add-on's own commands: aamio addon NAME --help lists them
@@ -228,8 +237,9 @@ const SPEC = {
   // inspect takes the contact on standard input and never as an argument, which a shell keeps in its history.
   "contact show": { positional: [] },
   "contact inspect": { positional: [] },
+  "guide verify": { positional: [], switches: ["--all", "--json"] },
 };
-const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke", "contact"];
+const GROUPS = ["partner", "outbox", "board", "scope", "channel", "transport", "poke", "contact", "guide"];
 // Commands one word deeper, as aamio-python and aamio-php have them: transport profile add and transport profile remove.
 const SUBGROUPS = ["transport profile"];
 
@@ -886,6 +896,17 @@ async function standardInput(most) {
   return Buffer.concat(parts).subarray(0, most);
 }
 
+/** aamio guide verify: for a person in a few lines, or with --json for an agent. No home is opened or made. */
+async function guideVerify({ home, host, options }) {
+  if (host !== undefined) {
+    process.stderr.write(`guide verify reads ${GUIDE_URL} and no other host, so it takes no --host.\n`);
+    return 2;
+  }
+  const answer = await verifyGuide(home, options.all === true);
+  process.stdout.write((options.json ? JSON.stringify(answer) : told(answer, process.stdout.isTTY === true)) + "\n");
+  return EXITS[answer.status];
+}
+
 async function main() {
   let options;
   try {
@@ -904,6 +925,8 @@ async function main() {
   // And these: show reads the home's key file and nothing else, and inspect reads standard input alone.
   else if (command === "contact show") return contactShow(home, host);
   else if (command === "contact inspect") return contactInspect();
+  // Asked before there is a home, and by an agent that has none: whether the guide it is about to read is the signed one.
+  else if (command === "guide verify") return guideVerify(options);
   else if (command === "status") process.stdout.write(encodeStatus(await readStatus(home)) + "\n");
   else if (command === "serve") {
     // The add-ons enabled in this home, read before the home is taken: one
