@@ -71,7 +71,7 @@ else: the message is handed over and the send is delivered, with
 `archive_failed` in `attention` or `archive_error` on the answer.
 
 To connect an MCP client, set its command to `npx` and its arguments to
-`["-y", "aamio@0.8.21", "--home", "/absolute/path/to/home", "serve"]`, or from a
+`["-y", "aamio@0.8.22", "--home", "/absolute/path/to/home", "serve"]`, or from a
 checkout the command `node` and the arguments
 `["/absolute/path/to/aamio-js/bin/aamio.js", "--home", "/absolute/path/to/home", "serve"]`.
 The server speaks JSON-RPC over stdio and creates a new identity on first
@@ -98,6 +98,9 @@ A new partner's name is at most 32 letters, digits, dots, dashes and
 underscores, with a letter or a digit first, so it is one word in every shell
 and the same on the command line, over MCP and in a pairing. A name that is in
 your address book already stays as it is.
+
+An address book holds at most 100 partners, since an inbox can name at most 100.
+One more is refused, and the answer says how to take one out.
 
 Once there are partners in the address book, the inbox takes writes from them
 only, and opens again when the book changes. Before the first one, a read opens

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { GateStop, isKey, utf8 } from "./aamio.js";
 import { ContactRefusal, checkPublicService, contactCard, inspectContact } from "./node-contact-link.js";
 import { readIdentity } from "./node-identity.js";
-import { OUTBOX_NOTES, SEND_STOPS, checkGate, outboxOutcome, stopFields, unfitJson, unfitText } from "./node-runtime.js";
+import { MAX_PARTNERS, OUTBOX_NOTES, SEND_STOPS, checkGate, outboxOutcome, stopFields, unfitJson, unfitText } from "./node-runtime.js";
 import { toolsOf } from "./node-addons.js";
 import { HOST_QUESTION, callTool } from "./node-addon-process.js";
 
@@ -589,6 +589,12 @@ async function addPartner(runtime, args, ask) {
   }
   // The book's own spelling, so the key replaces the entry the user is told about.
   if (held) name = held.name;
+  // Before the user is asked for a key that could not be added.
+  const many = runtime.partners.length;
+  if (!held && many >= MAX_PARTNERS) {
+    const takingOut = commandByHand(runtime.home, "partner remove NAME");
+    return [{ added: false, partner: name, error: `the address book holds ${many} partners, and an inbox names at most ${MAX_PARTNERS}, so ${name} was not added`, error_code: "partners_full", fix: `The user chooses a partner they no longer need: stop this server, run the command in by_hand in ${takingOut.shell} with that partner's name in place of NAME, and start the server again. Then call aamio_partner_add again.`, by_hand: takingOut }, true];
+  }
   const manual = byHand(runtime.home, name);
   const instead = `stop this server, run the command in by_hand in ${manual.shell} with the key ${name} gave them in place of KEY, and start the server again`;
   if (!ask) {

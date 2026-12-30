@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { Keys } from "../src/aamio.js";
 import { initIdentity } from "../src/node-identity.js";
 import { serveMcp } from "../src/node-mcp.js";
-import { NodeRuntime, outboxOutcome } from "../src/node-runtime.js";
+import { MAX_PARTNERS, NodeRuntime, outboxOutcome } from "../src/node-runtime.js";
 import { CONTACT_FIELDS } from "../src/node-contact.js";
 import { PAIR_FIELDS, PAIR_TEXT, pairCode, pairCommitment } from "../src/node-pair.js";
 import { BOARD, FakeAamio } from "./fake-aamio.mjs";
@@ -314,6 +314,40 @@ test("the name of the partner is the owner's, and never takes another partner's"
   assert.deepEqual([(await kept(answerer, postId)).said, await steps(sender)], [null, []], "none of them was a yes");
   assert.equal((await answerer.pokePair(postId, { code: digits, name: "K\u00e5re.2" })).contact.pair.name, "K\u00e5re.2", "letters are letters in every alphabet");
   assert.deepEqual(answerer.partners.map((p) => [p.name, p.key]), [["ola", other]], "and nobody is added by one yes");
+});
+
+/** The address book as full as it may be, of partners who are nobody here. */
+const fill = (runtime) => { runtime.partnersFile = Array.from({ length: MAX_PARTNERS }, (_, number) => ({ name: `p${number}`, key: Keys.generate().public })); };
+
+test("a full address book is said before the yes goes", async (t) => {
+  const two = await toTheCode(t);
+  const { sender, receiver: answerer, postId, code: digits } = two;
+  fill(answerer);
+  const refused = await refusal(() => answerer.pokePair(postId, { code: digits, name: "ola" }));
+  assert.deepEqual([refused.code, refused.message], ["partners_full", "the address book holds 100 partners, and an inbox names at most 100, so there is no room for this one and nothing was sent. "
+    + "Take out one you no longer need with aamio partner remove NAME, then do this again"]);
+  assert.equal(await code(async () => answerer.pokePairName(postId, "ola")), "partners_full", "an app that asks the user for the digits hears it before it asks");
+  assert.deepEqual([(await kept(answerer, postId)).said, await steps(sender)], [null, []], "so the other side writes no partner this one could not");
+  // The key the contact is with is in the book already: the pairing adds nobody.
+  answerer.partnersFile[0] = { name: "naboen", key: sender.keys.public };
+  assert.equal((await answerer.pokePair(postId, { code: digits })).contact.pair.name, "naboen");
+  await sender.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual([await taken(answerer), (await kept(answerer, postId)).state, answerer.partners.length], [["agreed"], "done", 100]);
+});
+
+test("an address book that filled up after the yes is said, and the partner written when there is room", async (t) => {
+  const two = await toTheCode(t);
+  const { sender, receiver, postId, code: digits } = two;
+  await receiver.pokePair(postId, { code: digits, name: "ola" });
+  fill(receiver);
+  await sender.pokePair(postId, { code: digits, name: "kari" });
+  assert.deepEqual([await taken(receiver), receiver.partners.some((p) => p.name === "ola")], [["agreed"], false]);
+  const [told] = await notes(receiver, "pair_not_finished");
+  assert.equal(told.what, `Both of you have said yes in the pairing with the contact ${postId}, and the partner could not be written: the address book holds 100 partners, and an inbox names at most 100, `
+    + `so ola was not added. Take out one you no longer need with aamio partner remove NAME, then do this again. aamio poke pair ${postId} tries again while the contact lives; `
+    + "aamio partner add NAME KEY adds them by hand.");
+  await receiver.partnerRemove("p0");
+  assert.deepEqual([(await receiver.pokePair(postId)).contact.pair.state, receiver.partners.find((p) => p.name === "ola")?.key], ["done", sender.keys.public]);
 });
 
 /** The media two machines have, as their transports' manifests would say them. */

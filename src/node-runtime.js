@@ -519,6 +519,15 @@ export function isNewPartnerName(name) {
   return typeof name === "string" && NEW_NAME.test(name);
 }
 
+/**
+ * The most partners an address book takes. The inbox names every one of them to the service, which takes a hundred keys in
+ * one list. With one more the next inbox could not be opened, and nobody reached this home once the old one was over.
+ */
+export const MAX_PARTNERS = 100;
+
+/** Why nobody more goes into the address book, and what to do about it. held is how many it has, so what did not happen. */
+const bookIsFull = (held, so) => `the address book holds ${held} partners, and an inbox names at most ${MAX_PARTNERS}, so ${so}. Take out one you no longer need with aamio partner remove NAME, then do this again`;
+
 /** A partner's name as any partner's may be, in the address book already or not. Throws invalid_name. */
 function checkPartnerName(name) {
   if (typeof name !== "string" || !NAME.test(name)) throw runtimeError("invalid_name", NEW_PARTNER_NAME);
@@ -1399,6 +1408,10 @@ export class NodeRuntime {
     if (!trusted && !this.partners.some((p) => p.name === name) && !isNewPartnerName(name)) throw runtimeError("invalid_name", NEW_PARTNER_NAME);
     const near = this.partners.find((p) => p.name !== name && p.name.toLowerCase() === name.toLowerCase() && p.key !== key);
     if (near) throw runtimeError("ambiguous_partner", `${near.name} is in the address book with another key, and ${name} differs from it only in upper and lower case, which would make a send by name a guess. Choose another name.`);
+    // A new key for a name in the book, or a new name for a key, adds nobody and always goes.
+    if (this.partners.length >= MAX_PARTNERS && this.partners.every((p) => p.name !== name && p.key !== key)) {
+      throw runtimeError("partners_full", bookIsFull(this.partners.length, `${name} was not added`));
+    }
     // The new book counts only once partners.json holds it. Put in place
     // first, a write that failed left this server sending to the new key and
     // opening its inbox to it, and the next start back on the old one (the
@@ -1816,6 +1829,7 @@ export class NodeRuntime {
   /** A new inbox with the address book as it is now. The old one is kept under another label, and marked muted when it names a key no longer there. */
   async rotateInbox(reason, { caller = false } = {}) {
     const old = this.channel("inbox");
+    const held = Boolean(old) && !old.gone && old.expire_at > this.now();
     let wanted = this.wantedAllow();
     // The last partner is gone: signed only, rather than open to anyone at an address the partners had.
     if (wanted === null && old && (old.allow || []).length) wanted = ["*"];
@@ -1823,7 +1837,13 @@ export class NodeRuntime {
     try {
       thread = await this.client.open({ ttl: INBOX_TTL, allow: wanted ?? undefined });
     } catch (error) {
-      const what = `the inbox could not be opened again after ${reason}: ${error.status ?? 0} ${JSON.stringify(error.body ?? error.message)}. The old inbox stays in use with its old list.`;
+      let why = `${error.status ?? 0} ${JSON.stringify(error.body ?? error.message)}`;
+      if (error.status === 400 && wanted !== null && wanted.length > MAX_PARTNERS) {
+        // A book from before the limit, or filled by another program: the service's own words name a list the owner has not seen.
+        why = `the address book holds ${wanted.length} partners, and an inbox names at most ${MAX_PARTNERS}. Take out those you no longer need with aamio partner remove NAME`;
+      }
+      const what = held ? `the inbox could not be opened again after ${reason}: ${why}. The old inbox stays in use with its old list.`
+        : `the inbox could not be opened: ${why}. There is none until it can be.`;
       this.note("inbox", "rotation_failed", what, old?.w ?? null);
       return { rotated: false, inbox: old?.w ?? null, error: what };
     }
@@ -1848,7 +1868,7 @@ export class NodeRuntime {
       // What the muting said is taken back with it, and nothing else: a
       // transport may have said something of its own while the save was out.
       this.attention.splice(noted, saidOfMuting);
-      const what = `the inbox opened again after ${reason} could not be written down (${error.code || error.message}), so it is not used: a partner would write where this home cannot read after a restart. ${old ? "The old inbox stays in use with its old list." : "There is no inbox until state.json can be written."}`;
+      const what = `the inbox opened again after ${reason} could not be written down (${error.code || error.message}), so it is not used: a partner would write where this home cannot read after a restart. ${held ? "The old inbox stays in use with its old list." : "There is no inbox until state.json can be written."}`;
       this.note("inbox", "rotation_failed", what, old?.w ?? null);
       return { rotated: false, inbox: old?.w ?? null, error: what };
     }
@@ -4760,6 +4780,10 @@ export class NodeRuntime {
    */
   pairName(record, name) {
     const known = this.partnerByKey(record.key);
+    // Said before the yes goes: after it the other side would have written its partner, and this one could not.
+    if (!known && this.partners.length >= MAX_PARTNERS) {
+      throw runtimeError("partners_full", bookIsFull(this.partners.length, "there is no room for this one and nothing was sent"));
+    }
     let chosen = name;
     if (chosen === null || chosen === undefined) {
       chosen = known ? known.name : record.name ?? null;

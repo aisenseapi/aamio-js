@@ -143,6 +143,7 @@ export class FakeAamio {
       const id = this.header(init, "X-Read");
       if (!id || deriveAddress(id) !== w) return this.reply(400, { error: "X-Read does not derive this address", fix: "Make w from the read key." });
       const allow = (this.header(init, "X-Allow") || "").split(",").map((key) => key.trim()).filter(Boolean);
+      if (allow.length > 100) return this.reply(400, { error: "allow lists at most 100 keys", fix: "The message above names the header or argument at fault and the values it accepts." });
       const thread = this.thread(w, { id, ttl: Number(this.header(init, "X-TTL") || 600), allow: allow.includes("*") ? ["*"] : allow });
       // The conditions for whoever writes, in the body of the same request, set once.
       const asked = body ? JSON.parse(body) : {};
