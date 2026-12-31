@@ -228,7 +228,7 @@ export class FakeAamio {
       let after = parts[1] === "after" ? Number(parts[2]) : 0;
       // A cursor sent to an address with no thread, or past the last message of the one there, is from an earlier
       // thread at this address: the service says reset, and reads from the start (func_aamio_thread.php).
-      if (!thread) return this.reply(200, { exists: false, messages: [], next: 0, ...(after > 0 ? { reset: { after, newest: 0, what: "The cursor sent was for a thread that is not here now, so next is 0: a thread that opens here starts again at one." } } : {}) });
+      if (!thread) return this.reply(200, { exists: false, count: 0, messages: [], next: 0, ...(after > 0 ? { reset: { after, newest: 0, what: "The cursor sent was for a thread that is not here now, so next is 0: a thread that opens here starts again at one." } } : {}) });
       if (thread.id !== null && this.header(init, "X-Read") !== thread.id) return this.reply(403, { error: "wrong read key", fix: "Read with the key the thread was opened with." });
       // Its owner reads it, so from now on what is written there reaches somebody.
       thread.byAMessage = false;
@@ -271,7 +271,7 @@ export class FakeAamio {
         messages = kept;
       }
       const next = messages.length ? messages[messages.length - 1].seq : after;
-      const answer = { exists: true, created_at: thread.created_at, expire_at: thread.expire_at, instance: thread.instance, messages: messages.map((m) => ({ ...m })), next };
+      const answer = { exists: true, created_at: thread.created_at, expire_at: thread.expire_at, count: thread.messages.length, instance: thread.instance, messages: messages.map((m) => ({ ...m })), next };
       if (more) answer.more = true;
       if (tooLarge) answer.too_large = tooLarge;
       if (reset) answer.reset = reset;

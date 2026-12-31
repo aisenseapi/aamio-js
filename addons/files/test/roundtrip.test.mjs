@@ -206,6 +206,48 @@ test("a program that answers and keeps the pipe open is not waited for", { timeo
   }
 });
 
+test("an offer sent before the receiver started is passed over and said so, and the same file sent again is taken", { timeout: 120_000 }, async (t) => {
+  // The receiver marks what its inbox held when it started by the count the service gives with every read. The fake
+  // answered without that count, so here, and nowhere else, an offer from before was taken for a new one.
+  const { root, home, files } = await world(t);
+  const card = await home("card");
+  const pc = await home("pc");
+  await pc.cli("partner", "add", "card", card.key);
+  await card.cli("partner", "add", "pc", pc.key);
+  const source = join(root, "måling.bin");
+  writeFileSync(source, Buffer.from(Array.from({ length: 16384 }, (_, i) => i % 256)));
+  const folder = join(root, "out");
+  mkdirSync(folder);
+  const receiving = (...before) => {
+    const receive = files(pc, ...before, "receive", "card", folder, "--accept-if", "name=måling.bin,max-bytes=16384");
+    receive.stdin.end();
+    return receive;
+  };
+  // pc listens once and gives up, so card knows where its inbox is. The last --timeout given is the one that counts.
+  const once = await finished(receiving("--timeout", "1"));
+  assert.equal(once.status, 1, once.stdout + once.stderr);
+  assert.match(once.stderr, /Timed out waiting for offer\./);
+  // Nobody listens now. The offer is in the inbox when the sender says it is sent, and the sender waits three seconds.
+  const early = files(card, "--timeout", "3", "send", "pc", source);
+  const gaveUp = finished(early);
+  await lineWith(early, "Offer sent to pc");
+  const receive = receiving("--timeout", "60");
+  const received = finished(receive);
+  await lineWith(receive, "Skipped an offer that came before this receive started");
+  const first = await gaveUp;
+  assert.equal(first.status, 1, first.stdout + first.stderr);
+  assert.match(first.stderr, /Timed out waiting for accept\/decline\./);
+  const id = /Offer sent to pc: måling\.bin \(16384 bytes\), transfer ([0-9a-f]{32})\./.exec(first.stdout)[1];
+  assert.deepEqual(readdirSync(folder), [], "nothing is saved from the offer that was passed over");
+  const [from, to] = await Promise.all([finished(files(card, "send", "pc", source)), received]);
+  assert.deepEqual([from.status, to.status], [0, 0], from.stdout + from.stderr + to.stdout + to.stderr);
+  assert.ok(to.stdout.includes(`Skipped an offer that came before this receive started: transfer ${id}. The sender can send it again.`), to.stdout);
+  assert.match(from.stdout, /Received by pc: måling\.bin {2}SHA-256 [0-9a-f]{64}/);
+  assert.ok(!from.stdout.includes(id), "the file sent again is a transfer of its own");
+  assert.match(to.stdout, /Accepted: rule 1 fits/);
+  assert.deepEqual(readFileSync(join(folder, "måling.bin")), readFileSync(source));
+});
+
 const python = !(PYTHON && CHECKOUT) && "AAMIO_TEST_PYTHON and AAMIO_PYTHON_CHECKOUT name the Python edition";
 
 for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python", "node"]]) {
