@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { Resolver } from "node:dns/promises";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +116,26 @@ test("both kinds of trouble with the files are told", async (t) => {
   assert.equal(answer.error, "not the file the guide names: https://aamio.at/llms-full.txt, and could not be fetched: https://aamio.at/api.md (HTTP 404)");
 });
 
+test("a second look does not take the first one's note for an older check", async (t) => {
+  const home = join(folder(t), "home");
+  const made = put(CASES["a file it names, changed"]);
+  const answer = await verifyGuide(home, true);
+  assert.equal(made.asked.filter((url) => url === GUIDE_URL).length, 2);
+  assert.deepEqual([answer.error_code, answer.history.first, answer.history.saved], ["file_changed", true, true]);
+  assert.equal((await verifyGuide(home, true)).history.first, false);
+});
+
+test("which domains were quiet is said", async (t) => {
+  const home = join(folder(t), "home");
+  put(CASES["two domains, two with none and one with other keys"]);
+  const answer = await verifyGuide(home);
+  assert.deepEqual(answer.dns.domains, { "aamio.at": "match", "aamio.no": "none", "aamio.pl": "differs", "aamio.org": "match", "aamio.la": "none" });
+  assert.match(answer.error, /No record came from aamio\.no, aamio\.la$/);
+  assert.doesNotMatch(answer.fix, /Do not follow/);
+  put(CASES["two domains, and three that do not answer"]);
+  assert.equal((await verifyGuide(home)).dns.domains["aamio.la"], "unanswered");
+});
+
 test("a guide put out between two of its files is fetched again", async (t) => {
   const made = put(CASES["the text a byte longer"]);
   const first = world.fetch;
@@ -173,6 +193,16 @@ test("a memory that cannot be read verifies nothing, and one that cannot be writ
   } else {
     assert.equal(answer.error_code, "history_unreadable", "where the system says of such a folder that it cannot be read");
   }
+});
+
+test("a link to nowhere where the folder goes is a memory that cannot be written", async (t) => {
+  const root = folder(t);
+  put(CASES["the guide, its signatures and its proof"]);
+  // A junction is the link anyone can make on Windows, and elsewhere the word means nothing.
+  symlinkSync(join(root, "gone"), join(root, "home-guide"), "junction");
+  const { status, history } = await verifyGuide(join(root, "home"));
+  assert.deepEqual([status, history.first, history.saved], ["verified", true, existsSync(join(root, "gone"))], JSON.stringify(history));
+  assert.equal("error" in history, !history.saved);
 });
 
 /** A server on this machine that gives every connection the same bytes, and keeps what it was asked. */
@@ -241,11 +271,18 @@ test("what is not a whole file is none", async (t) => {
 });
 
 test("a server that never ends is left", async (t) => {
-  const slow = await answers(t, ["HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n", ...Array(9000).fill("x")], 50);
-  const silent = await answers(t, [""], 50);
+  const servers = await Promise.all([
+    ["HTTP/1.1 200 OK\r\nContent-Length: 9000\r\n\r\n", "x"],
+    ["HTTP/1.1 200 OK\r\nX-Slow: ", "x"],
+    ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=", "x"],
+    ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX: ", "x"],
+    ["", "HTTP/1.1 102 Processing\r\n\r\n"],
+    ["", ""],
+  ].map(([start, drop]) => answers(t, [start, ...Array(400).fill(drop)], 50)));
   world.requestMs = 1000;
+  t.after(() => { world.requestMs = 30_000; });
   const began = Date.now();
-  await Promise.all([slow, silent].map(({ url }) => assert.rejects(fetchFile(url, 10_000), { message: "no whole file in 1 seconds" })));
+  await Promise.all(servers.map(({ url }) => assert.rejects(fetchFile(url, 10_000), { message: "no whole file in 1 seconds" })));
   assert.ok(Date.now() - began < 10_000);
 });
 
@@ -279,8 +316,9 @@ async function nameServer(t, reply) {
   await new Promise((done) => { socket.bind(0, "127.0.0.1", done); });
   t.after(() => socket.close());
   const resolver = new Resolver({ timeout: 200, tries: 1 });
-  resolver.setServers([`127.0.0.1:${socket.address().port}`]);
-  return { resolver, asked };
+  const { port } = socket.address();
+  resolver.setServers([`127.0.0.1:${port}`]);
+  return { resolver, asked, port };
 }
 
 test("a name has the records that stand at it, and no answer is not no record", async (t) => {
@@ -296,6 +334,26 @@ test("a name has the records that stand at it, and no answer is not no record", 
   for (const reply of [() => 2, () => 5, () => null, (kind) => (kind === 16 ? [text("one")] : null), (kind) => (kind === 16 ? [text("one")] : 2)]) {
     await assert.rejects(look(reply), (error) => error.code !== "ENODATA" && error.code !== "ENOTFOUND");
   }
+});
+
+test("a question nobody answers does not hold the command when the other one has failed", async (t) => {
+  // TXT is refused at once, and nothing is said to CNAME.
+  const { port } = await nameServer(t, (kind) => (kind === 16 ? 2 : null));
+  const code = `import { Resolver } from "node:dns/promises";
+    import { lookUp } from ${JSON.stringify(new URL("../src/node-guide.js", import.meta.url).href)};
+    const resolver = new Resolver({ timeout: 8000, tries: 2 });
+    resolver.setServers(["127.0.0.1:${port}"]);
+    await lookUp("k1._aamio-sign.aamio.at", resolver).catch((error) => console.log(error.code));`;
+  const began = Date.now();
+  const said = await new Promise((done, failed) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.setEncoding("utf8").on("data", (part) => { out += part; });
+    child.on("error", failed);
+    child.on("close", (exit) => done(`${exit} ${out.trim()}`));
+  });
+  assert.equal(said, "0 ESERVFAIL");
+  assert.ok(Date.now() - began < 7000, `the command ended after ${Date.now() - began} ms`);
 });
 
 /** One run of the command, with a case in place of the network. */

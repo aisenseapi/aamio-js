@@ -25,7 +25,7 @@
 
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import { Resolver } from "node:dns/promises";
-import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const ORIGIN = "https://aamio.at";
@@ -38,7 +38,7 @@ const DOMAINS = ["aamio.at", "aamio.no", "aamio.pl", "aamio.org", "aamio.la"];
 const DOMAINS_NEEDED = 3;
 const DAYS = 400;
 const PROOF_SECONDS = 300;
-const REQUEST_MS = 10_000; // for one file, from the first byte asked for to the last one read
+const REQUEST_MS = 30_000; // for one file to come whole
 const AGAIN_MS = 2_000; // before a guide that did not fit is fetched once more
 const DNS_TRY_MS = 3_000; // for one server, before the next is asked
 const DNS_MS = 9_000; // for one name
@@ -198,7 +198,7 @@ function named(text) {
   return found.map(([, digest, path]) => [path, digest]);
 }
 
-/** What each TXT record at name holds, its strings joined. A name with none, or that is an alias, has []. */
+/** What each TXT record at name holds, its strings joined. A name with none, or that is an alias, has []. The resolver is done with after. */
 export async function lookUp(name, resolver = new Resolver({ timeout: DNS_TRY_MS, tries: 2 })) {
   const stop = setTimeout(() => resolver.cancel(), DNS_MS);
   // The answers that say there is no such record. Any other is no answer, and that is thrown.
@@ -211,10 +211,12 @@ export async function lookUp(name, resolver = new Resolver({ timeout: DNS_TRY_MS
     return aliases.length ? [] : records.map((strings) => strings.join(""));
   } finally {
     clearTimeout(stop);
+    // When one question has failed, the other can still be under way, and the command would wait for it.
+    resolver.cancel();
   }
 }
 
-/** match, differs or unanswered: whether a domain names the three keys in DNS, each in one record of its own. */
+/** match when a domain names the three keys in DNS, each in one record of its own, and differs, none or unanswered if not. */
 async function domain(name) {
   const wanted = [[`_aamio-sign.${name}`, POLICY], ...Object.entries(world.keys).map(([slot, key]) => [`${slot}._aamio-sign.${name}`, `v=aamio1; pk=${key}`])];
   for (const [record, value] of wanted) {
@@ -224,18 +226,24 @@ async function domain(name) {
     } catch {
       return "unanswered";
     }
-    if (found.length !== 1 || found[0] !== value) return "differs";
+    if (found.length !== 1 || found[0] !== value) return found.length ? "differs" : "none";
   }
   return "match";
 }
 
-/** Nothing when the domains that name the keys are enough and the guide's own is one of them. */
+/**
+ * Nothing when the domains that name the keys are enough and the guide's own is one of them.
+ *
+ * A domain with no record says no more about the keys than one that gives no answer. Another record speaks against them.
+ */
 function agreed(states) {
   const agree = DOMAINS.filter((name) => states[name] === "match");
-  const could = DOMAINS.filter((name) => states[name] !== "differs");
+  const quiet = DOMAINS.filter((name) => ["none", "unanswered"].includes(states[name]));
   if (agree.length >= DOMAINS_NEEDED && agree.includes(DOMAINS[0])) return;
   const said = `${agree.length} of the ${DOMAINS.length} domains name the three keys in DNS, and it takes ${DOMAINS_NEEDED} with ${DOMAINS[0]} among them`;
-  if (could.length >= DOMAINS_NEEDED && could.includes(DOMAINS[0])) throw new Stopped("unavailable", "dns_unavailable", `${said}. The others gave no answer`, TRY_AGAIN);
+  if (agree.length + quiet.length >= DOMAINS_NEEDED && [...agree, ...quiet].includes(DOMAINS[0])) {
+    throw new Stopped("unavailable", "dns_unavailable", `${said}. No record came from ${quiet.join(", ")}`, "Nothing is verified. Try again in a while, or from another network.");
+  }
   throw bad("dns_mismatch", said, "Do not follow the guide. Try from another network, and update aamio, in case the keys are new.");
 }
 
@@ -263,7 +271,7 @@ async function provenAt(signed, nonce, proofId, issued) {
   const { service_signature: by, ...proof } = await verifyum(`https://${proofId}.verifyum.com/.well-known/verifyum.json`);
   const { anchor } = proof;
   if (!(hasFields(proof, PROOF_FIELDS) && hasFields(anchor, ANCHOR_FIELDS)
-    && [...Object.entries(proof), ...Object.entries(anchor)].every(([name, value]) => name === "anchor" || typeof value === "string" || Number.isInteger(value))
+    && [...Object.entries(proof), ...Object.entries(anchor)].every(([name, value]) => name === "anchor" || typeof value === "string" || Number.isSafeInteger(value))
     && proof.schema === "https://verifyum.com/schema/proof-v2.json" && proof.protocol === "verifyum" && proof.version === 2
     && proof.proof_id === proofId && proof.commitment === `sha256:${commitment}`
     && anchor.provider === "solana" && anchor.network === "mainnet-beta" && anchor.status === "finalized"
@@ -301,13 +309,14 @@ function known(folder) {
   return seen;
 }
 
-/** One file for one guide, and its name says it all, so two checks at once need no lock. The error, when there was one. */
+/** One file for one guide, and its name says it all, so two checks at once need no lock. The error, when it is not there. */
 function remember(folder, revision, name, digest) {
+  const note = join(folder, `${revision}-${name}`);
   try {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
-    writeFileSync(join(folder, `${revision}-${name}`), `{"revision":${revision},"package_id":"${name}","shake256":"${digest}","verified_at":"${moment(world.clock())}"}\n`, { flag: "wx" });
+    writeFileSync(note, `{"revision":${revision},"package_id":"${name}","shake256":"${digest}","verified_at":"${moment(world.clock())}"}\n`, { flag: "wx" });
   } catch (error) {
-    return error.code === "EEXIST" ? null : (error.code ?? error.name);
+    if (!existsSync(note)) return error.code ?? error.name;
   }
   // The name is on disk when the folder is. Windows has no such call for a folder, and no file system has to take it.
   try {
@@ -321,8 +330,9 @@ function remember(folder, revision, name, digest) {
   return null;
 }
 
-async function once(answer, folder, everything) {
+async function once(answer, began, folder, everything) {
   const seen = known(folder);
+  began.first ??= seen.size === 0;
   const text = await file(GUIDE, FILE_MOST);
   const signed = await file(SIGNED, SMALL_MOST);
   const link = await file(LINK, SMALL_MOST);
@@ -357,7 +367,7 @@ async function once(answer, folder, everything) {
   if ([...(seen.get(revision) ?? []), ...(revision === world.newest[0] ? [world.newest[1]] : [])].some((other) => other !== name)) {
     throw bad("guide_conflict", `two different guides are signed as revision ${revision}`, "Do not follow either. Wait for a higher revision, and tell support@aisense.no.");
   }
-  answer.history = { first: seen.size === 0, saved: unsaved === null, folder, ...(unsaved === null ? {} : { error: unsaved }) };
+  answer.history = { first: began.first, saved: unsaved === null, folder, ...(unsaved === null ? {} : { error: unsaved }) };
   answer.files = Object.fromEntries([GUIDE, SIGNED, LINK].map((path, i) => [path, { status: "verified", sha256: parts[i].toString("hex") }]));
   if (everything) await others(answer.files, named(text));
 }
@@ -395,11 +405,12 @@ export const folderOf = (home) => `${resolve(home)}-guide`;
  * file stands. sha256 is what the file has to have, so a copy fetched on its own can be compared with it.
  */
 export async function verifyGuide(home, everything = false) {
+  const began = {};
   for (const again of [true, false]) {
     const found = {};
     let answer = { status: "verified" };
     try {
-      await once(found, folderOf(home), everything);
+      await once(found, began, folderOf(home), everything);
     } catch (error) {
       if (!(error instanceof Stopped)) throw error;
       answer = { status: error.status, error: error.message, error_code: error.code, fix: error.fix };
