@@ -23,6 +23,9 @@ The same number as the Python and PHP editions' 0.6.0.
   sender offers nothing.
 - A receiver that has answered waits at least ten seconds more for the offer. A sender that starts again is answered in
   place of the one that went away. An inbox that is renewed during the wait is heard as the old one was.
+- In the handshake the service has five seconds for each request, and a question or an answer it gave no answer to is
+  made again at the next turn. One request that never came through would otherwise hold the sender past its 30 seconds,
+  with the other questions unasked.
 - Without `--ready` everything is as in 0.5.2, and files go to and come from 0.5.2 and older as before. `--ready` is for
   inbox transfers and channels over HTTPS, and not for a partner bound to a local transport.
 - `sendFile` and `receiveFile` take `ready: true` in their options. A send that got no ready answer throws `NotReady`,

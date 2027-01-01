@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { frameOf, Link, NotReady, parse, READY_ANSWERS, READY_DECLINES, READY_TOTAL, Refused, response, Usage } from "../src/transfer.js";
+import { frameOf, Link, NotReady, parse, READY_ANSWERS, READY_ASK, READY_DECLINES, READY_TOTAL, Refused, response, Usage } from "../src/transfer.js";
 
 const key = "P".repeat(43);
 const reply = "q".repeat(20);
@@ -314,5 +314,208 @@ test("a failed send or unknown partner is not a retryable offline lookup", async
     };
     await assert.rejects(link.requestReady(tiny, 30), /refused/);
     assert.equal(calls, 1);
+  }
+});
+
+// What the core throws for a send that did not end in a stored message, as the handshake reads it: the outcome is unknown
+// when no answer came back, and the entry stays in the outbox under message_id.
+function unanswered(id, outcome = "unknown") {
+  return Object.assign(new Error("send " + outcome), { code: "send_failed", outcome, message_id: id });
+}
+
+// One request that never came through held the sender for the five minutes fetch waits, which is ten times the whole
+// window, and the other questions were never asked (found on Linux under WSL 1 on 1 January 2027, where a request over
+// 127.0.0.1 is lost now and then).
+test("a request of the handshake that gets no answer is given up, and the core has its own fetch back", async () => {
+  const { link } = fixture();
+  const asked = [];
+  const fetch = (url, init) => new Promise((resolve, reject) => {
+    asked.push(url);
+    if (url === "answered") return resolve("answer");
+    init.signal.addEventListener("abort", () => reject(init.signal.reason));
+  });
+  link.runtime.client = { fetch };
+  const began = performance.now();
+  await assert.rejects(link.briefly(0.05, () => link.runtime.client.fetch("silent")), (error) => error.name === "TimeoutError");
+  assert.ok(performance.now() - began < 2000);
+  assert.equal(link.runtime.client.fetch, fetch);
+  // A request that is answered is answered, and one the caller lets go is let go with the caller's reason.
+  assert.equal(await link.briefly(5, () => link.runtime.client.fetch("answered")), "answer");
+  const caller = new AbortController();
+  const held = link.briefly(5, () => link.runtime.client.fetch("silent", { signal: caller.signal }));
+  caller.abort(new Error("let go"));
+  await assert.rejects(held, /let go/);
+  assert.equal(link.runtime.client.fetch, fetch);
+  assert.deepEqual(asked, ["silent", "answered", "silent"]);
+});
+
+test("the time of a handshake request is for the whole answer, not only for its beginning", async (t) => {
+  const { link } = fixture();
+  // A real answer that is not at its end has a socket that holds the process. This one has a timer.
+  const hold = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(hold));
+  link.runtime.client = { fetch: async (url, { signal }) => new Response(new ReadableStream({ start(stream) {
+    stream.enqueue(new TextEncoder().encode("{"));
+    signal.addEventListener("abort", () => stream.error(signal.reason));
+  } })) };
+  const began = performance.now();
+  await assert.rejects(link.briefly(0.05, async () => (await link.runtime.client.fetch("halfway")).text()), (error) => error.name === "TimeoutError");
+  assert.ok(performance.now() - began < 2000);
+});
+
+test("a question without an answer is asked again after a second, its answer is waited for, and its copy is dropped", async (t) => {
+  let ms = 0;
+  t.mock.method(performance, "now", () => ms);
+  const { link, sent } = fixture();
+  const forgotten = [];
+  const times = [];
+  const waits = [];
+  const given = [];
+  link.runtime.outboxForget = async (id) => { forgotten.push(id); };
+  const sendTo = link.runtime.sendTo;
+  link.runtime.sendTo = async (...args) => {
+    times.push(ms / 1000);
+    given.push(link.asking);
+    if (times.length === 1) throw unanswered("m1");
+    return sendTo(...args);
+  };
+  link.readBatch = async (end) => {
+    waits.push(Math.round(end * 1000 - ms) / 1000);
+    if (times.length < 2) {
+      ms = end * 1000;
+      return "empty";
+    }
+    // The answer to the second question comes at once, while its wait still runs.
+    link.pending.push(entry(3, response("ready", tiny)));
+    return "messages";
+  };
+  const end = await link.requestReady(tiny, 180);
+  assert.equal(end, 30);
+  assert.deepEqual(times, [0, 1]);
+  assert.deepEqual(waits, [1, 2]);
+  assert.deepEqual(given, [true, true]);
+  assert.deepEqual(forgotten, ["m1"]);
+  assert.deepEqual(sent, [[reply, response("ready_request", tiny)]]);
+  assert.equal(link.asking, false);
+});
+
+test("the inbox is looked at after a question that took longer than to the next", async (t) => {
+  let ms = 0;
+  t.mock.method(performance, "now", () => ms);
+  const { link } = fixture();
+  const waits = [];
+  link.runtime.outboxForget = async () => {};
+  link.runtime.sendTo = async () => { ms += READY_ASK * 1000; throw unanswered("m1"); };
+  link.readBatch = async (end) => {
+    waits.push(Math.round(end * 1000 - ms) / 1000);
+    link.pending.push(entry(3, response("ready", tiny)));
+    return "messages";
+  };
+  await link.requestReady(tiny, 180);
+  assert.deepEqual(waits, [0.5]);
+});
+
+test("a question the service refused ends the handshake as before", async () => {
+  for (const failed of [unanswered("m1", "refused"), unanswered(null), new Error("something else")]) {
+    const { link } = fixture();
+    const forgotten = [];
+    link.runtime.outboxForget = async (id) => { forgotten.push(id); };
+    link.runtime.sendTo = async () => { throw failed; };
+    await assert.rejects(link.requestReady(tiny, 30), (error) => error === failed);
+    assert.deepEqual(forgotten, []);
+    assert.equal(link.asking, false);
+  }
+});
+
+test("an answer the service did not confirm does not end the receive", async (t) => {
+  t.mock.method(process.stderr, "write", () => true);
+  const { link, sent } = fixture();
+  const forgotten = [];
+  link.runtime.outboxForget = async (id) => { forgotten.push(id); };
+  const sendTo = link.runtime.sendTo;
+  let calls = 0;
+  link.runtime.sendTo = async (...args) => {
+    if (!calls++) throw unanswered("m1");
+    return sendTo(...args);
+  };
+  const request = response("ready_request", tiny);
+  await link.startFresh(performance.now() / 1000 + 5);
+  link.pending.push(entry(3, request), entry(4, request), entry(5, tiny));
+  assert.deepEqual(await link.waitForReadyOffer(performance.now() / 1000 + 5), tiny);
+  assert.equal(calls, 2);
+  assert.deepEqual(sent, [[reply, response("ready", tiny)]]);
+  assert.deepEqual(forgotten, ["m1"]);
+  assert.equal(link.asking, false);
+  // An answer the service turned away ends the receive as before.
+  const second = fixture();
+  second.link.runtime.outboxForget = async (id) => { forgotten.push(id); };
+  second.link.runtime.sendTo = async () => { throw unanswered("m2", "refused"); };
+  await second.link.startFresh(performance.now() / 1000 + 5);
+  second.link.pending.push(entry(3, request));
+  await assert.rejects(second.link.waitForReadyOffer(performance.now() / 1000 + 5), /send refused/);
+  assert.deepEqual(forgotten, ["m1"]);
+  assert.equal(second.link.asking, false);
+});
+
+test("a read of the handshake has its wait and READY_ASK seconds, and another read the minute it had", async (t) => {
+  const { link } = fixture();
+  delete link.ask;
+  link.AamioError = class extends Error {};
+  t.mock.method(process.stderr, "write", () => true);
+  const given = [];
+  t.mock.method(AbortSignal, "timeout", (milliseconds) => {
+    given.push(milliseconds);
+    return AbortSignal.abort(new DOMException("quiet", "TimeoutError"));
+  });
+  link.runtime.client = { request: async (method, path, { signal }) => { throw signal.reason; } };
+  const reader = link.readers[0];
+  link.asking = true;
+  assert.equal(await link.ask(reader, 0, 1), null);
+  assert.equal(await link.ask(reader, 3, 32), null);
+  link.asking = false;
+  assert.equal(await link.ask(reader, 3, 32), null);
+  assert.deepEqual(given, [READY_ASK * 1000, (3 + READY_ASK) * 1000, 63000]);
+});
+
+test("a send that asks and a receive that waits to be asked read as the handshake does from the first read", async () => {
+  const { link } = fixture();
+  const states = [];
+  link.ask = async () => { states.push(link.asking); return [200, { count: 2, messages: [] }]; };
+  await link.startFresh(performance.now() / 1000 + 5);
+  assert.equal(link.asking, false);
+  await link.startFresh();
+  assert.deepEqual(states, [true, false]);
+});
+
+test("the inbox and presence are kept up within the same time, and as before outside the handshake", async () => {
+  const { link } = fixture();
+  const fetch = async () => { throw new Error("not asked here"); };
+  link.runtime.client = { fetch };
+  link.followsInbox = true;
+  const bounded = [];
+  link.keepInbox = async () => { bounded.push(link.runtime.client.fetch !== fetch); };
+  link.runtime.publishPresence = async () => { bounded.push(link.runtime.client.fetch !== fetch); };
+  link.readBatch = async () => "empty";
+  await assert.rejects(link.waitForReadyOffer(performance.now() / 1000 + 0.05), /Timed out/);
+  assert.ok(bounded.length >= 2 && bounded.every(Boolean), String(bounded));
+  bounded.length = 0;
+  await assert.rejects(link.wait(["offer"], 0.05), /Timed out/);
+  assert.ok(bounded.length >= 2 && !bounded.some(Boolean), String(bounded));
+  assert.equal(link.runtime.client.fetch, fetch);
+});
+
+test("the first reads are made once for whoever watches them, and a failure in one lets the handshake go", async () => {
+  for (const deadline of [performance.now() / 1000 + 5, Infinity]) {
+    const { link } = fixture();
+    const own = link.startFresh;
+    let calls = 0;
+    const reads = [];
+    link.startFresh = function (...args) { calls++; return own.apply(this, args); };
+    link.ask = async () => { reads.push(link.asking); return [200, { count: 2, messages: [] }]; };
+    await link.startFresh(deadline);
+    assert.deepEqual([calls, reads, link.asking], [1, [deadline !== Infinity], false]);
+    link.ask = async () => { throw new Error("read failed"); };
+    await assert.rejects(link.startFresh(deadline), /read failed/);
+    assert.equal(link.asking, false);
   }
 });

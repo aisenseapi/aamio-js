@@ -55,6 +55,12 @@ export const READY_ANSWERS = 8;
 export const READY_TOTAL = 24;
 export const READY_DECLINES = 3;
 export const READY_GRACE = 10;
+// The service has at most READY_ASK seconds for one request of the handshake: the lookup of the partner, the question,
+// the answer, what a read takes beyond its own wait, and the renewal of the own inbox and presence. The core gives a
+// request no time of its own, and fetch waits five minutes, which is longer than the whole handshake: one request that
+// never came through held the sender until its window was long over, with the other questions unasked. A question that
+// got no answer is asked again: it is the one frame of a transfer that may be.
+export const READY_ASK = 5;
 // The core's codes for a partner no route reaches, which aamio-python raises as LookupError.
 const NO_ROUTE = ["partner_offline", "unknown_partner", "transport_unbound"];
 
@@ -213,7 +219,7 @@ function boundPartner(runtime, key) {
  * with a millisecond left was cut by its own deadline and said as "no connection" to an owner whose service answered
  * every time (the review of 1 January 2027).
  */
-async function rawRead(runtime, AamioError, channel, after, wait, limit, deadline = Infinity) {
+async function rawRead(runtime, AamioError, channel, after, wait, limit, deadline = Infinity, most = 60) {
   let path = "/" + channel.w;
   if (after > 0 || wait > 0) path += "/after/" + after;
   if (wait > 0) path += "/wait/" + wait;
@@ -221,14 +227,17 @@ async function rawRead(runtime, AamioError, channel, after, wait, limit, deadlin
   if (left <= 0) return [-1, null];
   try {
     // A connection that has gone quiet is let go here, after about the minute the Python and PHP editions give it: fetch
-    // itself waits five. It is the time of the whole answer, which can be a megabyte over a slow line.
-    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(wait + 60, left) * 1000)));
+    // itself waits five. It is the time of the whole answer, which can be a megabyte over a slow line. In the ready
+    // handshake, where an answer is a frame or two, it is READY_ASK seconds beyond the wait.
+    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(wait + most, left) * 1000)));
     return [200, await runtime.client.request("GET", path, { headers: { "X-Read": channel.read_key, "X-Limit": String(limit) }, expect: [200], signal })];
   } catch (error) {
     if (error instanceof AamioError) return [error.status, error.body ?? null];
     // What fetch throws when no answer came: the connection was refused or broke, with the cause in the error, or it went
-    // quiet. A TypeError without a cause is a fault in the program, and is said as it is.
-    if (error?.name === "TimeoutError" || error?.name === "AbortError") return [monotonic() >= deadline ? -1 : 0, null];
+    // quiet. A TypeError without a cause is a fault in the program, and is said as it is. Which of the two times ended
+    // the read is known from which was the shorter, not from the clock: a timer can come a moment before the time it
+    // was set for, and the end of a wait was then said as a connection that gave no answer, once in fifteen runs.
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") return [left <= wait + most ? -1 : 0, null];
     if (error instanceof TypeError && error.cause) return [0, null];
     throw error;
   }
@@ -254,6 +263,8 @@ export class Link {
     // Offers declined in this receive because they came without a ready request.
     this.unasked = 0;
     this.silent = false;
+    // In the ready handshake: each request to the service is given up after READY_ASK seconds and made again.
+    this.asking = false;
     // The inbox is the runtime's, and the runtime renews it before it expires: a new address, while the old one is read
     // on until it ends, since a partner may have written there already.
     this.followsInbox = channel.label === "inbox";
@@ -310,6 +321,55 @@ export class Link {
     return `The channel ${channel.label} (${channel.w}) ${why}. Open a new one with receive --open-channel, and give the partner the new address.`;
   }
 
+  /**
+   * Gives the service at most this long for each request the work makes, and the core's own fetch back afterwards. The
+   * time is for the whole answer: when it has begun the timer goes on, without holding the process, while its text is
+   * read. An answer that stops halfway is to the core one that never came.
+   */
+  async briefly(seconds, work) {
+    const client = this.runtime.client;
+    const fetch = client?.fetch;
+    if (typeof fetch !== "function") return work();
+    const most = Math.max(1, Math.ceil(seconds * 1000));
+    client.fetch = async (url, init = {}) => {
+      const ending = new AbortController();
+      const given = init.signal ?? null;
+      const stop = () => ending.abort(given.reason);
+      const timer = setTimeout(() => ending.abort(new DOMException("No answer from the service in time.", "TimeoutError")), most);
+      if (given?.aborted) stop();
+      else given?.addEventListener("abort", stop, { once: true });
+      try {
+        const response = await fetch(url, { ...init, signal: ending.signal });
+        timer.unref?.();
+        return response;
+      } catch (error) {
+        clearTimeout(timer);
+        given?.removeEventListener("abort", stop);
+        throw error;
+      }
+    };
+    try {
+      return await work();
+    } finally {
+      client.fetch = fetch;
+    }
+  }
+
+  /**
+   * Whether a frame of the handshake got no answer from the service, which is the core's send_failed with the outcome
+   * unknown: it may have arrived or not. The copy the core keeps to send again is dropped then, since the handshake asks
+   * or answers anew and nothing of it is to go out after the transfer is over.
+   */
+  async drop(error) {
+    if (error?.code !== "send_failed" || error.outcome !== "unknown" || typeof error.message_id !== "string") return false;
+    try {
+      await this.runtime.outboxForget(error.message_id);
+    } catch {
+      // The entry stays in the outbox, where aamio outbox shows it.
+    }
+    return true;
+  }
+
   async send(frame, deadline = Infinity) {
     if (this.address === null) {
       // The selected full key, even if an alias looks like another address.
@@ -337,7 +397,8 @@ export class Link {
    * minutes left to wait. Said once for each stretch without an answer.
    */
   async ask(reader, wait, limit, deadline = Infinity) {
-    const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, limit, deadline);
+    const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, limit, deadline,
+      this.asking ? READY_ASK : 60);
     if (status === 429 || status === -1) return null;
     if (status === 0 || status >= 500) {
       if (!this.silent) warn(`No answer from aamio (${status ? "HTTP " + status : "no connection"}). Trying again.`);
@@ -385,9 +446,13 @@ export class Link {
     let backoff = 0.5;
     while (monotonic() < end) {
       if (!this.pending.length) {
-        await this.keepInbox();
-        // The runtime handles the refresh interval and backs off on refusal.
-        if (kinds.includes("offer") && this.followsInbox) await this.runtime.publishPresence();
+        const upkeep = async () => {
+          await this.keepInbox();
+          // The runtime handles the refresh interval and backs off on refusal.
+          if (kinds.includes("offer") && this.followsInbox) await this.runtime.publishPresence();
+        };
+        // An inbox that could not be renewed is read on while it holds, and presence is tried again soon.
+        await (this.asking ? this.briefly(READY_ASK, upkeep) : upkeep());
         const outcome = await this.readBatch(end, readyFilter ? end : Infinity);
         if (outcome !== "messages") await sleep(Math.min(outcome === "again" ? backoff : 0.25, Math.max(0, end - monotonic())));
         backoff = outcome === "again" ? Math.min(8, backoff * 2) : 0.5;
@@ -449,6 +514,17 @@ export class Link {
    * would be taken for a new one, so it is asked for until it comes.
    */
   async startFresh(deadline = Infinity) {
+    if (deadline === Infinity || this.asking) return this.setFloor(deadline);
+    // The first reads of a send that asks, or of a receive that waits to be asked, are part of the handshake too.
+    this.asking = true;
+    try {
+      return await this.setFloor(deadline);
+    } finally {
+      this.asking = false;
+    }
+  }
+
+  async setFloor(deadline) {
     const end = Math.min(monotonic() + this.timeout, deadline);
     let backoff = 0.5;
     for (const reader of this.readers) {
@@ -481,24 +557,35 @@ export class Link {
       throw new NotReady(`${error.message} No file offer was sent and nothing was uploaded.`);
     }
     const gaps = [...READY_GAPS, READY_WINDOW];
-    for (let attempt = 0; attempt < gaps.length && monotonic() < end; attempt++) {
-      const next = Math.min(end, monotonic() + gaps[attempt]);
-      this.address = pinned; // resolve again on each attempt unless the operator pinned an address
-      try {
-        await this.send(response("ready_request", offer), end);
-      } catch (error) {
-        if (!error?.lookup || error.code !== "partner_offline") throw error;
-        if (!attempt) say(`Waiting for ready from ${this.partner} (offline) ...`);
-        await sleep(next - monotonic());
-        continue;
+    this.asking = true;
+    try {
+      for (let attempt = 0; attempt < gaps.length && monotonic() < end; attempt++) {
+        const next = Math.min(end, monotonic() + gaps[attempt]);
+        this.address = pinned; // resolve again on each attempt unless the operator pinned an address
+        try {
+          await this.briefly(READY_ASK, () => this.send(response("ready_request", offer), end));
+        } catch (error) {
+          if (error?.lookup && error.code === "partner_offline") {
+            if (!attempt) say(`Waiting for ready from ${this.partner} (offline) ...`);
+            await sleep(next - monotonic());
+            continue;
+          }
+          // No answer to the question. It may have arrived all the same, so its answer is waited for as after any
+          // other question.
+          if (!(await this.drop(error))) throw error;
+        }
+        if (!attempt) say(`Waiting for ready from ${this.partner} (request sent) ...`);
+        try {
+          // The inbox is looked at after every question, also one that took longer than to the next.
+          const now = monotonic();
+          await this.wait(["ready"], Math.min(Math.max(0.5, next - now), Math.max(0, end - now)), offer, (frame, reply) => reply === this.address);
+          if (monotonic() < end) return end;
+        } catch (error) {
+          if (!(error instanceof TimedOut)) throw error;
+        }
       }
-      if (!attempt) say(`Waiting for ready from ${this.partner} (request sent) ...`);
-      try {
-        await this.wait(["ready"], next - monotonic(), offer, (frame, reply) => reply === this.address);
-        if (monotonic() < end) return end;
-      } catch (error) {
-        if (!(error instanceof TimedOut)) throw error;
-      }
+    } finally {
+      this.asking = false;
     }
     throw new NotReady(`No ready signal from ${this.partner} within ${Math.floor(window)} s. No file offer was sent and nothing was `
       + `uploaded. ${this.partner} must be receiving with --ready, with aamio-files 0.6 or later.`);
@@ -517,9 +604,9 @@ export class Link {
     const address = this.address;
     this.address = reply;
     try {
-      await this.send(response("decline", frame));
+      await this.briefly(READY_ASK, () => this.send(response("decline", frame)));
     } catch (error) {
-      if (!stopped(error)) throw error;
+      if (!(await this.drop(error)) && !stopped(error)) throw error;
       warn(`${this.partner} was not told of it. ${error.message}`);
     } finally {
       this.address = address;
@@ -547,16 +634,26 @@ export class Link {
       }
       return asked !== null && sameFile(frame, asked) ? true : "decline";
     };
-    while (monotonic() < limit) {
-      const next = await this.wait(["ready_request", "offer"], limit - monotonic(), null, eligible);
-      if (next.kind === "offer") return next;
-      asked = next;
-      answers.set(nameOf(next), (answers.get(nameOf(next)) ?? 0) + 1);
-      total++;
-      await this.send(response("ready", next));
-      // The partner offers as soon as it hears this. An answer in the last second of the wait was followed by an offer
-      // nobody took, and both sides ended without knowing (the review of 1 January 2027).
-      limit = Math.max(limit, monotonic() + READY_GRACE);
+    this.asking = true;
+    try {
+      while (monotonic() < limit) {
+        const next = await this.wait(["ready_request", "offer"], limit - monotonic(), null, eligible);
+        if (next.kind === "offer") return next;
+        asked = next;
+        answers.set(nameOf(next), (answers.get(nameOf(next)) ?? 0) + 1);
+        total++;
+        try {
+          await this.briefly(READY_ASK, () => this.send(response("ready", next)));
+        } catch (error) {
+          // No answer to the answer. If it did not come through the partner asks again, and is answered again.
+          if (!(await this.drop(error))) throw error;
+        }
+        // The partner offers as soon as it hears this. An answer in the last second of the wait was followed by an offer
+        // nobody took, and both sides ended without knowing (the review of 1 January 2027).
+        limit = Math.max(limit, monotonic() + READY_GRACE);
+      }
+    } finally {
+      this.asking = false;
     }
     throw new TimedOut("Timed out waiting for a ready request and its matching offer.");
   }
