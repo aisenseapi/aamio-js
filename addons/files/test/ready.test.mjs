@@ -248,9 +248,12 @@ test("a read is not begun when its wait is over, and the deadline of the wait is
   const errors = [];
   t.mock.method(process.stderr, "write", (text) => { errors.push(String(text)); return true; });
   let calls = 0;
+  // A real request holds a socket until it ends. This one holds a timer, because the timer of the deadline does not keep
+  // the process: without it Node 20 on Linux ended the run here, with this test and the four after it unfinished.
   link.runtime.client = { request: (method, path, { signal }) => new Promise((resolve, reject) => {
     calls++;
-    signal.addEventListener("abort", () => reject(signal.reason));
+    const held = setInterval(() => {}, 1000);
+    signal.addEventListener("abort", () => { clearInterval(held); reject(signal.reason); });
   }) };
   const reader = link.readers[0];
   assert.equal(await link.ask(reader, 0, 1, performance.now() / 1000 - 1), null);
