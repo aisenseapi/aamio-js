@@ -26,7 +26,7 @@ function install(home) {
   const dir = join(root, "node_modules", "aamio-files");
   mkdirSync(dir, { recursive: true });
   for (const name of ["package.json", "aamio-addon.json", "process.js", "src"]) cpSync(join(ADDON, name), join(dir, name), { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.5.2" } }));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { "aamio-files": "0.6.0" } }));
 }
 
 /** The lan transport from aamio-js in the home as well, as npm install --prefix leaves it. */
@@ -302,6 +302,180 @@ async function storageHost(t) {
   const env = { AAMIO_BIG_FILES_STORAGE: "custom", AAMIO_STORAGE_URL: `http://127.0.0.1:${server.address().port}/files` };
   return { env, seen, blob: () => blob, deleted: () => last, token };
 }
+
+for (const scenario of ["direct", "large", "declined"]) {
+  test(`--ready: sender starts first, ${scenario}, one offer and no extra upload`, { timeout: 60_000 }, async (t) => {
+    const { root, home, files } = await world(t);
+    const store = await storageHost(t);
+    const card = await home("card", "node", { ...store.env });
+    const pc = await home("pc", "node", { ...store.env });
+    await pc.cli("partner", "add", "card", card.key);
+    await card.cli("partner", "add", "pc", pc.key);
+    const source = join(root, "sample.bin");
+    const dest = join(root, "out");
+    mkdirSync(dest);
+    const bytes = Buffer.alloc(scenario === "direct" ? 16384 : 16777216, 71);
+    writeFileSync(source, bytes);
+    // Leave one address published. The first request there will be below the reader floor.
+    if (scenario === "direct") {
+      const earlier = files(pc, "--timeout", "1", "receive", "card", dest, "--ready");
+      earlier.stdin.end();
+      const result = await finished(earlier);
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+    }
+    const send = files(card, "send", "pc", source, "--allow-storage", "--ready");
+    send.stdin.end();
+    const sent = finished(send);
+    await lineWith(send, scenario === "direct" ? "Waiting for ready from pc (request sent)" : "Waiting for ready from pc (offline)");
+    assert.deepEqual(store.seen, []);
+    const rule = scenario === "declined" ? "name=other.bin" : "name=sample.bin";
+    const receive = files(pc, "receive", "card", dest, "--ready", "--allow-storage", "--accept-if", rule);
+    receive.stdin.end();
+    const [from, to] = await Promise.all([sent, finished(receive)]);
+    const expected = scenario === "declined" ? 2 : 0;
+    assert.deepEqual([from.status, to.status], [expected, expected], from.stdout + from.stderr + to.stdout + to.stderr);
+    assert.equal(from.stdout.match(/Offer sent to pc/g)?.length, 1);
+    assert.deepEqual(store.seen, scenario === "large" ? ["POST", "GET", "POST"] : []);
+    if (scenario === "declined") assert.deepEqual(readdirSync(dest), []);
+    else assert.deepEqual(readFileSync(join(dest, "sample.bin")), bytes);
+  });
+}
+
+test("--ready: a legacy receiver never gets a premature offer", { timeout: 30_000 }, async (t) => {
+  const { root, home, files } = await world(t);
+  const card = await home("card");
+  const pc = await home("pc");
+  await pc.cli("partner", "add", "card", card.key);
+  await card.cli("partner", "add", "pc", pc.key);
+  const source = join(root, "sample.bin");
+  const dest = join(root, "out");
+  mkdirSync(dest);
+  writeFileSync(source, "no fallback");
+  const receive = files(pc, "--timeout", "4", "receive", "card", dest, "--accept-if", "name=sample.bin");
+  const received = finished(receive);
+  receive.stdin.end();
+  await lineWith(receive, "Waiting for a file offer from");
+  const send = files(card, "--timeout", "2", "send", "pc", source, "--ready");
+  send.stdin.end();
+  const [from, to] = await Promise.all([finished(send), received]);
+  assert.deepEqual([from.status, to.status], [2, 1], from.stdout + from.stderr + to.stdout + to.stderr);
+  assert.doesNotMatch(from.stdout, /Offer sent/);
+  assert.match(from.stderr, /No ready signal from pc within 2 s\. No file offer was sent/);
+  assert.deepEqual(readdirSync(dest), []);
+});
+
+/** Two homes that know each other, a file to send and a folder to take it in. */
+async function readyPair(t) {
+  const { root, home, files } = await world(t);
+  const card = await home("card");
+  const pc = await home("pc");
+  await pc.cli("partner", "add", "card", card.key);
+  await card.cli("partner", "add", "pc", pc.key);
+  const source = join(root, "sample.bin");
+  const dest = join(root, "out");
+  mkdirSync(dest);
+  const bytes = Buffer.alloc(4096, 53);
+  writeFileSync(source, bytes);
+  /** One command with --ready unless told otherwise: what it has written so far, and its end. */
+  const run = (at, seconds, words, ready = true) => {
+    const child = files(at, "--timeout", String(seconds), ...words, ...(ready ? ["--ready"] : []));
+    child.stdin.end();
+    const all = { text: "" };
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { all.text += chunk; });
+    const wrote = async (words, within = 40) => {
+      const until = Date.now() + within * 1000;
+      while (!all.text.includes(words)) {
+        assert.ok(Date.now() < until && child.exitCode === null, `never wrote ${words}: ${all.text}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    return { child, all, wrote, done: finished(child) };
+  };
+  const send = (seconds, ready = true) => run(card, seconds, ["send", "pc", source], ready);
+  const receive = (seconds) => run(pc, seconds, ["receive", "card", dest, "--accept-if", "name=sample.bin,max-bytes=16384"]);
+  /** The home gets an inbox, and takes it to have 180 s and seconds left: the runtime renews one with 180 or less. */
+  const renewsSoon = async (at, partner, seconds) => {
+    await run(at, 1, ["receive", partner, dest, "--accept-if", "name=none.bin"]).done;
+    const path = join(at.dir, "state.json");
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    const inbox = state.channels.filter((channel) => channel.label === "inbox");
+    assert.equal(inbox.length, 1);
+    inbox[0].expire_at = Math.floor(Date.now() / 1000) + 180 + seconds;
+    writeFileSync(path, JSON.stringify(state));
+  };
+  return { card, pc, source, dest, bytes, send, receive, renewsSoon };
+}
+
+// The review of 1 January 2027. The reader of a renewed inbox had no floor, so no ready frame counted there: the program
+// wrote that the inbox was renewed, and heard nobody for the rest of its wait.
+for (const side of ["receive", "send"]) {
+  test(`--ready: a ${side} whose inbox is renewed during the wait still takes the handshake`, { timeout: 90_000 }, async (t) => {
+    const { card, pc, dest, bytes, send, receive, renewsSoon } = await readyPair(t);
+    let from;
+    let to;
+    if (side === "receive") {
+      await renewsSoon(pc, "card", 4);
+      to = receive(40);
+      await to.wrote("The inbox is renewed");
+      from = send(20);
+    } else {
+      // The receiver has been up before, so its address is published: the sender asks there, and waits for the answer.
+      await receive(1).done;
+      await renewsSoon(card, "pc", 3);
+      from = send(30);
+      await from.wrote("The inbox is renewed");
+      to = receive(30);
+    }
+    const [sent, taken] = await Promise.all([from.done, to.done]);
+    assert.deepEqual([sent.status, taken.status], [0, 0], from.all.text + to.all.text);
+    assert.deepEqual(readFileSync(join(dest, "sample.bin")), bytes);
+  });
+}
+
+// The first request held the receive for the rest of its wait: a sender that asked, stopped before its offer and was
+// started again got no answer, while the receiver stood there waiting.
+test("--ready: a sender that starts again is answered", { timeout: 60_000 }, async (t) => {
+  const { card, source, dest, bytes, send, receive } = await readyPair(t);
+  const to = receive(30);
+  await to.wrote("Waiting for a file offer");
+  // What a sender that asked and went away left behind: its request, as the program writes it.
+  const gone = { v: 1, kind: "ready_request", id: "ab".repeat(16), sha256: createHash("sha256").update(readFileSync(source)).digest("hex") };
+  await card.cli("send", "pc", "aamio-files ready_request", "--data", JSON.stringify({ files: gone }));
+  const from = send(15);
+  const [sent, taken] = await Promise.all([from.done, to.done]);
+  assert.deepEqual([sent.status, taken.status], [0, 0], from.all.text + to.all.text);
+  assert.deepEqual(readFileSync(join(dest, "sample.bin")), bytes);
+});
+
+// A sender without --ready, as aamio-files 0.5.2 sends: both waited out their time without a word.
+test("--ready: an offer without a ready request is declined, and both are told why", { timeout: 60_000 }, async (t) => {
+  const { dest, send, receive } = await readyPair(t);
+  const to = receive(12);
+  await to.wrote("Waiting for a file offer");
+  const began = Date.now();
+  const from = send(10, false);
+  const sent = await from.done;
+  assert.equal(sent.status, 2, from.all.text);
+  assert.ok(Date.now() - began < 8000, from.all.text);
+  assert.match(from.all.text, /The receiver declined/);
+  const taken = await to.done;
+  assert.equal(taken.status, 1, to.all.text);
+  assert.match(to.all.text, /came without a ready request/);
+  assert.deepEqual(readdirSync(dest), []);
+});
+
+// A read begun as the wait ended was cut by its own deadline and said as a connection that failed.
+test("--ready: a sender that waits for the receiver says nothing of a lost connection", { timeout: 60_000 }, async (t) => {
+  const { dest, bytes, send, receive } = await readyPair(t);
+  const from = send(30);
+  await from.wrote("Waiting for ready from pc");
+  await new Promise((resolve) => setTimeout(resolve, 6500));
+  const to = receive(30);
+  const [sent, taken] = await Promise.all([from.done, to.done]);
+  assert.deepEqual([sent.status, taken.status], [0, 0], from.all.text + to.all.text);
+  assert.doesNotMatch(from.all.text + to.all.text, /No answer from aamio/);
+  assert.deepEqual(readFileSync(join(dest, "sample.bin")), bytes);
+});
 
 for (const [sender, receiver] of [["node", "node"], ["node", "python"], ["python", "node"]]) {
   test(`a large file from ${sender} to ${receiver} goes through the selected storage only after consent`,

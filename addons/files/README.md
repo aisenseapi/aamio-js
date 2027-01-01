@@ -189,6 +189,37 @@ up to 16777216 with storage approval).
 in one rule must hold, `--accept-if` may be given more than once, and one rule
 that fits is enough. An offer no rule fits is declined and never saved.
 
+### Either end can start first: `--ready`
+
+Without `--ready` the receiver must be waiting when the sender offers: an offer
+that comes before the receive started is passed over. With `--ready` at both
+ends the sender first asks whether the partner is receiving, and offers only
+when the answer has come. The two commands can be started in either order,
+within about 25 seconds of each other:
+
+```bash
+aamio-files receive Ola . --ready --accept-if "name=report.pdf,max-bytes=16384"
+aamio-files send Kari report.pdf --ready
+```
+
+- The sender asks at once, again after 1, 3 and 5 seconds and then every fifth
+  second, for 30 seconds or `--timeout` when that is shorter. The question is
+  a small sealed and signed message with the transfer's id and the file's
+  SHA-256, and nothing else. No answer means no offer and no upload: the
+  program says so and ends with 2, and the same command can be run again.
+- The receiver answers a question that came after it started, and takes the
+  offer that belongs to the question it answered last. Having answered, it
+  waits at least ten seconds more for the offer.
+- A ready answer says that the partner is waiting, and nothing more. The
+  owner's rules or the question on the terminal decide about the file as
+  before, and `--allow-storage` about storage.
+- Both ends need `--ready`, and aamio-files 0.6.0 or later. A receiver with
+  `--ready` declines an offer that comes without a question and says why on its
+  terminal, and that sender is told at once. A receiver without `--ready` does
+  not answer the question, so that sender offers nothing and ends with 2.
+- For inbox transfers and channels over HTTPS, and not for a partner bound to a
+  local transport.
+
 ### A channel of its own, or one from a poke
 
 `--open-channel` opens a channel only the partner may write to and waits there;
@@ -212,7 +243,8 @@ the file is saved.
 ## Exit codes and the log
 
 `--timeout` before `send` or `receive` sets the wait of each phase in seconds
-(180). 0 is done, 2 a decline or a wrong command line, 3 a channel or inbox the
+(180). 0 is done, 2 a decline, a wrong command line or, with `--ready`, a
+partner that gave no ready answer, 3 a channel or inbox the
 service has ended, 4 a file saved here whose word the sender has not
 acknowledged (over a transport only), and 1 anything else or an unclear
 delivery. `--log FILE` writes one JSON line for each event of the transfer:

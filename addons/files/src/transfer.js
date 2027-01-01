@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acceptRules from "./accept-rules.js";
-import { LIMIT, frameOfEntry } from "./core.js";
+import { LIMIT, frameOfEntry, inspect as inspectDirect, verifiedBody } from "./core.js";
 import { already, occupied, readBytes, storeBytes } from "./files.js";
 import { compact } from "./json.js";
 import { optionsFor } from "./node-storage.js";
@@ -43,6 +43,18 @@ export const TURNED_AWAY = {
 };
 // The refusals of an offer that are about the file chosen: the send stops before anything is sent, with code 2.
 export const NOT_OFFERED = ["file_limit", "invalid_name"];
+// The ready handshake of an inbox transfer. The sender asks within READY_WINDOW seconds, and again after each of
+// READY_GAPS: after 1, 3 and 5 seconds, so a partner that starts a moment later is heard at once, and then every fifth
+// second, the last time 25 s after the first. The receiver answers one request at most READY_ANSWERS times, which is as
+// often as one sender asks, and at most READY_TOTAL times in one receive, declines at most READY_DECLINES offers nobody
+// asked it to be ready for, and having answered waits at least READY_GRACE seconds more for the offer: a sender that
+// heard the answer does not offer to a receiver that left.
+export const READY_WINDOW = 30;
+export const READY_GAPS = [1, 2, 2, 5, 5, 5, 5];
+export const READY_ANSWERS = 8;
+export const READY_TOTAL = 24;
+export const READY_DECLINES = 3;
+export const READY_GRACE = 10;
 // The core's codes for a partner no route reaches, which aamio-python raises as LookupError.
 const NO_ROUTE = ["partner_offline", "unknown_partner", "transport_unbound"];
 
@@ -61,6 +73,12 @@ export class ChannelGone extends TransferError {}
 
 /** Stopped before anything was sent, as the medium, the owner's limit or the add-on's own limits on a file say. Exit code 2. */
 export class Refused extends TransferError {}
+
+/**
+ * The partner gave no ready signal within the wait: no offer was sent and nothing was uploaded, so the same send can be
+ * tried again. Exit code 2.
+ */
+export class NotReady extends Refused {}
 
 /** The file is saved and checked here, and the sender has no receipt for the word that says so. Exit code 4. */
 export class Unconfirmed extends TransferError {}
@@ -110,10 +128,30 @@ export function carriedSize(size) {
  * key, of one of kinds and, with an agreement, of the same transfer. null otherwise. The core's, as a page uses it.
  */
 export function frameOf(entry, key, kinds, agreement = null) {
+  // The handshake is opt-in. A request is independent of an offer, a ready always answers one exact request.
+  const frame = entry?.body?.data?.files;
+  if (frame?.kind === "ready" || frame?.kind === "ready_request") {
+    if (!kinds.includes(frame.kind) || !verifiedBody(entry, key) || !isObject(frame)
+        || Object.keys(frame).length !== 4 || !["v", "kind", "id", "sha256"].every((name) => Object.hasOwn(frame, name))
+        || ![1, storage.FORMAT].includes(frame.v)
+        || typeof frame.id !== "string" || !/^[0-9a-f]{32}$/.test(frame.id)
+        || typeof frame.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(frame.sha256)) return null;
+    if (frame.kind === "ready_request") return agreement ? null : frame;
+    return agreement && sameFile(frame, agreement) ? frame : null;
+  }
   if (agreement?.v === storage.FORMAT || (!agreement && entry?.body?.data?.files?.v === storage.FORMAT)) {
     return storage.frameOfEntry(entry, key, kinds, agreement);
   }
   return frameOfEntry(entry, key, kinds, agreement);
+}
+
+function sameFile(frame, expected) {
+  return frame.v === expected.v && frame.id === expected.id && frame.sha256 === expected.sha256;
+}
+
+/** One transfer among those a receive has been asked about. */
+function nameOf(frame) {
+  return frame.v + ":" + frame.id + ":" + frame.sha256;
 }
 
 /** One channel the link reads, with a cursor of its own. */
@@ -132,6 +170,7 @@ function passedOver(frame) {
 }
 
 export function response(kind, agreement) {
+  if (kind === "ready_request" || kind === "ready") return { v: agreement.v, kind, id: agreement.id, sha256: agreement.sha256 };
   if (agreement.v === storage.FORMAT) return storage.control(kind, agreement);
   return { v: 1, kind, id: agreement.id, sha256: agreement.sha256 };
 }
@@ -168,21 +207,29 @@ function boundPartner(runtime, key) {
   return runtime.transportService().config.routes(key).length > 0;
 }
 
-/** One read of a channel at the service, with this reader's own cursor: [status, page], and status 0 for no answer. */
-async function rawRead(runtime, AamioError, channel, after, wait, limit) {
+/**
+ * One read of a channel at the service, with this reader's own cursor: [status, page], status 0 for no answer, and
+ * status -1 when the deadline of the wait it belongs to came first. That is no word about the connection: a read begun
+ * with a millisecond left was cut by its own deadline and said as "no connection" to an owner whose service answered
+ * every time (the review of 1 January 2027).
+ */
+async function rawRead(runtime, AamioError, channel, after, wait, limit, deadline = Infinity) {
   let path = "/" + channel.w;
   if (after > 0 || wait > 0) path += "/after/" + after;
   if (wait > 0) path += "/wait/" + wait;
+  const left = deadline - monotonic();
+  if (left <= 0) return [-1, null];
   try {
     // A connection that has gone quiet is let go here, after about the minute the Python and PHP editions give it: fetch
     // itself waits five. It is the time of the whole answer, which can be a megabyte over a slow line.
-    const signal = AbortSignal.timeout((wait + 60) * 1000);
+    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(wait + 60, left) * 1000)));
     return [200, await runtime.client.request("GET", path, { headers: { "X-Read": channel.read_key, "X-Limit": String(limit) }, expect: [200], signal })];
   } catch (error) {
     if (error instanceof AamioError) return [error.status, error.body ?? null];
     // What fetch throws when no answer came: the connection was refused or broke, with the cause in the error, or it went
     // quiet. A TypeError without a cause is a fault in the program, and is said as it is.
-    if ((error instanceof TypeError && error.cause) || error?.name === "TimeoutError" || error?.name === "AbortError") return [0, null];
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") return [monotonic() >= deadline ? -1 : 0, null];
+    if (error instanceof TypeError && error.cause) return [0, null];
     throw error;
   }
 }
@@ -204,6 +251,8 @@ export class Link {
     this.timeout = timeout;
     this.pending = [];
     this.heldByOthers = new Set();
+    // Offers declined in this receive because they came without a ready request.
+    this.unasked = 0;
     this.silent = false;
     // The inbox is the runtime's, and the runtime renews it before it expires: a new address, while the old one is read
     // on until it ends, since a partner may have written there already.
@@ -234,7 +283,12 @@ export class Link {
     if (!this.followsInbox) return;
     const current = await this.runtime.ensureInbox();
     if (current.w === this.channel.w) return;
-    this.readers.push(new Reader(current, current.after ?? 0, current.instance ?? null));
+    const reader = new Reader(current, current.after ?? 0, current.instance ?? null);
+    // Opened by this runtime while this transfer was already waiting, so what is in it came after the start. Without a
+    // floor no ready frame counted there, and a receive whose inbox was renewed answered nobody for the rest of its wait
+    // (the review of 1 January 2027).
+    reader.floor = current.after ?? 0;
+    this.readers.push(reader);
     await this.runtime.publishPresence(true);
     warn(`The inbox is renewed, with the new address ${current.w}. The old one is read until it expires.`);
   }
@@ -256,7 +310,7 @@ export class Link {
     return `The channel ${channel.label} (${channel.w}) ${why}. Open a new one with receive --open-channel, and give the partner the new address.`;
   }
 
-  async send(frame) {
+  async send(frame, deadline = Infinity) {
     if (this.address === null) {
       // The selected full key, even if an alias looks like another address.
       try {
@@ -265,6 +319,10 @@ export class Link {
         if (NO_ROUTE.includes(error?.code)) throw Object.assign(error, { lookup: true });
         throw error;
       }
+    }
+    if (monotonic() >= deadline) {
+      if (frame.kind === "ready") throw new TimedOut("The receive window closed before ready could be sent.");
+      throw new Refused("The ready window closed. No offer or content was sent.");
     }
     // Archive the transfer, never the one-time file key or the storage locator.
     const archivedData = frame.v === storage.FORMAT && frame.kind === "data"
@@ -278,9 +336,9 @@ export class Link {
    * connection that broke, a service or a proxy on its way up. Until 0.5.1 one such answer ended a transfer that had
    * minutes left to wait. Said once for each stretch without an answer.
    */
-  async ask(reader, wait, limit) {
-    const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, limit);
-    if (status === 429) return null;
+  async ask(reader, wait, limit, deadline = Infinity) {
+    const [status, page] = await rawRead(this.runtime, this.AamioError, reader.channel, reader.after, wait, limit, deadline);
+    if (status === 429 || status === -1) return null;
     if (status === 0 || status >= 500) {
       if (!this.silent) warn(`No answer from aamio (${status ? "HTTP " + status : "no connection"}). Trying again.`);
       this.silent = true;
@@ -290,13 +348,13 @@ export class Link {
     return [status, page];
   }
 
-  async readBatch(end) {
+  async readBatch(end, deadline = Infinity) {
     let outcome = "empty";
     for (const reader of [...this.readers]) {
       const newest = reader === this.readers[this.readers.length - 1];
       // Only the newest channel is waited on; an older one is looked at in passing.
       const wait = newest ? Math.min(3, Math.max(0, Math.floor(end - monotonic()))) : 0;
-      const answer = await this.ask(reader, wait, 32);
+      const answer = await this.ask(reader, wait, 32, deadline);
       if (answer === null) return "again";
       const [status, page] = answer;
       const why = Link.ended(reader, status, page);
@@ -322,7 +380,7 @@ export class Link {
     return outcome;
   }
 
-  async wait(kinds, seconds, agreement = null) {
+  async wait(kinds, seconds, agreement = null, readyFilter = null) {
     const end = monotonic() + seconds;
     let backoff = 0.5;
     while (monotonic() < end) {
@@ -330,7 +388,7 @@ export class Link {
         await this.keepInbox();
         // The runtime handles the refresh interval and backs off on refusal.
         if (kinds.includes("offer") && this.followsInbox) await this.runtime.publishPresence();
-        const outcome = await this.readBatch(end);
+        const outcome = await this.readBatch(end, readyFilter ? end : Infinity);
         if (outcome !== "messages") await sleep(Math.min(outcome === "again" ? backoff : 0.25, Math.max(0, end - monotonic())));
         backoff = outcome === "again" ? Math.min(8, backoff * 2) : 0.5;
         continue;
@@ -345,6 +403,13 @@ export class Link {
       }
       const reply = isObject(entry.body) ? entry.body.reply_to : undefined;
       if (typeof reply !== "string" || !ADDRESS.test(reply)) continue;
+      // Reject stale or unrelated frames before recording their reply address or advancing the offer checkpoint.
+      let verdict = true;
+      if (readyFilter) {
+        if (!Number.isSafeInteger(reader.floor) || !Number.isSafeInteger(entry.seq) || entry.seq <= reader.floor) continue;
+        verdict = readyFilter(frame, reply);
+        if (!verdict) continue;
+      }
       const peers = this.runtime.state.peers;
       if ((peers[reply] ?? this.key) !== this.key) {
         // The signature proves who names the address, not who holds it: an address another key is bound to is not
@@ -354,6 +419,10 @@ export class Link {
           warn(`Skipped a message from ${this.partner}: it names the reply address ${reply}, which this home has bound to another key. `
             + "Nothing was sent there. The partner can send from another channel.");
         }
+        continue;
+      }
+      if (verdict === "decline") {
+        await this.declineUnasked(frame, reply);
         continue;
       }
       this.address = reply;
@@ -379,12 +448,12 @@ export class Link {
    * up on may be. The service's count of the thread marks it, so no clock is asked. Without that count an old offer
    * would be taken for a new one, so it is asked for until it comes.
    */
-  async startFresh() {
-    const end = monotonic() + this.timeout;
+  async startFresh(deadline = Infinity) {
+    const end = Math.min(monotonic() + this.timeout, deadline);
     let backoff = 0.5;
     for (const reader of this.readers) {
       let answer;
-      while ((answer = await this.ask(reader, 0, 1)) === null) {
+      while ((answer = await this.ask(reader, 0, 1, deadline)) === null) {
         if (monotonic() >= end) throw new TimedOut("Timed out waiting for aamio to answer.");
         await sleep(Math.min(backoff, Math.max(0, end - monotonic())));
         backoff = Math.min(8, backoff * 2);
@@ -393,7 +462,103 @@ export class Link {
       const why = Link.ended(reader, status, page);
       if (why !== null) throw new ChannelGone(why);
       if (status === 200 && isObject(page) && Number.isInteger(page.count)) reader.floor = page.count;
+      if (deadline !== Infinity && (!Number.isSafeInteger(reader.floor) || reader.floor < 0)) {
+        throw new TransferError("Unable to establish a fresh ready window. Check the channel message count.");
+      }
     }
+  }
+
+  // Only these control frames can repeat. The offer, consent, bytes and receipt follow their existing single path.
+  async requestReady(offer, timeout) {
+    const window = Math.min(timeout, READY_WINDOW);
+    const end = monotonic() + window;
+    const pinned = this.address;
+    try {
+      await this.startFresh(end);
+    } catch (error) {
+      if (!(error instanceof TimedOut)) throw error;
+      // The service gave no answer, so nobody was asked: no ready signal, and nothing sent.
+      throw new NotReady(`${error.message} No file offer was sent and nothing was uploaded.`);
+    }
+    const gaps = [...READY_GAPS, READY_WINDOW];
+    for (let attempt = 0; attempt < gaps.length && monotonic() < end; attempt++) {
+      const next = Math.min(end, monotonic() + gaps[attempt]);
+      this.address = pinned; // resolve again on each attempt unless the operator pinned an address
+      try {
+        await this.send(response("ready_request", offer), end);
+      } catch (error) {
+        if (!error?.lookup || error.code !== "partner_offline") throw error;
+        if (!attempt) say(`Waiting for ready from ${this.partner} (offline) ...`);
+        await sleep(next - monotonic());
+        continue;
+      }
+      if (!attempt) say(`Waiting for ready from ${this.partner} (request sent) ...`);
+      try {
+        await this.wait(["ready"], next - monotonic(), offer, (frame, reply) => reply === this.address);
+        if (monotonic() < end) return end;
+      } catch (error) {
+        if (!(error instanceof TimedOut)) throw error;
+      }
+    }
+    throw new NotReady(`No ready signal from ${this.partner} within ${Math.floor(window)} s. No file offer was sent and nothing was `
+      + `uploaded. ${this.partner} must be receiving with --ready, with aamio-files 0.6 or later.`);
+  }
+
+  /**
+   * A fresh, valid offer this receive was never asked to be ready for: the partner sends without --ready, or with an
+   * aamio-files from before 0.6. It is answered, so that sender stops at once instead of waiting out its time, and the
+   * owner here is told why nothing came (the review of 1 January 2027).
+   */
+  async declineUnasked(frame, reply) {
+    if (this.unasked >= READY_DECLINES) return;
+    this.unasked++;
+    say(`Declined an offer from ${this.partner} that came without a ready request: transfer ${frame.id}. `
+      + `This receive uses --ready, so ${this.partner} must send with --ready too, with aamio-files 0.6 or later.`);
+    const address = this.address;
+    this.address = reply;
+    try {
+      await this.send(response("decline", frame));
+    } catch (error) {
+      if (!stopped(error)) throw error;
+      warn(`${this.partner} was not told of it. ${error.message}`);
+    } finally {
+      this.address = address;
+    }
+  }
+
+  async waitForReadyOffer(end) {
+    // The request answered last: the offer it announced is the one taken. A sender that starts again asks with a new id,
+    // and is answered in place of the one that went away.
+    let asked = null;
+    const answers = new Map();
+    let total = 0;
+    let limit = end;
+    this.unasked = 0;
+    const eligible = (frame) => {
+      if (frame.kind === "ready_request") {
+        // Not after the wait that was asked for, where only an offer already announced is waited for.
+        return monotonic() < end && (answers.get(nameOf(frame)) ?? 0) < READY_ANSWERS && total < READY_TOTAL;
+      }
+      try {
+        (frame.v === storage.FORMAT ? storage.inspect : inspectDirect)(frame);
+      } catch (error) {
+        if (!stopped(error)) throw error;
+        return false;
+      }
+      return asked !== null && sameFile(frame, asked) ? true : "decline";
+    };
+    while (monotonic() < limit) {
+      const next = await this.wait(["ready_request", "offer"], limit - monotonic(), null, eligible);
+      if (next.kind === "offer") return next;
+      asked = next;
+      answers.set(nameOf(next), (answers.get(nameOf(next)) ?? 0) + 1);
+      total++;
+      await this.send(response("ready", next));
+      // The partner offers as soon as it hears this. An answer in the last second of the wait was followed by an offer
+      // nobody took, and both sides ended without knowing (the review of 1 January 2027).
+      limit = Math.max(limit, monotonic() + READY_GRACE);
+    }
+    throw new TimedOut("Timed out waiting for a ready request and its matching offer.");
   }
 
   // Over HTTPS the service carries a file at once: nothing to check before the offer, and no wait longer than asked.
@@ -675,12 +840,14 @@ async function largeOffer(link, file, options) {
 }
 
 export async function sendFile(link, addon, path, timeout, log = NO_LOG, options = optionsFor({}, link.key)) {
+  if (options.ready && !(link instanceof Link)) throw new Refused("--ready requires an HTTP(S) file channel.");
   const file = realpathSync.native(String(path));
   const large = statSync(file).size > LIMIT;
   const offer = large ? await largeOffer(link, file, options) : addon.call("offer", file);
   await link.beforeOffer(offer);
   try {
-    await link.send(offer);
+    const deadline = options.ready ? await link.requestReady(offer, timeout) : Infinity;
+    await link.send(offer, deadline);
   } catch (error) {
     if (error?.lookup) throw new TransferError(`No confirmed route to ${link.partner} was found. The offer was not sent. ${error.message}`);
     throw error;
@@ -795,11 +962,13 @@ export function askLine(prompt) {
 }
 
 export async function receiveFile(link, addon, directory, timeout, { confirm = askLine, rules = [], log = NO_LOG, options = optionsFor({}, link.key) } = {}) {
+  if (options.ready && !(link instanceof Link)) throw new Refused("--ready requires an HTTP(S) file channel.");
   const folder = realpathSync.native(String(directory));
   if (!statSync(folder).isDirectory()) throw new TransferError("Choose an existing receiving folder.");
-  await link.startFresh();
+  const deadline = options.ready ? monotonic() + timeout : Infinity;
+  await link.startFresh(deadline);
   say(`Waiting for a file offer from ${link.partner} ...`);
-  const frame = await link.wait(["offer"], timeout);
+  const frame = options.ready ? await link.waitForReadyOffer(deadline) : await link.wait(["offer"], timeout);
   const large = frame.v === storage.FORMAT;
   const offer = large ? storage.inspect(frame) : addon.call("inspect", compact(frame));
   log.event("offer_received", offer);
@@ -948,10 +1117,11 @@ export async function openChannel(runtime, partner, ttl, handoverTo = null) {
   return channel;
 }
 
-const USAGE = "usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FILE] {send,receive} ...";
-const USAGE_SEND = "usage: aamio-files send [-h] [--big-files-storage PROVIDER] [--allow-storage] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS] partner file";
-const USAGE_RECEIVE = "usage: aamio-files receive [-h] [--big-files-storage PROVIDER] [--allow-storage] [--accept-if RULE] [--open-channel] [--ttl TTL] [--handover-to ADDRESS] partner directory";
-const STORAGE_HELP = `  --big-files-storage PROVIDER
+const USAGE = "usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FILE] [--ready] {send,receive} ...";
+const USAGE_SEND = "usage: aamio-files send [-h] [--ready] [--big-files-storage PROVIDER] [--allow-storage] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS] partner file";
+const USAGE_RECEIVE = "usage: aamio-files receive [-h] [--ready] [--big-files-storage PROVIDER] [--allow-storage] [--accept-if RULE] [--open-channel] [--ttl TTL] [--handover-to ADDRESS] partner directory";
+const STORAGE_HELP = `  --ready               exchange sealed readiness signals before the offer (HTTP(S), both sides, no automatic approval)
+  --big-files-storage PROVIDER
                         storage for files over 16 KiB, up to 16 MiB: aisense (default), custom, webdav, folder or off
   --allow-storage       approve the chosen storage for this partner once. The service can see your IP address.
                         Receiving also needs an --accept-if rule that fits, or a yes on the terminal.
@@ -1032,7 +1202,7 @@ function integer(value, name, usage, prog) {
 export function parse(argv) {
   const args = { home: null, channel: "inbox", timeout: 180, log: null, mode: null, partner: null, file: null, directory: null,
     replyTo: null, maxSeconds: MAX_SECONDS, acceptIf: [], openChannel: false, ttl: null, handoverTo: null,
-    bigFilesStorage: null, allowStorage: false };
+    bigFilesStorage: null, allowStorage: false, ready: false };
   const words = [...argv];
   const value = (name, usage, prog) => {
     const next = words.shift();
@@ -1052,6 +1222,7 @@ export function parse(argv) {
     else if (name === "--log") args.log = take();
     else if (name === "--big-files-storage") args.bigFilesStorage = take();
     else if (name === "--allow-storage" && inline === undefined) args.allowStorage = true;
+    else if (name === "--ready" && inline === undefined) args.ready = true;
     else throw new Usage(`unrecognized arguments: ${word}`);
   }
   const mode = words.shift();
@@ -1072,6 +1243,7 @@ export function parse(argv) {
     const take = () => (inline !== undefined ? inline : value(name, usage, prog));
     if (name === "--big-files-storage") args.bigFilesStorage = take();
     else if (name === "--allow-storage" && inline === undefined) args.allowStorage = true;
+    else if (name === "--ready" && inline === undefined) args.ready = true;
     else if (mode === "send" && name === "--reply-to") args.replyTo = take();
     else if (mode === "send" && name === "--max-seconds") args.maxSeconds = integer(take(), "--max-seconds", usage, prog);
     else if (mode === "receive" && name === "--accept-if") args.acceptIf.push(take());
@@ -1135,6 +1307,7 @@ export async function run(argv) {
     let link;
     let where;
     if (boundPartner(runtime, peer.key)) {
+      if (args.ready) throw new Refused("--ready requires an HTTP(S) file channel. Nothing was sent.");
       // A partner bound to a transport is reached over it, as aamio send reaches it, and never over HTTPS.
       if (args.channel !== "inbox" || args.openChannel || args.replyTo) {
         throw new Refused(`${peer.name} is bound to a local transport, and --channel, --open-channel and --reply-to are only for inboxes over HTTPS. Nothing was sent.`);
@@ -1156,7 +1329,7 @@ export async function run(argv) {
       where = channel.label;
     }
     const log = new TransferLog(args.log, args.mode, link.partner, link.key);
-    const options = optionsFor(args, link.key);
+    const options = { ...optionsFor(args, link.key), ready: args.ready };
     log.event("start", null, { channel: where });
     let ok;
     try {
